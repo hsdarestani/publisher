@@ -32,7 +32,7 @@ ready() {
     python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(0 if s.get("demo") is False and s.get("signedIn") is False else 1)' &&
   (cd /opt/aplus-publisher && docker compose exec -T web curl -fsS --max-time 8 http://127.0.0.1:8000/healthz/ >/dev/null)
 }
-check_capacity() {
+service_health() {
   compose config -q
   local unhealthy=0
   for svc in db scanner api worker; do
@@ -67,6 +67,9 @@ check_capacity() {
     curl -sS --max-time 8 -o /dev/null -w 'PUBLIC_SESSION_HTTP=%{http_code}\n' https://taskservice.smarbiz.sbs/api/v1/session || true
     die 'READINESS_GATE: unhealthy baseline'
   fi
+}
+check_capacity() {
+  local bytes headroom group limit current mem free_db free_image dbpath
   bytes=$(sql taskservice -c "SELECT pg_database_size(current_database())")
   mem=$(( $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) * 1024 ))
   group=$(systemctl show taskservice.slice -p ControlGroup --value)
@@ -86,7 +89,6 @@ check_capacity() {
 }
 backup_and_restore() (
   set -euo pipefail
-  load_backup_config
   local bytes free tmp scratch created=false
   bytes=$(sql taskservice -c "SELECT pg_database_size(current_database())")
   free=$(df -PB1 "$TASKSERVICE_BACKUP_DIR" | awk 'NR==2 {print $4}')
@@ -147,7 +149,7 @@ rollback() {
   echo 'ROLLBACK=previous application images restored and verified'
 }
 case "$phase" in
-  preflight|rehearse|release|rollback) ;;
+  checkpoint|preflight|rehearse|release|rollback) ;;
   *) die 'Unknown release operation';;
 esac
 if [[ $phase == release || $phase == rollback ]]; then
@@ -155,6 +157,42 @@ if [[ $phase == release || $phase == rollback ]]; then
   release_dir="/opt/taskservice/releases/$revision"
 fi
 if [[ $phase == rollback ]]; then rollback; exit; fi
+if [[ $phase == checkpoint ]]; then
+  compose config -q
+  dbid=$(compose ps -q db)
+  [[ $(docker inspect -f '{{.State.Health.Status}}' "$dbid") == healthy ]]
+  timeout 8 docker exec "$dbid" pg_isready -t 3 -U postgres -d taskservice >/dev/null
+  check_capacity
+  # Report only known readiness categories, never raw application log records or configuration.
+  apiid=$(compose ps -q api)
+  curl --max-time 8 -s -o /dev/null -w 'PUBLIC_READY_HTTP=%{http_code}\n' https://taskservice.smarbiz.sbs/health/ready || true
+  docker logs --since 30m --tail 500 "$apiid" 2>&1 |
+    sed -nE 's/.*TaskService readiness blocked at (configuration|tenant|identity|scanner|scanner-signatures) \(([A-Za-z0-9]+)\).*/API_READINESS=\1 REASON=\2/p' | tail -1
+  export PATH="/run/taskservice-recovery-tools:$PATH"
+  if (load_backup_config) >/dev/null 2>&1; then
+    load_backup_config
+    echo 'CHECKPOINT_STORAGE=off_host'
+  else
+    command -v age >/dev/null && command -v age-keygen >/dev/null || die 'CHECKPOINT_GATE: age unavailable'
+    root=/var/backups/taskservice
+    install -d -m 0700 "$root" /etc/taskservice/recovery
+    identity=/etc/taskservice/recovery/host-checkpoint.agekey
+    if [[ ! -e $identity ]]; then
+      keytmp=$(mktemp -d /etc/taskservice/recovery/.new-XXXXXXXX)
+      age-keygen -o "$keytmp/key" >/dev/null 2>&1
+      install -m 0400 "$keytmp/key" "$identity"
+      rm -f "$keytmp/key"; rmdir "$keytmp"
+    fi
+    [[ -f $identity && ! -L $identity && $(stat -c '%u:%a' "$identity") == 0:400 ]]
+    TASKSERVICE_BACKUP_DIR=$root
+    TASKSERVICE_RECOVERY_IDENTITY=$identity
+    TASKSERVICE_AGE_RECIPIENT=$(age-keygen -y "$identity")
+    echo 'CHECKPOINT_STORAGE=host_local'
+  fi
+  backup_and_restore
+  exit
+fi
+service_health
 check_capacity
 capture_previous
 ready || die 'READINESS_GATE: TaskService or Publisher baseline health failed'

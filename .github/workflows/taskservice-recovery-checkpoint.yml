@@ -1,0 +1,82 @@
+name: TaskService encrypted recovery checkpoint
+on:
+  pull_request:
+    paths: ['.github/workflows/taskservice-recovery-checkpoint.yml']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-recovery-checkpoint.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n ops/taskservice/host-release.sh
+          bash -n ops/taskservice/publisher-ssh.sh
+          python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
+  checkpoint:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare authenticated Ubuntu age binaries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y age
+      - name: Create an encrypted archive and verify an isolated restore
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          [[ $("${SSH[@]}" root@"$HOST" uname -m) == "$(uname -m)" ]]
+          tar -C /usr/bin -cf - age age-keygen | "${SSH[@]}" root@"$HOST" 'set -e; install -d -m 0700 /run/taskservice-recovery-tools; tar -C /run/taskservice-recovery-tools --no-same-owner -xf -'
+          host_release checkpoint
+  public-browser:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install 'playwright==1.62.0'
+          "$RUNNER_TEMP/browser/bin/playwright" install --with-deps chromium
+          "$RUNNER_TEMP/browser/bin/python" - <<'PY'
+          from urllib.parse import urlparse
+          from playwright.sync_api import sync_playwright, expect
+          origin = 'https://taskservice.smarbiz.sbs'
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              for width in (390, 1366):
+                  page = browser.new_page(viewport={'width': width, 'height': 844})
+                  response = page.goto(origin, wait_until='domcontentloaded', timeout=20000)
+                  assert response and response.ok and urlparse(page.url).netloc == 'taskservice.smarbiz.sbs'
+                  expect(page.locator('h1').first).to_be_visible(timeout=15000)
+                  session = page.request.get(origin + '/api/v1/session')
+                  assert session.ok
+                  flags = session.json()
+                  assert flags['signedIn'] is False
+                  assert page.request.get(origin + '/api/v1/platform/overview').status in (401,403)
+                  assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+                  print(f'PUBLIC_BROWSER_WIDTH={width} PUBLIC_DOCUMENT_HTTP={response.status} GUEST_SESSION_OK=true DEMO={flags.get("demo") is True}')
+                  page.close()
+              browser.close()
+          PY

@@ -24,7 +24,7 @@ SSH=(ssh -i "$tmp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no
 # Read the complete script before invoking Compose so child processes cannot consume it.
 host_release() {
   local operation=$1 revision=${2:-}
-  [[ $operation =~ ^(preflight|rehearse|release|rollback)$ ]]
+  [[ $operation =~ ^(checkpoint|preflight|rehearse|release|rollback)$ ]]
   [[ -z $revision || $revision =~ ^[a-f0-9]{40}$ ]]
   local remote_command
   printf -v remote_command 'script=$(cat); exec bash -euc "$script" -- %q %q' "$operation" "$revision"

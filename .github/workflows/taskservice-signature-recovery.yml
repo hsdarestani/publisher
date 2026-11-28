@@ -1,0 +1,45 @@
+name: TaskService scanner signature recovery
+on:
+  pull_request:
+    paths: ['.github/workflows/taskservice-signature-recovery.yml']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-signature-recovery.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n ops/taskservice/refresh-signatures.sh
+          bash -n ops/taskservice/publisher-ssh.sh
+          python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
+  refresh:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Refresh signatures using the configured updater and verify readiness
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec bash -euc "$script"' < ops/taskservice/refresh-signatures.sh

@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y age
-      - name: Create an encrypted archive and verify an isolated restore
+      - name: Create and restore an encrypted checkpoint with bounded PostgreSQL memory
         env:
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}

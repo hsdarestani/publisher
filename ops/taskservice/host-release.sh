@@ -83,7 +83,25 @@ check_capacity() {
   free_db=$(df -PB1 "$dbpath" | awk 'NR==2 {print $4}')
   free_image=$(df -PB1 "$(docker info --format '{{.DockerRootDir}}')" | awk 'NR==2 {print $4}')
   printf 'HOST_AVAILABLE_BYTES=%s SLICE_HEADROOM_BYTES=%s DB_BYTES=%s DB_DISK_AVAILABLE_BYTES=%s IMAGE_DISK_AVAILABLE_BYTES=%s\n' "$mem" "$headroom" "$bytes" "$free_db" "$free_image"
-  # Cover a disposable restore, PostgreSQL WAL, and the capped migration container.
+  if [[ $phase == checkpoint ]]; then
+    # The small-database rehearsal uses one existing PostgreSQL backend. No migration container runs.
+    # Bound the supported input, memory-intensive index builds, process capacity and current pressure.
+    local cg="/sys/fs/cgroup$group" dbpid dbcg dbmax dbcurrent tasks task_limit
+    dbpid=$(docker inspect -f '{{.State.Pid}}' "$(compose ps -q db)")
+    dbcg=$(awk -F: '$1=="0" {print $3}' "/proc/$dbpid/cgroup")
+    [[ $dbcg == "$group/"* ]] || die 'CHECKPOINT_GATE: database outside expected slice'
+    dbmax=$(cat "/sys/fs/cgroup$dbcg/memory.max")
+    dbcurrent=$(cat "/sys/fs/cgroup$dbcg/memory.current")
+    tasks=$(cat "$cg/pids.current"); task_limit=$(cat "$cg/pids.max")
+    [[ $dbmax =~ ^[0-9]+$ && $task_limit =~ ^[0-9]+$ ]] || die 'CHECKPOINT_GATE: limits unavailable'
+    (( bytes <= 32*1024*1024 && free_db > 3*bytes+256*1024*1024 &&
+       mem > 256*1024*1024 && headroom > 128*1024*1024 && dbmax-dbcurrent > 64*1024*1024 &&
+       task_limit-tasks >= 16 )) || die 'CHECKPOINT_GATE: small-database recovery budget unavailable'
+    awk '$1=="full" {split($2,a,"="); ok=(a[2]+0 < 1)} END {exit !ok}' "$cg/memory.pressure" ||
+      die 'CHECKPOINT_GATE: sustained memory pressure'
+    return
+  fi
+  # The release also starts a 256 MiB migration container.
   ((free_db > 3 * bytes + 256 * 1024 * 1024 && mem > 256 * 1024 * 1024 && headroom > 256 * 1024 * 1024)) ||
     die 'CAPACITY_GATE: insufficient current restore or migration headroom'
 }
@@ -108,7 +126,7 @@ backup_and_restore() (
   sql postgres -c "CREATE DATABASE $scratch TEMPLATE template0" >/dev/null
   created=true
   age -d -i "$TASKSERVICE_RECOVERY_IDENTITY" "$tmp/postgres.age" |
-    compose exec -T db pg_restore -U postgres --exit-on-error --single-transaction --dbname="$scratch"
+    compose exec -T -e 'PGOPTIONS=-c maintenance_work_mem=16MB -c work_mem=2MB -c max_parallel_maintenance_workers=0 -c statement_timeout=180000 -c lock_timeout=10000' db pg_restore -U postgres --exit-on-error --single-transaction --dbname="$scratch"
   sql "$scratch" <<'SQL'
 DO $$ BEGIN
  IF NOT EXISTS (SELECT FROM ts.tenants) OR NOT EXISTS (SELECT FROM public."__EFMigrationsHistory") THEN
@@ -162,12 +180,19 @@ if [[ $phase == checkpoint ]]; then
   dbid=$(compose ps -q db)
   [[ $(docker inspect -f '{{.State.Health.Status}}' "$dbid") == healthy ]]
   timeout 8 docker exec "$dbid" pg_isready -t 3 -U postgres -d taskservice >/dev/null
-  check_capacity
   # Report only known readiness categories, never raw application log records or configuration.
   apiid=$(compose ps -q api)
   curl --max-time 8 -s -o /dev/null -w 'PUBLIC_READY_HTTP=%{http_code}\n' https://taskservice.smarbiz.sbs/health/ready || true
   docker logs --since 30m --tail 500 "$apiid" 2>&1 |
     sed -nE 's/.*TaskService readiness blocked at (configuration|tenant|identity|scanner|scanner-signatures) \(([A-Za-z0-9]+)\).*/API_READINESS=\1 REASON=\2/p' | tail -1
+  for mode in configured canonical; do
+    if [[ $mode == configured ]]; then
+      timeout 10 docker exec "$apiid" sh -c 'curl --max-time 6 -so /dev/null -w "API_CONFIGURED_HOST_READY=%{http_code}\n" -H "Host: $TASKSERVICE_HEALTH_HOST" http://127.0.0.1:8080/health/ready' || true
+    else
+      timeout 10 docker exec "$apiid" curl --max-time 6 -so /dev/null -w 'API_CANONICAL_HOST_READY=%{http_code}\n' -H 'Host: taskservice.smarbiz.sbs' http://127.0.0.1:8080/health/ready || true
+    fi
+  done
+  check_capacity
   export PATH="/run/taskservice-recovery-tools:$PATH"
   if (load_backup_config) >/dev/null 2>&1; then
     load_backup_config

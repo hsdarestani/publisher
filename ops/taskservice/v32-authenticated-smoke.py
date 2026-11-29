@@ -27,7 +27,9 @@ def check(condition, label):
 def client(workforce=True):
     opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()), StopRedirect())
     def call(path, payload=None, token=None):
-        headers = {"Accept": "application/json", "Origin": ORIGIN}
+        headers = {"Accept": "application/json", "User-Agent": "curl/8.0.1"}
+        if payload is not None:
+            headers["Origin"] = ORIGIN
         if workforce:
             headers["X-TaskService-Session"] = "workforce"
         if token:
@@ -46,8 +48,10 @@ def client(workforce=True):
 
 def session(call, signed):
     status, data = call("/session")
-    check(status == 200 and data["demo"] is True and data["native"] is True and
-          data["mailEnabled"] is False and data["signedIn"] is signed, "Demo session gate")
+    check(status == 200 and isinstance(data, dict), f"Demo session HTTP {status}")
+    flags = {key: data.get(key) for key in ("demo", "native", "mailEnabled", "signedIn")}
+    check(flags == {"demo": True, "native": True, "mailEnabled": False, "signedIn": signed},
+          f"Demo session gate: {flags}; expected signedIn={signed}")
     return data
 
 def credentials(alias):

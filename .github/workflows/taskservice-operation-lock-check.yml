@@ -1,0 +1,69 @@
+name: TaskService operation lock diagnostic
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-operation-lock-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inspect existing lock without deleting it or stopping processes
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" root@"$HOST" 'timeout 20 python3 -' <<'PY'
+          import os, pathlib, fcntl, re
+          path = pathlib.Path("/run/lock/taskservice-release.lock")
+          if not path.exists():
+              print("LOCK=absent")
+              raise SystemExit(0)
+          with path.open("rb") as f:
+              try:
+                  fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+              except BlockingIOError:
+                  print("LOCK=held")
+              else:
+                  print("LOCK=free")
+                  raise SystemExit(0)
+              target = os.fstat(f.fileno())
+              uptime = float(pathlib.Path("/proc/uptime").read_text().split()[0])
+              ticks = os.sysconf("SC_CLK_TCK")
+              for p in pathlib.Path("/proc").iterdir():
+                  if not p.name.isdigit():
+                      continue
+                  try:
+                      matched = []
+                      for fd in (p/"fd").iterdir():
+                          try:
+                              st = fd.stat()
+                              if (st.st_dev, st.st_ino) == (target.st_dev, target.st_ino):
+                                  matched.append(fd.name)
+                          except OSError:
+                              continue
+                      if not matched:
+                          continue
+                      stat = (p/"stat").read_text().rsplit(")", 1)[1].split()
+                      cmd = (p/"cmdline").read_bytes()
+                      comm = re.sub(r"[^a-zA-Z0-9._-]", "_", (p/"comm").read_text().strip())[:32]
+                      kind = ("signature_refresh" if b"UPDATER=daemon_woken" in cmd and b"SIGNATURE_GATE" in cmd else
+                              "release_script" if b"backup_and_restore()" in cmd and b"capture_previous()" in cmd else
+                              "resource_recovery" if b"RECOVERY_ROLLBACK" in cmd and b"TasksMax" in cmd else
+                              "docker_client" if comm == "docker" else "other")
+                      print(f"LOCK_FD_PID={p.name} PARENT={stat[1]} STATE={stat[0]} AGE_SECONDS={max(0,int(uptime-int(stat[19])/ticks))} COMM={comm} KIND={kind} FDS={','.join(matched)}")
+                  except (OSError, ValueError, IndexError):
+                      continue
+          PY

@@ -23,10 +23,11 @@ SSH=(ssh -i "$tmp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no
 
 # Read the complete script before invoking Compose so child processes cannot consume it.
 host_release() {
-  local operation=$1 revision=${2:-}
+  local operation=$1 revision=${2:-} backup_scope=${3:-off_host}
   [[ $operation =~ ^(checkpoint|preflight|rehearse|release|rollback)$ ]]
   [[ -z $revision || $revision =~ ^[a-f0-9]{40}$ ]]
+  [[ $backup_scope == off_host || $backup_scope == demo_local ]]
   local remote_command
-  printf -v remote_command 'script=$(cat); exec bash -euc "$script" -- %q %q' "$operation" "$revision"
+  printf -v remote_command 'script=$(cat); exec bash -euc "$script" -- %q %q %q' "$operation" "$revision" "$backup_scope"
   "${SSH[@]}" root@"$HOST" "$remote_command" < ops/taskservice/host-release.sh
 }

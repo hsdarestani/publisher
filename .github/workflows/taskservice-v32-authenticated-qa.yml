@@ -1,0 +1,44 @@
+name: TaskService V3.2 authenticated demo smoke
+on:
+  pull_request:
+    paths: ['.github/workflows/taskservice-v32-authenticated-qa.yml', 'ops/taskservice/v32-authenticated-smoke.py']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-v32-authenticated-qa.yml', 'ops/taskservice/v32-authenticated-smoke.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n ops/taskservice/publisher-ssh.sh
+          python3 -m py_compile ops/taskservice/v32-authenticated-smoke.py
+  smoke:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify deployed revision and synthetic roles without enabling features
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" root@"$HOST" 'set -eu; for svc in api worker; do test "$(docker inspect -f "{{index .Config.Labels \"org.opencontainers.image.revision\"}}" taskservice-$svc-1)" = f8da6593d64079fe4740402550a4faefe4f155b5; done; docker exec taskservice-api-1 sh -c "test \"\$Demo__Enabled\" = true && test \"\$Mail__DeliveryMode\" = disabled"; exec python3 -I -' < ops/taskservice/v32-authenticated-smoke.py

@@ -1,0 +1,115 @@
+name: TaskService capacity stabilization
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-capacity-stabilization.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+jobs:
+  stabilize:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Sample actual container budgets and safely relieve slice throttling
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          cat > "$RUNNER_TEMP/stabilize.sh" <<'REMOTE'
+          set -euo pipefail
+          exec 9>/run/lock/taskservice-release.lock
+          flock -w 12 9 || { echo 'CAPACITY_GATE=operation_active'; exit 1; }
+          cg=/sys/fs/cgroup/taskservice.slice
+          docker() { timeout --kill-after=2s 8s docker "$@" 9>&-; }
+          avail() { awk '/^MemAvailable:/ {print $2}' /proc/meminfo; }
+          full() { awk '$1=="full" {split($2,a,"="); print a[2]}' "$cg/memory.pressure"; }
+          event() { awk -v key="$1" '$1==key {print $2}' "$cg/memory.events"; }
+          cohost() {
+            curl -fsS --max-time 8 -o /dev/null https://publisher.smarbiz.sbs/healthz/ &&
+            curl -fsS --max-time 8 -o /dev/null https://reimflow.smarbiz.sbs/
+          }
+          session() {
+            curl -fsS --max-time 8 https://taskservice.smarbiz.sbs/api/v1/session |
+              python3 -c 'import json,sys; x=json.load(sys.stdin); sys.exit(0 if x.get("signedIn") is False else 1)'
+          }
+          snapshot() {
+            local svc id pid path
+            printf 'HOST_TOTAL_KIB=%s HOST_AVAILABLE_KIB=%s\n' "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" "$(avail)"
+            for metric in memory.current memory.high memory.max memory.swap.current pids.current pids.max; do
+              printf 'SLICE_%s=%s\n' "$metric" "$(cat "$cg/$metric")"
+            done
+            printf 'MEMORY_FULL_PSI=%s OOM=%s OOM_KILL=%s\n' "$(full)" "$(event oom)" "$(event oom_kill)"
+            for svc in db api worker scanner; do
+              id=$(docker ps -q --filter label=com.docker.compose.project=taskservice --filter "label=com.docker.compose.service=$svc")
+              [[ $id =~ ^[a-f0-9]{12,64}$ ]] || { echo "SERVICE=$svc ID_UNAVAILABLE"; return 1; }
+              pid=$(docker inspect -f '{{.State.Pid}}' "$id")
+              path=$(awk -F: '$1=="0" {print $3}' "/proc/$pid/cgroup")
+              [[ $path == /taskservice.slice/* ]] || return 1
+              printf 'SERVICE=%s HEALTH=%s MEM_BYTES=%s MEM_LIMIT=%s TASKS=%s ANON_BYTES=%s FILE_BYTES=%s\n' "$svc" \
+                "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id")" \
+                "$(cat "/sys/fs/cgroup$path/memory.current")" "$(cat "/sys/fs/cgroup$path/memory.max")" "$(cat "/sys/fs/cgroup$path/pids.current")" \
+                "$(awk '$1=="anon"{print $2}' "/sys/fs/cgroup$path/memory.stat")" "$(awk '$1=="file"{print $2}' "/sys/fs/cgroup$path/memory.stat")"
+            done
+          }
+          [[ $(systemctl show taskservice.slice -p ControlGroup --value) == /taskservice.slice ]]
+          [[ $(cat "$cg/memory.max") == 1610612736 ]]
+          old_high=$(cat "$cg/memory.high")
+          [[ $old_high == 1363148800 || $old_high == 1572864000 ]]
+          snapshot
+          cohost || { echo 'CAPACITY_GATE=cohost_not_healthy'; exit 1; }
+          (( $(avail) >= 393216 )) || { echo 'CAPACITY_GATE=host_reserve_low'; exit 1; }
+          if [[ $old_high == 1363148800 ]] && awk -v p="$(full)" 'BEGIN{exit !(p>=5)}'; then
+            [[ $(cat "$cg/memory.current") -ge $old_high ]] || { echo 'CAPACITY_GATE=pressure_not_attributed_to_soft_limit'; exit 1; }
+            baseline_oom=$(event oom_kill)
+            changed=1
+            committed=0
+            cleanup() {
+              rc=$?
+              if ((changed && !committed)); then
+                systemctl set-property --runtime taskservice.slice "MemoryHigh=$old_high" &&
+                  echo 'SOFT_LIMIT_ROLLBACK=verified' || echo 'SOFT_LIMIT_ROLLBACK=failed'
+              fi
+              exit "$rc"
+            }
+            trap cleanup EXIT
+            trap 'exit 143' TERM HUP INT
+            systemctl set-property --runtime taskservice.slice MemoryHigh=1500M
+            [[ $(cat "$cg/memory.max") == 1610612736 && $(cat "$cg/memory.high") == 1572864000 ]]
+            echo 'SOFT_LIMIT_TRIAL=active_hard_cap_unchanged'
+            good=0
+            for attempt in {1..12}; do
+              sleep 5
+              printf 'SAMPLE=%s HOST_AVAILABLE_KIB=%s MEMORY_FULL_PSI=%s OOM_KILL=%s\n' "$attempt" "$(avail)" "$(full)" "$(event oom_kill)"
+              (( $(avail) >= 327680 && $(event oom_kill) == baseline_oom )) || { echo 'CAPACITY_GATE=reserve_or_oom'; exit 1; }
+              if awk -v p="$(full)" 'BEGIN{exit !(p<2)}' && session && cohost; then good=$((good+1)); else good=0; fi
+              if ((good>=3)); then
+                snapshot
+                committed=1
+                echo 'SOFT_LIMIT_TRIAL=verified_runtime_only'
+                echo 'No database, image, hard memory cap or unrelated service changes.'
+                exit 0
+              fi
+            done
+            snapshot
+            echo 'CAPACITY_GATE=insufficient_stable_headroom'
+            exit 1
+          fi
+          echo 'SOFT_LIMIT_TRIAL=not_needed_or_already_adjusted'
+          snapshot
+          session && cohost
+          REMOTE
+          bash -n "$RUNNER_TEMP/stabilize.sh"
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec bash -euc "$script"' < "$RUNNER_TEMP/stabilize.sh"

@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# Run only against the existing TaskService scanner and its configured update channel.
+# Scoped signature recovery. Avoid Docker exec for scanner protocol and updater signaling.
 set -euo pipefail
 cd /opt/taskservice
 exec 9>/run/lock/taskservice-release.lock
 flock -w 15 9 || { echo 'Another TaskService operation is active'; exit 1; }
-# Never pass the lock FD to Docker clients, and bound potentially hung exec calls.
-docker() { timeout --kill-after=3s 25s docker "$@" 9>&-; }
+docker() { timeout --kill-after=3s 12s docker "$@" 9>&-; }
 compose() { docker compose -p taskservice -f compose.yaml -f compose-lowmem.experimental.yaml "$@"; }
+echo 'SIGNATURE_STAGE=locate'
 scanner=$(compose ps -q scanner)
-api=$(compose ps -q api)
-ready() { docker exec "$api" curl --max-time 6 -fsS -o /dev/null -H 'Host: taskservice.smarbiz.sbs' http://127.0.0.1:8080/health/ready; }
+test -n "$scanner"
+ready() { curl -fsS --max-time 8 -o /dev/null https://taskservice.smarbiz.sbs/health/ready; }
 if ready 2>/dev/null; then echo 'API_READY=already_healthy'; exit; fi
 test "$(docker inspect -f '{{.State.Health.Status}}' "$scanner")" = healthy
+pid=$(docker inspect -f '{{.State.Pid}}' "$scanner")
+[[ $pid =~ ^[1-9][0-9]*$ ]]
+root=/proc/$pid/root
 cg=/sys/fs/cgroup/taskservice.slice
 capacity() {
   local current limit available
@@ -21,58 +24,98 @@ capacity() {
   awk '$1=="full" {split($2,a,"="); ok=(a[2]+0 < 1)} END {exit !ok}' "$cg/memory.pressure"
 }
 capacity || { echo 'SIGNATURE_GATE=insufficient_headroom'; exit 1; }
-docker exec "$scanner" grep -Eiq '^ConcurrentDatabaseReload[[:space:]]+no([[:space:]]|$)' /etc/clamav/clamd.conf
-version() {
-  docker exec "$scanner" sh -c 'printf "nVERSION\n" | nc -w 4 127.0.0.1 3310' |
-    sed -nE 's@^ClamAV [0-9.]+/([0-9]+)/([[:alnum:] :+-]+).*$@LOADED_REVISION=\1 BUILT=\2@p'
+grep -Eiq '^ConcurrentDatabaseReload[[:space:]]+no([[:space:]]|$)' "$root/etc/clamav/clamd.conf"
+echo 'SIGNATURE_STAGE=protocol'
+clam_command() {
+  timeout --kill-after=2s 8s nsenter -t "$pid" -n python3 - "$1" 9>&- <<'PY'
+import socket,re,sys
+cmd=sys.argv[1]
+assert cmd in ("VERSION","RELOAD")
+with socket.create_connection(("127.0.0.1",3310),timeout=3) as s:
+    s.sendall(("z"+cmd).encode()+b"\0")
+    b=bytearray()
+    while len(b)<1024 and 0 not in b:
+        chunk=s.recv(1024-len(b))
+        if not chunk: break
+        b.extend(chunk)
+assert 0 in b, "unterminated response"
+reply=bytes(b).split(b"\0",1)[0]
+if cmd=="VERSION":
+    m=re.fullmatch(rb"ClamAV [\w.()+~-]+/(\d{1,18})/([A-Za-z0-9 :+-]{1,48})",reply)
+    assert m, "unexpected version format"
+    print("LOADED_REVISION="+m[1].decode()+" BUILT="+m[2].decode())
+else:
+    assert reply==b"RELOADING", "reload rejected"
+    print("SIGNATURE_RELOAD=accepted")
+PY
 }
 disk_version() {
-  docker exec "$scanner" sh -c 'for f in /var/lib/clamav/daily.cld /var/lib/clamav/daily.cvd; do
-    [ ! -f "$f" ] || head -c 512 "$f" | cut -d: -f3; done' |
-    sed -nE '/^[0-9]+$/p' | sort -nr | head -1
+  python3 - "$root" <<'PY'
+from pathlib import Path
+import sys
+versions=[]
+for name in ("daily.cld","daily.cvd"):
+    p=Path(sys.argv[1])/"var/lib/clamav"/name
+    if p.is_file():
+        with p.open("rb") as f:
+            fields=f.read(512).split(b":")
+        if len(fields)>2 and fields[0]==b"ClamAV-VDB" and fields[2].isdigit():
+            versions.append(int(fields[2]))
+if versions: print(max(versions))
+PY
 }
-version
+clam_command VERSION
 echo "DISK_DAILY_REVISION=$(disk_version)"
-docker exec "$scanner" sh -c '
-  if grep -Eiq "^[[:space:]]*PrivateMirror[[:space:]]+" /etc/clamav/freshclam.conf; then echo UPDATER_SOURCE=private_mirror;
-  elif grep -Eiq "^[[:space:]]*DatabaseMirror[[:space:]]+database\.clamav\.net[[:space:]]*$" /etc/clamav/freshclam.conf; then echo UPDATER_SOURCE=official_configured;
-  else echo UPDATER_SOURCE=other_or_default; fi
-  if command -v nslookup >/dev/null; then nslookup -type=TXT current.cvd.clamav.net 2>/dev/null || true; fi
-' | python3 -c '
-import re,sys
-for line in sys.stdin:
-    if re.fullmatch(r"UPDATER_SOURCE=[a-z_]+\n?",line): print(line.strip())
-    for m in re.finditer(r"[0-9]+\.[0-9]+\.[0-9]+[^:\s]*:\d+:(\d+):(\d{9,12}):",line):
-        print("SCANNER_DNS_DAILY="+m[1]+" DNS_TIMESTAMP="+m[2])'
-# Only wake a daemon that has installed a USR1 handler. An update already in progress can finish.
-docker exec -i "$scanner" sh -se <<'CLAM'
-pid=$(pidof freshclam || true)
-if [ -z "$pid" ]; then echo 'UPDATER=one_shot'; exec freshclam --quiet; fi
-case "$pid" in *' '*) echo 'UPDATER=ambiguous'; exit 1;; esac
-handled=$(awk '/^SigCgt:/ {print $2}' "/proc/$pid/status")
-if [ $((0x$handled & 512)) -ne 0 ]; then
-  kill -USR1 "$pid"; echo 'UPDATER=daemon_woken'
+if grep -Eiq '^[[:space:]]*PrivateMirror[[:space:]]+' "$root/etc/clamav/freshclam.conf"; then
+  echo UPDATER_SOURCE=private_mirror
+elif grep -Eiq '^[[:space:]]*DatabaseMirror[[:space:]]+database\.clamav\.net[[:space:]]*$' "$root/etc/clamav/freshclam.conf"; then
+  echo UPDATER_SOURCE=official_configured
 else
-  echo 'UPDATER=daemon_busy'
+  echo UPDATER_SOURCE=other_or_default
 fi
-CLAM
-# Retain the configured safety and freshness checks. Reload only when the on-disk daily revision is newer.
+echo 'SIGNATURE_STAGE=updater'
+# Signal only the unique freshclam daemon in the verified scanner container.
+pids=$(docker top "$scanner" -eo pid,comm | awk '$2=="freshclam" {print $1}')
+if [[ $pids =~ ^[1-9][0-9]*$ ]]; then
+  python3 - "$pid" "$pids" 9>&- <<'PY'
+import os,pathlib,signal,sys
+init,updater=map(int,sys.argv[1:])
+p=pathlib.Path("/proc")/str(updater)
+fd=os.pidfd_open(updater)
+try:
+    assert (p/"comm").read_text().strip()=="freshclam"
+    assert (p/"cgroup").read_bytes()==(pathlib.Path("/proc")/str(init)/"cgroup").read_bytes()
+    mask=next(x.split()[1] for x in (p/"status").read_text().splitlines() if x.startswith("SigCgt:"))
+    if int(mask,16)&(1<<(signal.SIGUSR1-1)):
+        signal.pidfd_send_signal(fd,signal.SIGUSR1)
+        print("UPDATER=daemon_woken")
+    else:
+        print("UPDATER=daemon_busy")
+finally:
+    os.close(fd)
+PY
+elif [[ -z $pids ]]; then
+  echo 'UPDATER=no_daemon; not starting concurrent updater'
+  exit 1
+else
+  echo 'UPDATER=ambiguous'
+  exit 1
+fi
 reloaded=0
 for attempt in {1..12}; do
-  if ready 2>/dev/null; then version; echo 'API_READY=healthy'; exit; fi
-  loaded=$(version | sed -nE 's/^LOADED_REVISION=([0-9]+) .*/\1/p')
+  if ready 2>/dev/null; then clam_command VERSION; echo 'API_READY=healthy'; exit; fi
+  loaded=$(clam_command VERSION | sed -nE 's/^LOADED_REVISION=([0-9]+) .*/\1/p')
   disk=$(disk_version)
   if [[ $disk =~ ^[0-9]+$ && $loaded =~ ^[0-9]+$ ]] && (( disk > loaded && disk > reloaded )); then
     capacity || { echo 'SIGNATURE_GATE=reload_headroom'; exit 1; }
     echo "SIGNATURE_RELOAD_TARGET=$disk"
-    docker exec "$scanner" sh -c 'printf "nRELOAD\n" | nc -w 4 127.0.0.1 3310' | grep -q '^RELOADING'
+    clam_command RELOAD
     reloaded=$disk
   fi
   sleep 8
 done
-version
+clam_command VERSION
 echo "DISK_DAILY_REVISION=$(disk_version)"
-# Never disclose mirror URLs, proxy credentials or entire service logs.
 docker logs --since 10m --tail 400 "$scanner" 2>&1 | python3 -c '
 import sys
 s=sys.stdin.read().lower()

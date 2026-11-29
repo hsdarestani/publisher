@@ -160,6 +160,7 @@ check_capacity() {
       timeout 12 bash -c 'printf "160M\n" > "$1/memory.reclaim"' -- "/sys/fs/cgroup$group" || true
       current=$(cat "/sys/fs/cgroup$group/memory.current")
       headroom=$((limit-current))
+      mem=$(( $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) * 1024 ))
       echo "DEMO_BACKUP_HEADROOM_BYTES=$headroom"
     fi
   fi
@@ -238,12 +239,12 @@ wait_ready() {
   return 1
 }
 rollback() {
-  test -f "$release_dir/dotenv"
-  grep -Fxq "TASKSERVICE_IMAGE=taskservice:v3-$revision" .env || die 'Rollback target changed'
-  install -m 0600 "$release_dir/dotenv" .env.rollback
-  mv -fT .env.rollback .env
-  docker compose -p taskservice -f compose.yaml -f compose-lowmem.experimental.yaml -f "$release_dir/previous-images.yaml" up -d --no-deps api worker
-  wait_ready
+  test -s "$release_dir/dotenv" && test -s "$release_dir/previous-images.yaml" || return 1
+  grep -Fxq "TASKSERVICE_IMAGE=taskservice:v3-$revision" .env || return 1
+  install -m 0600 "$release_dir/dotenv" .env.rollback || return 1
+  mv -fT .env.rollback .env || return 1
+  docker compose -p taskservice -f compose.yaml -f compose-lowmem.experimental.yaml -f "$release_dir/previous-images.yaml" up -d --no-deps api worker || return 1
+  wait_ready || return 1
   echo 'ROLLBACK=previous application images restored and verified'
 }
 case "$phase" in
@@ -326,6 +327,7 @@ if ! grep -Fxq "TASKSERVICE_IMAGE=$target" .env; then
   } > "$release_dir/previous-images.yaml"
 fi
 test -s "$release_dir/dotenv"
+test -s "$release_dir/previous-images.yaml"
 maintenance=0
 restore_demo_apps() {
   local rc=$?

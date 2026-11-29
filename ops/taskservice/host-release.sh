@@ -152,7 +152,18 @@ check_capacity() {
   free_db=$(df -PB1 "$dbpath" | awk 'NR==2 {print $4}')
   free_image=$(df -PB1 "$(docker info --format '{{.DockerRootDir}}')" | awk 'NR==2 {print $4}')
   printf 'HOST_AVAILABLE_BYTES=%s SLICE_HEADROOM_BYTES=%s DB_BYTES=%s DB_DISK_AVAILABLE_BYTES=%s IMAGE_DISK_AVAILABLE_BYTES=%s\n' "$mem" "$headroom" "$bytes" "$free_db" "$free_image"
-  if [[ $phase == checkpoint ]]; then
+  if [[ $backup_scope == demo_local && $phase != checkpoint ]]; then
+    # Recover reclaimable cache only; never raise the hard cap or evict other services.
+    local filecache
+    filecache=$(awk '$1=="file" {print $2}' "/sys/fs/cgroup$group/memory.stat")
+    if ((headroom <= 128*1024*1024 && filecache >= 192*1024*1024 && mem >= 393216*1024)); then
+      timeout 12 bash -c 'printf "160M\n" > "$1/memory.reclaim"' -- "/sys/fs/cgroup$group" || true
+      current=$(cat "/sys/fs/cgroup$group/memory.current")
+      headroom=$((limit-current))
+      echo "DEMO_BACKUP_HEADROOM_BYTES=$headroom"
+    fi
+  fi
+  if [[ $phase == checkpoint || $backup_scope == demo_local ]]; then
     # The small-database rehearsal uses one existing PostgreSQL backend. No migration container runs.
     # Bound the supported input, memory-intensive index builds, process capacity and current pressure.
     local cg="/sys/fs/cgroup$group" dbpid dbcg dbmax dbcurrent tasks task_limit
@@ -315,6 +326,44 @@ if ! grep -Fxq "TASKSERVICE_IMAGE=$target" .env; then
   } > "$release_dir/previous-images.yaml"
 fi
 test -s "$release_dir/dotenv"
+maintenance=0
+restore_demo_apps() {
+  local rc=$?
+  trap - EXIT
+  if (( maintenance )); then
+    echo 'DEMO_MAINTENANCE=restoring_previous_apps'
+    if grep -Fxq "TASKSERVICE_IMAGE=$target" .env; then
+      rollback || echo 'DEMO_ROLLBACK=failed'
+    else
+      docker compose -p taskservice -f compose.yaml -f compose-lowmem.experimental.yaml -f "$release_dir/previous-images.yaml" up -d --no-deps api worker &&
+        wait_ready && echo 'DEMO_ROLLBACK=previous_apps_verified' || echo 'DEMO_ROLLBACK=failed'
+    fi
+  fi
+  exit "$rc"
+}
+if [[ $backup_scope == demo_local ]]; then
+  # Backup and isolated restore already succeeded. Stop only demo application containers,
+  # preserving the DB and current scanner; reclaim their budget before starting the migrator.
+  maintenance=1
+  trap restore_demo_apps EXIT
+  trap 'exit 143' TERM HUP INT
+  compose stop -t 20 api worker
+  for svc in api worker; do
+    cid=$(compose ps -a -q "$svc")
+    [[ -n $cid && $(docker inspect -f '{{.State.Running}}' "$cid") == false ]]
+  done
+  cg=/sys/fs/cgroup/taskservice.slice
+  limit=$(cat "$cg/memory.max")
+  current=$(cat "$cg/memory.current")
+  if ((limit-current <= 256*1024*1024)); then
+    timeout 12 bash -c 'printf "128M\n" > "$1/memory.reclaim"' -- "$cg" || true
+    current=$(cat "$cg/memory.current")
+  fi
+  mem=$(( $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) * 1024 ))
+  ((limit-current > 256*1024*1024 && mem > 384*1024*1024)) || die 'DEMO_MIGRATION_GATE: insufficient measured headroom'
+  awk '$1=="full" {split($2,a,"="); ok=(a[2]+0 < 2)} END{exit !ok}' "$cg/memory.pressure" || die 'DEMO_MIGRATION_GATE: memory pressure'
+  echo "DEMO_MIGRATION_HEADROOM_BYTES=$((limit-current))"
+fi
 TASKSERVICE_IMAGE="$target" compose run --rm -T --no-deps migrate
 # Migration precedes activation. Both images must match the schema.
 python3 - "$target" <<'PY'
@@ -331,10 +380,15 @@ os.chmod(out, 0o600)
 out.replace(path)
 PY
 if ! compose up -d --no-deps api worker || ! wait_ready; then
-  rollback
+  if [[ $backup_scope != demo_local ]]; then rollback; fi
   die 'New release failed its health checks'
 fi
 for svc in api worker; do
-  [[ $(docker inspect -f '{{.Image}}' "$(compose ps -q "$svc")") == "$(docker image inspect -f '{{.Id}}' "$target")" ]] || { rollback; die 'Running image mismatch'; }
+  [[ $(docker inspect -f '{{.Image}}' "$(compose ps -q "$svc")") == "$(docker image inspect -f '{{.Id}}' "$target")" ]] || {
+    if [[ $backup_scope != demo_local ]]; then rollback; fi
+    die 'Running image mismatch'
+  }
 done
+maintenance=0
+trap - EXIT TERM HUP INT
 echo "RELEASE_REVISION=$revision"

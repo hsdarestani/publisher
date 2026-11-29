@@ -1,10 +1,10 @@
 name: TaskService scanner signature recovery
 on:
   pull_request:
-    paths: ['.github/workflows/taskservice-signature-recovery.yml']
+    paths: ['.github/workflows/taskservice-signature-recovery.yml', 'ops/taskservice/refresh-signatures.sh']
   push:
     branches: [main]
-    paths: ['.github/workflows/taskservice-signature-recovery.yml']
+    paths: ['.github/workflows/taskservice-signature-recovery.yml', 'ops/taskservice/refresh-signatures.sh']
   workflow_dispatch:
 permissions:
   contents: read

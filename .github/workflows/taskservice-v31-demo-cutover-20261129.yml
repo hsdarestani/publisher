@@ -23,6 +23,7 @@ jobs:
           bash -n ops/taskservice/publisher-ssh.sh
           bash -n ops/taskservice/host-release.sh
           python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
+          python3 -m py_compile ops/taskservice/v31-live-smoke.py
   verify:
     needs: validate
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

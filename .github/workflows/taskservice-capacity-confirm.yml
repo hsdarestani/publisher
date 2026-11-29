@@ -1,0 +1,104 @@
+name: TaskService confirm stable resource tuning
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-capacity-confirm.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+jobs:
+  confirm:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Confirm scanner freshness, resource reserve and co-host health before persisting soft threshold
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          cat > "$RUNNER_TEMP/confirm.sh" <<'REMOTE'
+          set -euo pipefail
+          exec 9>/run/lock/taskservice-release.lock
+          flock -w 12 9 || { echo 'CONFIRM_GATE=operation_active'; exit 1; }
+          cg=/sys/fs/cgroup/taskservice.slice
+          docker() { timeout --kill-after=2s 8s docker "$@" 9>&-; }
+          avail() { awk '/^MemAvailable:/ {print $2}' /proc/meminfo; }
+          full() { awk '$1=="full" {split($2,a,"="); print a[2]}' "$cg/memory.pressure"; }
+          event() { awk -v key="$1" '$1==key {print $2}' "$cg/memory.events"; }
+          svc_id() {
+            local id
+            id=$(docker ps -q --filter label=com.docker.compose.project=taskservice --filter "label=com.docker.compose.service=$1")
+            [[ $id =~ ^[a-f0-9]{12,64}$ ]] || return 1
+            printf '%s' "$id"
+          }
+          health() {
+            local svc id state
+            for svc in db api scanner worker; do
+              id=$(svc_id "$svc") || return 1
+              state=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id") || return 1
+              printf 'SERVICE=%s HEALTH=%s\n' "$svc" "$state"
+              [[ $state == healthy || ( $svc == worker && $state == running ) ]] || return 1
+            done
+            curl -fsS --max-time 8 -o /dev/null https://taskservice.smarbiz.sbs/health/ready &&
+            curl -fsS --max-time 8 https://taskservice.smarbiz.sbs/api/v1/session |
+              python3 -c 'import json,sys; x=json.load(sys.stdin); sys.exit(0 if x.get("signedIn") is False else 1)' &&
+            curl -fsS --max-time 8 -o /dev/null https://publisher.smarbiz.sbs/healthz/ &&
+            curl -fsS --max-time 8 -o /dev/null https://reimflow.smarbiz.sbs/
+          }
+          scanner_version() {
+            local id pid
+            id=$(svc_id scanner)
+            pid=$(docker inspect -f '{{.State.Pid}}' "$id")
+            [[ $pid =~ ^[1-9][0-9]*$ ]]
+            timeout --kill-after=2s 8s nsenter -t "$pid" -n python3 - 9>&- <<'PY'
+          import datetime,re,socket
+          with socket.create_connection(("127.0.0.1",3310),timeout=3) as s:
+              s.sendall(b"zVERSION\0")
+              b=bytearray()
+              while len(b)<1024 and 0 not in b:
+                  chunk=s.recv(1024-len(b))
+                  if not chunk: break
+                  b.extend(chunk)
+          assert 0 in b
+          m=re.fullmatch(rb"ClamAV [\w.()+~-]+/(\d{1,18})/([A-Za-z0-9 :+-]{1,48})",bytes(b).split(b"\0",1)[0])
+          assert m
+          built=datetime.datetime.strptime(m[2].decode(),"%a %b %d %H:%M:%S %Y").replace(tzinfo=datetime.timezone.utc)
+          age=(datetime.datetime.now(datetime.timezone.utc)-built).total_seconds()/3600
+          print(f"SCANNER_REVISION={int(m[1])} SIGNATURE_AGE_HOURS={age:.2f}")
+          assert -1 <= age <= 72
+          PY
+          }
+          [[ $(systemctl show taskservice.slice -p ControlGroup --value) == /taskservice.slice ]]
+          [[ $(cat "$cg/memory.max") == 1610612736 && $(cat "$cg/memory.high") == 1572864000 && $(cat "$cg/memory.swap.max") == 0 ]]
+          initial_oom=$(event oom_kill)
+          initial_events=$(event oom)
+          for sample in {1..4}; do
+            echo "SAMPLE=$sample HOST_AVAILABLE_KIB=$(avail) MEMORY_FULL_PSI=$(full) OOM_KILL=$(event oom_kill) MEMORY_BYTES=$(cat "$cg/memory.current")"
+            (( $(avail) >= 393216 && $(event oom_kill) == initial_oom && $(event oom) == initial_events )) || { echo 'CONFIRM_GATE=reserve_or_oom'; exit 1; }
+            awk -v p="$(full)" 'BEGIN{exit !(p<2)}' || { echo 'CONFIRM_GATE=memory_pressure'; exit 1; }
+            health || { echo 'CONFIRM_GATE=service_health'; exit 1; }
+            scanner_version
+            if ((sample<4)); then sleep 15; fi
+          done
+          # Keep the already verified runtime value across reboot, without changing the hard cap.
+          systemctl set-property taskservice.slice MemoryHigh=1500M
+          [[ $(cat "$cg/memory.max") == 1610612736 && $(cat "$cg/memory.high") == 1572864000 ]]
+          [[ $(systemctl show taskservice.slice -p MemoryHigh --value) == 1572864000 ]]
+          echo 'SOFT_LIMIT_PERSISTED=verified'
+          health
+          echo 'PUBLIC_READY_AND_COHOSTS=verified'
+          REMOTE
+          bash -n "$RUNNER_TEMP/confirm.sh"
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec bash -euc "$script"' < "$RUNNER_TEMP/confirm.sh"

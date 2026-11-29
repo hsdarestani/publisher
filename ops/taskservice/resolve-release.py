@@ -36,8 +36,17 @@ def resolve(number, validated_revision=None):
             raise ValueError("The tested revision differs from the merged application source")
         revision = validated_revision
     runs = api(f"actions/workflows/taskservice-v2.yml/runs?head_sha={revision}&event=pull_request&per_page=100")
-    eligible = [run for run in runs["workflow_runs"] if run["head_sha"] == revision
-                and any(p["number"] == int(number) for p in run["pull_requests"])]
+    def from_pr(run):
+        linked = run.get("pull_requests", [])
+        if linked:
+            return any(p["number"] == int(number) for p in linked)
+        # GitHub may omit the PR association after merging. The immutable head,
+        # workflow, event, originating repository and PR head branch must match.
+        return (run.get("event") == "pull_request"
+                and run.get("head_branch") == pr["head"].get("ref")
+                and bool(run.get("head_branch"))
+                and (run.get("head_repository") or {}).get("full_name") == repo)
+    eligible = [run for run in runs["workflow_runs"] if run["head_sha"] == revision and from_pr(run)]
     if not eligible or max(eligible, key=lambda run: (run["id"], run["run_attempt"]))["conclusion"] != "success":
         raise ValueError("The latest validation for this PR revision must pass")
     return revision

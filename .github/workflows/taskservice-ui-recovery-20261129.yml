@@ -1,0 +1,131 @@
+name: TaskService UI recovery demo release (2026-11-29)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-ui-recovery-20261129.yml']
+  pull_request:
+    paths: ['.github/workflows/taskservice-ui-recovery-20261129.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n ops/taskservice/publisher-ssh.sh
+          bash -n ops/taskservice/host-release.sh
+          python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
+          python3 -m py_compile ops/taskservice/ui-recovery-live-smoke.py
+  verify:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 45
+    env:
+      PHASE: release
+      BACKUP_SCOPE: demo_local
+      DEMO_CONFIRMED: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Authorize explicit demo-only backup scope
+        run: |
+          set -euo pipefail
+          case "$BACKUP_SCOPE" in
+            off_host) ;;
+            demo_local) [[ "$GITHUB_REF" == refs/heads/main && "$DEMO_CONFIRMED" == true && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]] ;;
+            *) exit 1 ;;
+          esac
+      - name: Prepare authenticated age tools for a demo checkpoint
+        if: env.BACKUP_SCOPE == 'demo_local'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y age
+      - name: Verify Publisher and TaskService availability, capacity and backup configuration
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          if [[ "$BACKUP_SCOPE" == demo_local ]]; then
+            [[ $("${SSH[@]}" root@"$HOST" uname -m) == "$(uname -m)" ]]
+            tar -C /usr/bin -cf - age age-keygen | "${SSH[@]}" root@"$HOST" 'set -e; install -d -m 0700 /run/taskservice-recovery-tools; tar -C /run/taskservice-recovery-tools --no-same-owner -xf -'
+          fi
+          host_release preflight "" "$BACKUP_SCOPE"
+      - name: Rehearse encrypted backup and isolated restore
+        if: env.PHASE == 'rehearse'
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          host_release rehearse "" "$BACKUP_SCOPE"
+      - name: Resolve merged release tree and successful validation
+        if: env.PHASE == 'release'
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_PR: '8'
+          SOURCE_VALIDATED_SHA: 'c5d35b4c4b932ea79c89a06f42930571e0e8a329'
+        run: python3 ops/taskservice/resolve-release.py
+      - uses: actions/checkout@v4
+        if: env.PHASE == 'release'
+        with:
+          repository: hsdarestani/taskservice
+          ref: ${{ steps.source.outputs.sha }}
+          path: taskservice-src
+          persist-credentials: false
+      - name: Build the validated image off-server
+        if: env.PHASE == 'release'
+        env:
+          REVISION: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C taskservice-src rev-parse HEAD)" = "$REVISION"
+          docker build --label "org.opencontainers.image.revision=$REVISION" -f taskservice-src/v2/Dockerfile -t "taskservice:v3-$REVISION" taskservice-src
+      - name: Prepare public browser checks
+        if: env.PHASE == 'release'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install 'playwright==1.62.0'
+          "$RUNNER_TEMP/smoke/bin/playwright" install --with-deps chromium
+      - name: Back up, restore, migrate and verify both services
+        if: env.PHASE == 'release'
+        env:
+          REVISION: ${{ steps.source.outputs.sha }}
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          bytes=$(docker image inspect -f '{{.Size}}' "taskservice:v3-$REVISION")
+          [[ $bytes =~ ^[1-9][0-9]*$ ]]
+          available=$("${SSH[@]}" root@"$HOST" 'df -PB1 "$(docker info --format "{{.DockerRootDir}}")" | tail -1' | awk '{print $4}')
+          (( available > bytes * 2 ))
+          docker save "taskservice:v3-$REVISION" | gzip -1 | "${SSH[@]}" root@"$HOST" 'gzip -dc | docker load >/dev/null'
+          host_release release "$REVISION" "$BACKUP_SCOPE"
+          if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py || ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py; then
+            host_release rollback "$REVISION" "$BACKUP_SCOPE"
+            exit 1
+          fi

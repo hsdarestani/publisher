@@ -32,6 +32,48 @@ ready() {
     python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(0 if s.get("demo") is False and s.get("signedIn") is False else 1)' &&
   (cd /opt/aplus-publisher && docker compose exec -T web curl -fsS --max-time 8 http://127.0.0.1:8000/healthz/ >/dev/null)
 }
+scanner_version_evidence() (
+  set -eu
+  local api pid ip port hours
+  api=$(compose ps -q api)
+  pid=$(docker inspect -f '{{.State.Pid}}' "$api")
+  ip=$(timeout 5 docker exec "$api" sh -c 'getent ahostsv4 "$ClamAv__Host"' | awk 'NR==1 {print $1}')
+  port=$(timeout 5 docker exec "$api" printenv ClamAv__Port) || port=3310
+  hours=$(timeout 5 docker exec "$api" printenv ClamAv__MaxSignatureAgeHours)
+  timeout 8 nsenter -t "$pid" -n python3 - "$ip" "$port" "$hours" <<'PY'
+import datetime
+import re
+import socket
+import sys
+
+ip, port, hours = sys.argv[1:]
+with socket.create_connection((ip, int(port)), timeout=3) as sock:
+    sock.sendall(b"zVERSION\0")
+    data = bytearray()
+    while len(data) < 1024 and 0 not in data:
+        chunk = sock.recv(1024 - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+if 0 not in data:
+    print("SCANNER_VERSION=unterminated")
+    sys.exit()
+reply = bytes(data).split(b"\0", 1)[0]
+match = re.fullmatch(rb"ClamAV [\w.()+~-]+/(\d{1,18})/([A-Za-z0-9 :+-]{1,48})", reply)
+if not match:
+    print("SCANNER_VERSION=unexpected_format")
+    sys.exit()
+stamp = match[2].decode("ascii")
+print(f"SCANNER_DATABASE={int(match[1])} SCANNER_BUILD={stamp}")
+try:
+    built = datetime.datetime.strptime(stamp, "%a %b %d %H:%M:%S %Y").replace(tzinfo=datetime.timezone.utc)
+except ValueError:
+    print("SCANNER_BUILD_FORMAT=unexpected")
+else:
+    age = (datetime.datetime.now(datetime.timezone.utc) - built).total_seconds() / 3600
+    print(f"SCANNER_AGE_HOURS={age:.2f} CONFIGURED_MAX_HOURS={int(hours)}")
+PY
+)
 service_health() {
   compose config -q
   local unhealthy=0
@@ -64,6 +106,7 @@ service_health() {
     # Use read-only probes bounded independently, including when Docker exec hangs.
     if timeout 8 docker exec "$(compose ps -q db)" pg_isready -t 3 -U postgres -d taskservice >/dev/null; then echo DB_ACCEPTING=yes; else echo DB_ACCEPTING=no; fi
     if timeout 8 docker exec "$(compose ps -q scanner)" sh -c 'printf "PING\n" | nc -w 3 127.0.0.1 3310 | grep -qx PONG'; then echo SCANNER_PONG=yes; else echo SCANNER_PONG=no; fi
+    scanner_version_evidence || echo SCANNER_VERSION=probe_unavailable
     curl -sS --max-time 8 -o /dev/null -w 'PUBLIC_SESSION_HTTP=%{http_code}\n' https://taskservice.smarbiz.sbs/api/v1/session || true
     die 'READINESS_GATE: unhealthy baseline'
   fi

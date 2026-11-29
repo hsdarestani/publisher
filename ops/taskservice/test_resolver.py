@@ -42,3 +42,22 @@ class SourceSelection(unittest.TestCase):
         self.run["pull_requests"] = [{"number": 15}]
         with self.assertRaises(ValueError):
             self.resolve()
+
+    def test_explicit_green_predecessor_allowed_only_for_single_tracker_edit(self):
+        old = "c" * 40
+        self.run["head_sha"] = old
+        delta = {"status": "ahead", "ahead_by": 1, "behind_by": 0, "total_commits": 1,
+                 "files": [{"filename": "v2/docs/V3-implementation.md", "status": "modified"}]}
+        def attempt():
+            values = [self.pr, {"commit": {"tree": {"sha": self.tree}}}, {"tree": {"sha": "b" * 40}},
+                      delta, {"workflow_runs": [self.run]}]
+            with patch.object(resolver, "api", side_effect=values):
+                return resolver.resolve("5", old)
+        self.assertEqual(attempt(), old)
+        delta["files"][0]["filename"] = "v2/TaskService/Endpoints.cs"
+        with self.assertRaises(ValueError):
+            attempt()
+        delta["files"][0]["filename"] = "v2/docs/V3-implementation.md"
+        delta["ahead_by"] = 2
+        with self.assertRaises(ValueError):
+            attempt()

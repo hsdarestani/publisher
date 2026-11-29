@@ -1,0 +1,115 @@
+name: TaskService recover orphaned scanner operation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-recover-orphaned-scanner-operation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash -n ops/taskservice/refresh-signatures.sh
+      - name: Release only a confirmed orphaned signature refresh
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" root@"$HOST" 'timeout 30 python3 -' <<'PY'
+          import os, pathlib, fcntl, signal, time
+          path = pathlib.Path("/run/lock/taskservice-release.lock")
+          if not path.exists():
+              print("LOCK=absent")
+              raise SystemExit(0)
+          with path.open("rb") as f:
+              def acquire():
+                  try:
+                      fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                      return True
+                  except BlockingIOError:
+                      return False
+              if acquire():
+                  print("LOCK=free")
+                  raise SystemExit(0)
+              target = os.fstat(f.fileno())
+              def record(p):
+                  stat = (p/"stat").read_text().rsplit(")", 1)[1].split()
+                  return dict(pid=int(p.name), parent=int(stat[1]), start=int(stat[19]),
+                              comm=(p/"comm").read_text().strip(),
+                              args=(p/"cmdline").read_bytes().split(b"\0"))
+              def holds(p):
+                  for fd in (p/"fd").iterdir():
+                      try:
+                          st = fd.stat()
+                          if (st.st_dev, st.st_ino) == (target.st_dev, target.st_ino):
+                              return True
+                      except OSError:
+                          pass
+                  return False
+              found = []
+              for p in pathlib.Path("/proc").iterdir():
+                  if not p.name.isdigit() or int(p.name) == os.getpid():
+                      continue
+                  try:
+                      if holds(p):
+                          found.append(record(p))
+                  except (OSError, ValueError, IndexError):
+                      pass
+              uptime = float(pathlib.Path("/proc/uptime").read_text().split()[0])
+              ticks = os.sysconf("SC_CLK_TCK")
+              def old(r):
+                  return uptime - r["start"]/ticks > 300
+              roots = [r for r in found if r["parent"] == 1 and r["comm"] == "bash" and old(r)
+                       and b"UPDATER=daemon_woken" in b" ".join(r["args"])
+                       and b"SIGNATURE_GATE" in b" ".join(r["args"])]
+              if len(roots) != 1:
+                  raise SystemExit("LOCK_GATE: no unique stale orphaned refresh; no process changed")
+              root = roots[0]
+              children = [r for r in found if r["pid"] != root["pid"]]
+              if not all(r["parent"] == root["pid"] and r["comm"] == "docker" and old(r)
+                         and b"exec" in r["args"][:4] for r in children):
+                  raise SystemExit("LOCK_GATE: unknown lock holder; no process changed")
+              if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+                  raise SystemExit("LOCK_GATE: pidfd unavailable; no process changed")
+              handles = []
+              try:
+                  for r in [root]+children:
+                      fd = os.pidfd_open(r["pid"])
+                      handles.append((fd,r))
+                      p = pathlib.Path("/proc")/str(r["pid"])
+                      actual = record(p)
+                      if actual != r or not holds(p):
+                          raise SystemExit("LOCK_GATE: holder changed; no process changed")
+                  # These are host clients of the cancelled update, never container processes.
+                  for fd,r in handles:
+                      try:
+                          signal.pidfd_send_signal(fd,signal.SIGTERM)
+                          print("ORPHAN_TERM="+str(r["pid"]))
+                      except ProcessLookupError:
+                          pass
+                  for _ in range(20):
+                      if acquire():
+                          print("LOCK=verified_released")
+                          break
+                      time.sleep(0.5)
+                  else:
+                      raise SystemExit("LOCK_GATE: still held; no forced kill")
+              finally:
+                  for fd,_ in handles:
+                      os.close(fd)
+          PY
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec bash -euc "$script"' < ops/taskservice/refresh-signatures.sh

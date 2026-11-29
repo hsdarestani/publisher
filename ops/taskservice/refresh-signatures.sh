@@ -3,7 +3,9 @@
 set -euo pipefail
 cd /opt/taskservice
 exec 9>/run/lock/taskservice-release.lock
-flock -n 9 || { echo 'Another TaskService operation is active'; exit 1; }
+flock -w 15 9 || { echo 'Another TaskService operation is active'; exit 1; }
+# Never pass the lock FD to Docker clients, and bound potentially hung exec calls.
+docker() { timeout --kill-after=3s 25s docker "$@" 9>&-; }
 compose() { docker compose -p taskservice -f compose.yaml -f compose-lowmem.experimental.yaml "$@"; }
 scanner=$(compose ps -q scanner)
 api=$(compose ps -q api)

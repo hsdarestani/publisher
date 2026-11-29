@@ -23,7 +23,7 @@ jobs:
           bash -n ops/taskservice/publisher-ssh.sh
           bash -n ops/taskservice/host-release.sh
           python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
-          python3 -m py_compile ops/taskservice/v31-live-smoke.py ops/taskservice/ui-recovery-live-smoke.py
+          python3 -m py_compile ops/taskservice/live-smoke.py ops/taskservice/ui-recovery-live-smoke.py
   verify:
     needs: validate
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -125,7 +125,7 @@ jobs:
           (( available > bytes * 2 ))
           docker save "taskservice:v3-$REVISION" | gzip -1 | "${SSH[@]}" root@"$HOST" 'gzip -dc | docker load >/dev/null'
           host_release release "$REVISION" "$BACKUP_SCOPE"
-          if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py || ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/v31-live-smoke.py || ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py; then
+          if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py || ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py; then
             host_release rollback "$REVISION" "$BACKUP_SCOPE"
             exit 1
           fi

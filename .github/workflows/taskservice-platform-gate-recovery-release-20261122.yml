@@ -15,6 +15,17 @@ on:
         options: [preflight, rehearse, release]
         default: preflight
         required: true
+      backup_scope:
+        description: Recovery storage (demo_local is restricted to confirmed synthetic data)
+        type: choice
+        options: [off_host, demo_local]
+        default: off_host
+        required: true
+      synthetic_demo_confirmed:
+        description: I confirm this deployment contains exclusively synthetic test data and accept host-local backup risk
+        type: boolean
+        default: false
+        required: true
       pull_request:
         description: Merged TaskService PR for release
         type: number
@@ -44,10 +55,25 @@ jobs:
     timeout-minutes: 45
     env:
       PHASE: ${{ inputs.phase || 'preflight' }}
+      BACKUP_SCOPE: ${{ inputs.backup_scope || 'off_host' }}
+      DEMO_CONFIRMED: ${{ inputs.synthetic_demo_confirmed || false }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Authorize explicit demo-only backup scope
+        run: |
+          set -euo pipefail
+          case "$BACKUP_SCOPE" in
+            off_host) ;;
+            demo_local) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DEMO_CONFIRMED" == true ]] ;;
+            *) exit 1 ;;
+          esac
+      - name: Prepare authenticated age tools for a demo checkpoint
+        if: env.BACKUP_SCOPE == 'demo_local'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y age
       - name: Verify Publisher and TaskService availability, capacity and backup configuration
         env:
           HOST: ${{ secrets.HOST }}
@@ -58,7 +84,11 @@ jobs:
         run: |
           set -euo pipefail
           source ops/taskservice/publisher-ssh.sh
-          host_release preflight
+          if [[ "$BACKUP_SCOPE" == demo_local ]]; then
+            [[ $("${SSH[@]}" root@"$HOST" uname -m) == "$(uname -m)" ]]
+            tar -C /usr/bin -cf - age age-keygen | "${SSH[@]}" root@"$HOST" 'set -e; install -d -m 0700 /run/taskservice-recovery-tools; tar -C /run/taskservice-recovery-tools --no-same-owner -xf -'
+          fi
+          host_release preflight "" "$BACKUP_SCOPE"
       - name: Rehearse encrypted backup and isolated restore
         if: env.PHASE == 'rehearse'
         env:
@@ -70,7 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           source ops/taskservice/publisher-ssh.sh
-          host_release rehearse
+          host_release rehearse "" "$BACKUP_SCOPE"
       - name: Resolve merged release tree and successful validation
         if: env.PHASE == 'release'
         id: source
@@ -116,8 +146,8 @@ jobs:
           available=$("${SSH[@]}" root@"$HOST" 'df -PB1 "$(docker info --format "{{.DockerRootDir}}")" | tail -1' | awk '{print $4}')
           (( available > bytes * 2 ))
           docker save "taskservice:v3-$REVISION" | gzip -1 | "${SSH[@]}" root@"$HOST" 'gzip -dc | docker load >/dev/null'
-          host_release release "$REVISION"
+          host_release release "$REVISION" "$BACKUP_SCOPE"
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py; then
-            host_release rollback "$REVISION"
+            host_release rollback "$REVISION" "$BACKUP_SCOPE"
             exit 1
           fi

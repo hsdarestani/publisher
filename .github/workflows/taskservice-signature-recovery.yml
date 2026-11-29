@@ -32,6 +32,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Compare official signature DNS metadata from the runner
+        run: |
+          if command -v dig >/dev/null; then
+            dig +time=4 +tries=1 +short TXT current.cvd.clamav.net |
+              python3 -c 'import re,sys; s=sys.stdin.read(); m=re.search(r"\d+\.\d+\.\d+[^:\s]*:\d+:(\d+):(\d{9,12}):",s); print("RUNNER_DNS_DAILY="+m[1]+" DNS_TIMESTAMP="+m[2] if m else "RUNNER_DNS=unavailable")'
+          else
+            echo 'RUNNER_DNS=dig_unavailable'
+          fi
       - name: Refresh signatures using the configured updater and verify readiness
         env:
           HOST: ${{ secrets.HOST }}

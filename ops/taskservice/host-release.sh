@@ -4,6 +4,8 @@ set -euo pipefail
 umask 077
 phase=${1:?}
 revision=${2:-}
+backup_scope=${3:-off_host}
+[[ $backup_scope == off_host || $backup_scope == demo_local ]]
 cd /opt/taskservice
 exec 9>/run/lock/taskservice-release.lock
 flock -n 9 || { echo 'A TaskService release operation is active'; exit 1; }
@@ -26,10 +28,34 @@ load_backup_config() {
   [[ -r $TASKSERVICE_RECOVERY_IDENTITY ]] || die 'BACKUP_GATE: recovery identity unavailable'
   command -v age >/dev/null
 }
+require_demo() {
+  local api
+  api=$(compose ps -q api)
+  timeout 8 docker exec "$api" sh -c 'test "$Demo__Enabled" = true && test "$Identity__Mode" = native && test "$Mail__DeliveryMode" = disabled' ||
+    die 'DEMO_GATE: native demo with disabled mail required'
+  curl -fsS --max-time 10 https://taskservice.smarbiz.sbs/api/v1/session |
+    python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(0 if s.get("demo") is True and s.get("signedIn") is False else 1)' ||
+    die 'DEMO_GATE: public demo session not verified'
+}
+load_demo_backup_config() {
+  require_demo
+  export PATH="/run/taskservice-recovery-tools:$PATH"
+  command -v age >/dev/null && command -v age-keygen >/dev/null || die 'DEMO_GATE: age tools unavailable'
+  local root=/var/backups/taskservice identity=/etc/taskservice/recovery/host-checkpoint.agekey
+  [[ -d $root && ! -L $root && $(stat -c '%u:%a' "$root") == 0:700 ]] || die 'DEMO_GATE: verified local checkpoint directory missing'
+  [[ -f $identity && ! -L $identity && $(stat -c '%u:%a' "$identity") == 0:400 ]] || die 'DEMO_GATE: verified local recovery identity missing'
+  TASKSERVICE_BACKUP_DIR=$root
+  TASKSERVICE_RECOVERY_IDENTITY=$identity
+  TASKSERVICE_AGE_RECIPIENT=$(age-keygen -y "$identity")
+  echo 'BACKUP_SCOPE=host_local_demo_only'
+}
+load_release_backup_config() {
+  if [[ $backup_scope == demo_local ]]; then load_demo_backup_config; else load_backup_config; fi
+}
 ready() {
   compose exec -T api sh -c 'curl -fsS --max-time 8 -H "Host: $TASKSERVICE_HEALTH_HOST" http://127.0.0.1:8080/health/ready' >/dev/null &&
   curl -fsS --max-time 10 https://taskservice.smarbiz.sbs/api/v1/session |
-    python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(0 if s.get("demo") is False and s.get("signedIn") is False else 1)' &&
+    python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(0 if s.get("demo") is (sys.argv[1]=="demo_local") and s.get("signedIn") is False else 1)' "$backup_scope" &&
   (cd /opt/aplus-publisher && docker compose exec -T web curl -fsS --max-time 8 http://127.0.0.1:8000/healthz/ >/dev/null)
 }
 scanner_version_evidence() (
@@ -217,6 +243,7 @@ if [[ $phase == release || $phase == rollback ]]; then
   [[ $revision =~ ^[a-f0-9]{40}$ ]] || die 'Invalid revision'
   release_dir="/opt/taskservice/releases/$revision"
 fi
+if [[ $backup_scope == demo_local && $phase == checkpoint ]]; then die 'Use the existing checkpoint operation'; fi
 if [[ $phase == rollback ]]; then rollback; exit; fi
 if [[ $phase == checkpoint ]]; then
   compose config -q
@@ -260,11 +287,12 @@ if [[ $phase == checkpoint ]]; then
   backup_and_restore
   exit
 fi
+if [[ $backup_scope == demo_local ]]; then require_demo; fi
 service_health
 check_capacity
 capture_previous
 ready || die 'READINESS_GATE: TaskService or Publisher baseline health failed'
-load_backup_config
+load_release_backup_config
 echo 'PREFLIGHT=passed'
 if [[ $phase == preflight ]]; then exit; fi
 backup_and_restore

@@ -61,3 +61,12 @@ class SourceSelection(unittest.TestCase):
         delta["ahead_by"] = 2
         with self.assertRaises(ValueError):
             attempt()
+
+    def test_closed_pr_association_can_be_empty_but_origin_must_match(self):
+        self.pr["head"]["ref"] = "codex/electrical-feature-control"
+        self.run.update({"pull_requests": [], "head_branch": self.pr["head"]["ref"],
+                         "event": "pull_request", "head_repository": {"full_name": resolver.repo}})
+        self.assertEqual(self.resolve(), "a" * 40)
+        self.run["head_repository"]["full_name"] = "unknown/fork"
+        with self.assertRaises(ValueError):
+            self.resolve()

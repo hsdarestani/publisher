@@ -24,7 +24,17 @@ if [ -f pubspec.yaml ]; then
   TEST_SCHEME=Runner
 else
   if [ -f package.json ]; then
-    if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+    # Simulator smoke does not generate store icons. Avoid the unused sharp
+    # binary download in A+ Esthetic's Capacitor asset-generation dev tool.
+    # Only the disposable test checkout is changed.
+    if [ "$TEST_REPOSITORY" = "hsdarestani/a_esthetic" ]; then
+      npm pkg delete 'devDependencies.@capacitor/assets'
+      npm install --no-audit --no-fund
+    elif [ -f package-lock.json ]; then
+      npm ci --no-audit --no-fund
+    else
+      npm install --no-audit --no-fund
+    fi
   fi
   if [ -f capacitor.config.json ] || [ -f capacitor.config.ts ]; then
     [ -d ios ] || npx cap add ios

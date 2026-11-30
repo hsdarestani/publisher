@@ -1,9 +1,12 @@
 name: Publisher Mobile Testing initial proof of concept
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/mobile-testing-poc.yml']
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Select the platform for the B72 smoke session
+        type: choice
+        options: [both, ios, android]
+        default: both
 permissions:
   actions: write
   contents: read
@@ -12,10 +15,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Dispatch A+ Esthetic B72 iOS smoke (retry); optionally both on manual dispatch
+      - name: Dispatch requested A+ Esthetic B72 smoke sessions
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PLATFORM: ${{ inputs.platform }}
         run: |
           set -euo pipefail
           for n in 1 2 3; do
@@ -23,7 +27,9 @@ jobs:
             sleep 10
           done
           common=(-f repository=hsdarestani/a_esthetic -f commit=b518869aba7fa458ecc778d77276165960852fb5 -f scheme=App)
-          gh workflow run mobile-testing.yml --ref main "${common[@]}" -f platform=ios -f 'device=iPhone 16' -f runtime=latest -f suite=true
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+          if [ "$PLATFORM" = both ] || [ "$PLATFORM" = ios ]; then
+            gh workflow run mobile-testing.yml --ref main "${common[@]}" -f platform=ios -f 'device=iPhone 16' -f runtime=latest -f suite=true
+          fi
+          if [ "$PLATFORM" = both ] || [ "$PLATFORM" = android ]; then
             gh workflow run mobile-testing.yml --ref main "${common[@]}" -f platform=android -f device=pixel_6 -f runtime=35 -f suite=false
           fi

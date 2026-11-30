@@ -1,0 +1,37 @@
+name: Observe exact A+ Solution KI Publisher release
+on:
+  push:
+    branches: [ops/aplus-ki-store-status-20261130]
+    paths: ['.github/workflows/aplus-ki-store-status.yml']
+permissions:
+  contents: read
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production
+    steps:
+      - name: Read build and store state from Publisher without modifying it
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          port: ${{ secrets.SSH_PORT }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          command_timeout: 2m
+          script: |
+            set -eu
+            cd /opt/aplus-publisher
+            docker compose exec -T web python manage.py shell <<'PY'
+            from apps.publisher.models import Job, Release, Submission
+            release = Release.objects.get(app__slug="a-plus-solution", source_commit="c64c3b9128e682f9490f2623b15d7edd36180f7f")
+            print("PUBLISHER", release.pk, release.version_name, release.build_number, release.status, release.get_absolute_url())
+            for build in release.builds.all():
+                print("NATIVE", build.platform, build.pk, build.status, build.artifact_size, build.external_build_id)
+            for job in Job.objects.filter(release=release).order_by("created_at"):
+                print("JOB", job.type, job.pk, job.status, job.progress)
+            for submission in Submission.objects.filter(release=release):
+                print("STORE", submission.platform, submission.state, submission.external_id)
+            PY

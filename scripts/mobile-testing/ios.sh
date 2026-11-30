@@ -64,8 +64,8 @@ test -d "$APP"
 APP="$(cd "$(dirname "$APP")" && pwd)/$(basename "$APP")"
 BUNDLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
 EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
-lipo -verify_arch arm64 "$APP/$EXEC"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$RESULT/app.zip"
+lipo "$APP/$EXEC" -verify_arch arm64
 RUNTIME="$(xcrun simctl list runtimes -j | python3 -c 'import json,os,sys
 items=[r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and "SimRuntime.iOS" in r["identifier"]]
 requested=os.environ["TEST_RUNTIME"]
@@ -78,7 +78,7 @@ UDID="$(xcrun simctl create 'Publisher smoke test' "$DEVICE" "$RUNTIME")"
 RECORD=""
 cleanup() {
   if [ -n "$RECORD" ]; then kill -INT "$RECORD" 2>/dev/null || true; wait "$RECORD" 2>/dev/null || true; fi
-  xcrun simctl io "$UDID" screenshot "$RESULT/evidence/screenshot.png" >/dev/null 2>&1 || true
+  xcrun simctl io "$UDID" screenshot "$RESULT/evidence/last-screen.png" >/dev/null 2>&1 || true
   xcrun simctl spawn "$UDID" log show --last 2m --style compact --predicate "process == '$EXEC'" > "$RESULT/evidence/application.log" 2>/dev/null || true
   mkdir -p "$RESULT/evidence/crashes"
   find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -name "$EXEC-*.ips" -exec cp {} "$RESULT/evidence/crashes/" \; 2>/dev/null || true

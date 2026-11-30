@@ -136,7 +136,7 @@ jobs:
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
           fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
-          command_timeout: 65m
+          command_timeout: 125m
           script: |
             set -euo pipefail
             cd /opt/aplus-publisher
@@ -175,38 +175,42 @@ jobs:
             client=AppleStoreClient(app.apple_account)
             aid=client.find_app(app.bundle_id)['id']
             build_id=b.external_build_id
-            recovered=False
             if not build_id:
-                from types import SimpleNamespace
-                from apps.publisher.tasks import handle_submit_apple
                 upload=r.jobs.get(pk=1392,type='upload_apple',build=b,status='failed')
                 assert 'Timed out waiting for App Store build processing' in upload.error
                 delivery_id='0659016c-4de0-4d94-bb4f-b996bf5b14c6'
-                builds=client.list_builds(aid,72)
-                if builds:
-                    print('APPLE_B72_BUILD_STATES',[(x['id'],x['attributes'].get('processingState')) for x in builds],flush=True)
-                valid=[x for x in builds if x['attributes'].get('processingState')=='VALID']
-                assert len(valid)<=1,'Ambiguous Build 72 in App Store Connect'
-                if valid:
-                    candidate=valid[0]['id']
-                    prerelease=client.request('GET',f'/builds/{candidate}/preReleaseVersion')['data']
-                    assert prerelease['attributes']['version']=='1.0.66'
-                    build_id=candidate
-                    recovered=True
-                if not build_id:
-                    try:
-                        delivery=client.request('GET',f'/buildUploads/{delivery_id}').get('data')
-                    except Exception as exc:
-                        print('APPLE_B72_DELIVERY_LOOKUP',str(exc)[:500],flush=True)
-                        delivery=None
-                    if delivery:
-                        attrs=delivery['attributes']
-                        assert str(attrs['cfBundleVersion'])=='72' and attrs['cfBundleShortVersionString']=='1.0.66'
-                        print('APPLE_B72_DELIVERY_STATE',attrs.get('state'),flush=True)
-                        upload_state=attrs.get('state') or {}
-                        assert (upload_state.get('state') if isinstance(upload_state,dict) else upload_state)!='FAILED','Apple marked the Build 72 delivery failed'
-                assert not any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds),'Apple marked Build 72 invalid'
-                assert build_id,'Apple accepted delivery but has not exposed a valid Build 72'
+                deadline=time.monotonic()+3600
+                while True:
+                    builds=client.list_builds(aid,72)
+                    if builds:
+                        print('APPLE_B72_BUILD_STATES',[(x['id'],x['attributes'].get('processingState')) for x in builds],flush=True)
+                    assert not any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds),'Apple marked Build 72 invalid; inspect delivery errors before retrying'
+                    valid=[x for x in builds if x['attributes'].get('processingState')=='VALID']
+                    assert len(valid)<=1,'Ambiguous Build 72 in App Store Connect'
+                    if valid:
+                        candidate=valid[0]['id']
+                        prerelease=client.request('GET',f'/builds/{candidate}/preReleaseVersion')['data']
+                        assert prerelease['attributes']['version']=='1.0.66'
+                        build_id=candidate
+                        break
+                    delivery=client.request('GET',f'/buildUploads/{delivery_id}').get('data')
+                    assert delivery,'Original Apple delivery not found; do not upload again automatically'
+                    attrs=delivery['attributes']
+                    assert str(attrs['cfBundleVersion'])=='72' and attrs['cfBundleShortVersionString']=='1.0.66'
+                    upload_state=attrs.get('state') or {}
+                    print('APPLE_B72_DELIVERY_STATE',upload_state,flush=True)
+                    status=upload_state.get('state') if isinstance(upload_state,dict) else upload_state
+                    assert status not in {'FAILED','INVALID'},'Apple rejected the original delivery; inspect errors before retrying'
+                    if time.monotonic()>=deadline:
+                        raise RuntimeError('Apple has not exposed a valid Build 72 after bounded polling; original delivery retained; do not re-upload while processing')
+                    time.sleep(60)
+            with transaction.atomic():
+                locked=type(b).objects.select_for_update().get(pk=b.pk)
+                assert locked.external_build_id in (None,'',build_id),'Conflicting Apple build ID'
+                if not locked.external_build_id:
+                    locked.external_build_id=build_id
+                    locked.save(update_fields=['external_build_id','updated_at'])
+            b.refresh_from_db()
             valid=[x for x in client.list_builds(aid,72) if x['id']==build_id and x['attributes'].get('processingState')=='VALID']
             assert len(valid)==1,'Exact new binary not valid'
             print('APPLE_B72_PROCESSED',build_id,flush=True)
@@ -226,20 +230,16 @@ jobs:
                 if candidates:
                     prior=candidates[0]
                     raise RuntimeError('Existing Apple review is active for '+prior['attributes'].get('versionString','unknown')+'; retain it and do not withdraw automatically')
-                if recovered:
-                    assert not r.jobs.filter(type='submit_apple',status__in=['queued','running']).exists()
-                    b.external_build_id=build_id
-                    handle_submit_apple(SimpleNamespace(release=r, build=b))
-                else:
-                    with transaction.atomic():
-                        Release.objects.select_for_update().get(pk=r.pk)
-                        j=r.jobs.filter(type='submit_apple',status__in=['queued','running']).first()
-                        if j is None:j=enqueue_job('submit_apple',app=app,release=r,build=b)
-                    for i in range(90):
-                        j.refresh_from_db()
-                        if j.status in {'succeeded','failed','cancelled'}:break
-                        time.sleep(5)
-                    print('APPLE_REVIEW_JOB',j.status,(' '.join(j.error.split())[:450] if j.status=='failed' else ''),flush=True)
+                with transaction.atomic():
+                    Release.objects.select_for_update().get(pk=r.pk)
+                    j=r.jobs.filter(type='submit_apple',status__in=['queued','running']).first()
+                    if j is None:j=enqueue_job('submit_apple',app=app,release=r,build=b)
+                for i in range(120):
+                    j.refresh_from_db()
+                    if j.status in {'succeeded','failed','cancelled'}:break
+                    time.sleep(5)
+                print('APPLE_REVIEW_JOB',j.status,(' '.join(j.error.split())[:450] if j.status=='failed' else ''),flush=True)
+                assert j.status=='succeeded','Apple review submission job did not succeed'
             target,_=exact()
             assert len(target)==1 and vs(target[0]) in done,'Apple B72 review not confirmed'
             a=attached(target[0])

@@ -1,0 +1,135 @@
+name: Publisher Mobile Testing
+run-name: Mobile test · ${{ inputs.platform }} · ${{ inputs.repository }} · ${{ inputs.device }} · ${{ inputs.runtime }} · ${{ inputs.commit }}
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: Public registered application repository (owner/name)
+        required: true
+      commit:
+        description: Exact source commit SHA
+        required: true
+      platform:
+        type: choice
+        options: [ios, android]
+        required: true
+      device:
+        required: true
+      runtime:
+        required: true
+      scheme:
+        default: App
+        required: true
+      suite:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: mobile-testing-${{ inputs.platform }}
+  cancel-in-progress: false
+env:
+  TEST_REPOSITORY: ${{ inputs.repository }}
+  TEST_COMMIT: ${{ inputs.commit }}
+  TEST_DEVICE: ${{ inputs.device }}
+  TEST_RUNTIME: ${{ inputs.runtime }}
+  TEST_SCHEME: ${{ inputs.scheme }}
+  TEST_SUITE: ${{ inputs.suite }}
+jobs:
+  ios:
+    if: inputs.platform == 'ios'
+    runs-on: ${{ inputs.runtime == '18.5' && 'macos-15' || 'macos-26' }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate public synthetic source
+        run: bash scripts/mobile-testing/validate.sh
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.commit }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: subosito/flutter-action@v2
+        if: hashFiles('source/pubspec.yaml') != ''
+        with:
+          channel: stable
+      - name: Build, install, launch, capture
+        run: bash scripts/mobile-testing/ios.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-simulator-app
+          path: mobile-results/app.zip
+          retention-days: 7
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-smoke-evidence
+          path: mobile-results/evidence/
+          retention-days: 7
+          if-no-files-found: warn
+  android:
+    if: inputs.platform == 'android'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate public synthetic source
+        run: bash scripts/mobile-testing/validate.sh
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.commit }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        if: hashFiles('source/pubspec.yaml') != ''
+        with:
+          channel: stable
+      - name: Build debug APK without signing credentials
+        run: bash scripts/mobile-testing/android-build.sh
+      - name: Enable hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Boot emulator, install, launch and capture
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ inputs.runtime }}
+          target: google_apis
+          arch: x86_64
+          profile: ${{ inputs.device }}
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swiftshader_indirect
+          script: bash scripts/mobile-testing/android-smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-debug-apk
+          path: mobile-results/app.apk
+          retention-days: 7
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-smoke-evidence
+          path: mobile-results/evidence/
+          retention-days: 7
+          if-no-files-found: warn

@@ -1,6 +1,11 @@
 from django.urls import path
 from . import views, artifact_views, artifact_transfer, signing_agent_views, agent_completion, agent_lifecycle, review_credential_views, automation_views, store_automation, store_screenshot_views
+from . import mobile_testing
 urlpatterns = [
+    path("mobile-testing/", mobile_testing.mobile_testing, name="mobile_testing"),
+    path("mobile-testing/start/", mobile_testing.mobile_testing_start, name="mobile_testing_start"),
+    path("mobile-testing/<int:run_id>/", mobile_testing.mobile_testing_detail, name="mobile_testing_detail"),
+    path("mobile-testing/<int:run_id>/stop/", mobile_testing.mobile_testing_stop, name="mobile_testing_stop"),
     path("automation/release/", automation_views.automation_release, name="automation_release"),
     path("automation/vice-codes-store/", store_automation.vice_codes_store, name="vice_codes_store_automation"),
     path("automation/vice-codes-screenshot/", store_screenshot_views.receive_vice_codes_screenshot, name="vice_codes_screenshot_automation"),

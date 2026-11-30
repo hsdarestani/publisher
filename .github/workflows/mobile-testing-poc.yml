@@ -1,0 +1,27 @@
+name: Publisher Mobile Testing initial proof of concept
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mobile-testing-poc.yml']
+  workflow_dispatch:
+permissions:
+  actions: write
+  contents: read
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch two isolated A+ Esthetic B72 smoke sessions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for n in 1 2 3; do
+            if gh workflow view mobile-testing.yml >/dev/null 2>&1; then break; fi
+            sleep 10
+          done
+          common=(-f repository=hsdarestani/a_esthetic -f commit=b518869aba7fa458ecc778d77276165960852fb5 -f scheme=App)
+          gh workflow run mobile-testing.yml --ref main "${common[@]}" -f platform=ios -f 'device=iPhone 16' -f runtime=latest -f suite=true
+          gh workflow run mobile-testing.yml --ref main "${common[@]}" -f platform=android -f device=pixel_6 -f runtime=35 -f suite=false

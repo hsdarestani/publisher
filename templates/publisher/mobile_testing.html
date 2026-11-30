@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Mobile Testing · Publisher{% endblock %}
+{% block page_title %}Mobile Testing{% endblock %}
+{% block content %}
+<div class="page-intro"><div><h2>Native device lab</h2><p>On-demand, unsigned iOS Simulator and Android Emulator tests. No release or store submission.</p></div><a class="btn btn-quiet" href="{% url 'mobile_testing' %}">Refresh status</a></div>
+{% if error %}<div class="alert alert-error">{{ error }}</div>{% endif %}
+<section class="card">
+  <h3>Start a test session</h3>
+  <form method="post" action="{% url 'mobile_testing_start' %}" class="form-grid" id="mobile-test-form">
+    {% csrf_token %}
+    <label>Application<select name="app" id="mobile-test-app" required>{% for app in apps %}<option value="{{ app.pk }}">{{ app.name }}</option>{% empty %}<option value="">No applications</option>{% endfor %}</select></label>
+    <label>Branch or commit (optional)<input name="source" placeholder="Application default branch" maxlength="120"></label>
+    <label>Or rebuild a Publisher release<select name="release" id="mobile-test-release"><option value="">Use branch / commit</option>{% for release in releases %}<option value="{{ release.pk }}" data-app="{{ release.app_id }}">{{ release.app.name }} {{ release.version_name }} ({{ release.build_number }})</option>{% endfor %}</select></label>
+    <label>Platform<select name="platform" id="mobile-test-platform"><option value="ios">iOS Simulator (ARM64)</option><option value="android">Android Emulator (x86_64)</option></select></label>
+    <label>Device<select name="device" id="mobile-test-device">{% for platform, devices in profiles.items %}{% for device in devices %}<option data-platform="{{ platform }}" value="{{ device }}">{{ device }}</option>{% endfor %}{% endfor %}</select></label>
+    <label>OS version<select name="runtime" id="mobile-test-runtime">{% for platform, versions in runtimes.items %}{% for version in versions %}<option data-platform="{{ platform }}" value="{{ version }}">{{ version }}</option>{% endfor %}{% endfor %}</select></label>
+    <label><input type="checkbox" name="suite" value="yes"> Run configured XCTest / Android instrumentation tests too</label>
+    <label><input type="checkbox" name="synthetic" value="yes" required> I confirm public source and synthetic data only. Results are published as public-repository Actions artifacts; no real accounts or private data.</label>
+    <p>For staging, select the application's staging branch or commit. The runner does not inject production credentials. Only installed simulator runtimes are supported.</p>
+    <div><button class="btn btn-primary" {% if error %}disabled{% endif %}>Start test</button></div>
+  </form>
+</section>
+<section class="card" style="margin-top:20px">
+  <h3>Testing sessions</h3>
+  <p>One active run per platform; each runner shuts down automatically when finished or after 40 minutes. Interactive browser control is not available in this hosted-runner mode.</p>
+  {% for run in runs %}
+  <div style="border-top:1px solid var(--line);padding:16px 0;display:flex;flex-wrap:wrap;gap:12px;align-items:center">
+    <div style="flex:1;min-width:220px;overflow-wrap:anywhere"><strong>{{ run.display_title }}</strong><br><small>{{ run.created_at }} · #{{ run.run_number }}</small></div>
+    <span class="status">{{ run.conclusion|default:run.status }}</span>
+    <a class="btn btn-quiet" href="{% url 'mobile_testing_detail' run.id %}">Results</a>
+    {% if run.status in active_statuses %}<form method="post" action="{% url 'mobile_testing_stop' run.id %}">{% csrf_token %}<button class="btn btn-quiet">Stop</button></form>{% endif %}
+  </div>
+  {% empty %}<div class="empty">No testing sessions yet.</div>{% endfor %}
+</section>
+{% endblock %}

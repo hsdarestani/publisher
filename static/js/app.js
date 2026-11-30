@@ -20,6 +20,25 @@
     tabs.querySelectorAll('button').forEach(b => b.classList.toggle('active', b === button));
     document.querySelectorAll('[data-panel]').forEach(p => p.hidden = p.dataset.panel !== button.dataset.tab);
   });
+  const mobileForm = document.querySelector('#mobile-test-form');
+  if (mobileForm) {
+    const app = mobileForm.querySelector('#mobile-test-app');
+    const platform = mobileForm.querySelector('#mobile-test-platform');
+    const filter = (select, field, value) => {
+      Array.from(select.options).forEach(option => {
+        option.hidden = option.disabled = Boolean(option.dataset[field] && option.dataset[field] !== value);
+      });
+      if (select.selectedOptions[0]?.disabled) select.value = Array.from(select.options).find(o => !o.disabled)?.value || '';
+    };
+    const update = () => {
+      filter(mobileForm.querySelector('#mobile-test-release'), 'app', app.value);
+      filter(mobileForm.querySelector('#mobile-test-device'), 'platform', platform.value);
+      filter(mobileForm.querySelector('#mobile-test-runtime'), 'platform', platform.value);
+    };
+    app.addEventListener('change', update);
+    platform.addEventListener('change', update);
+    update();
+  }
   const chart = document.querySelector('#metrics-chart');
   const dataEl = document.querySelector('#trend-data');
   if (chart && dataEl) drawChart(chart, JSON.parse(dataEl.textContent || '{}'));

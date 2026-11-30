@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Mobile test results · Publisher{% endblock %}
+{% block page_title %}Mobile test results{% endblock %}
+{% block content %}
+<div class="page-intro"><div><h2>{{ run.display_title }}</h2><p>{{ run.conclusion|default:run.status }} · {{ run.created_at }}</p></div><a class="btn btn-quiet" href="{% url 'mobile_testing' %}">Back to sessions</a></div>
+<section class="card">
+  <h3>Results and downloads</h3>
+  <p><a class="btn btn-primary" href="{{ run.html_url }}" target="_blank" rel="noopener">Open GitHub Actions logs / test summary</a></p>
+  {% for artifact in artifacts %}
+    <p>{{ artifact.name }} · {{ artifact.size_in_bytes|filesizeformat }} {% if artifact.expired %}(expired){% else %}<a class="btn btn-quiet" href="{{ run.html_url }}/artifacts/{{ artifact.id }}">Download ZIP</a>{% endif %}</p>
+  {% empty %}<p>No artifacts available yet. Refresh once the workflow finishes.</p>{% endfor %}
+  <p>Results may include an APK or archived unsigned .app, PNG screenshot, MP4 recording, launch log and test results. A simulator app is not an installable iPhone IPA.</p>
+  {% if run.status in active_statuses %}<form method="post" action="{% url 'mobile_testing_stop' run.id %}">{% csrf_token %}<button class="btn btn-quiet">Stop session</button></form>{% endif %}
+</section>
+{% endblock %}

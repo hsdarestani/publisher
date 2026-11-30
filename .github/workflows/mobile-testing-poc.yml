@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Dispatch two isolated A+ Esthetic B72 smoke sessions
+      - name: Dispatch A+ Esthetic B72 Android smoke (retry); optionally both on manual dispatch
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -23,5 +23,7 @@ jobs:
             sleep 10
           done
           common=(-f repository=hsdarestani/a_esthetic -f commit=b518869aba7fa458ecc778d77276165960852fb5 -f scheme=App)
-          gh workflow run mobile-testing.yml --ref main "${common[@]}" -f platform=ios -f 'device=iPhone 16' -f runtime=latest -f suite=true
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            gh workflow run mobile-testing.yml --ref main "${common[@]}" -f platform=ios -f 'device=iPhone 16' -f runtime=latest -f suite=true
+          fi
           gh workflow run mobile-testing.yml --ref main "${common[@]}" -f platform=android -f device=pixel_6 -f runtime=35 -f suite=false

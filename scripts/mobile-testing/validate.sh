@@ -12,4 +12,4 @@ case "$TEST_DEVICE:$TEST_RUNTIME" in
   pixel_6:34|pixel_6:35|pixel_6:36|pixel_7:34|pixel_7:35|pixel_7:36|pixel_8:34|pixel_8:35|pixel_8:36) ;;
   *) echo "Unsupported device/runtime"; exit 1 ;;
 esac
-curl -fsS --max-time 20 "https://api.github.com/repos/$TEST_REPOSITORY" | python3 -c 'import json,sys; assert json.load(sys.stdin)["private"] is False'
+curl -fsS --retry 2 --max-time 20 -H "Authorization: Bearer ${GH_TOKEN:?}" "https://api.github.com/repos/$TEST_REPOSITORY" | python3 -c 'import json,sys; assert json.load(sys.stdin)["private"] is False'

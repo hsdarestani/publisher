@@ -45,6 +45,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate public synthetic source
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: bash scripts/mobile-testing/validate.sh
       - uses: actions/checkout@v4
         with:
@@ -84,6 +86,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate public synthetic source
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: bash scripts/mobile-testing/validate.sh
       - uses: actions/checkout@v4
         with:

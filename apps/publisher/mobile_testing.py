@@ -66,10 +66,10 @@ def start_session(app, platform, source, device, runtime, *, suite=False):
     repo = match.group(1)
     # Public workflow logs/artifacts are unsuitable for confidential source,
     # accounts, or patient data. Do not send repository tokens to the runner.
-    metadata = _api("GET", f"/repos/{repo}", anonymous=True)
+    metadata = _api("GET", f"/repos/{repo}")
     if metadata.get("private") is not False:
         raise MobileTestingError("Private repositories are not supported by this public test runner.")
-    commit = _api("GET", f"/repos/{repo}/commits/{quote(source, safe='')}", anonymous=True).get("sha", "")
+    commit = _api("GET", f"/repos/{repo}/commits/{quote(source, safe='')}").get("sha", "")
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise MobileTestingError("Unable to resolve the selected source to a commit.")
     if any(run.get("status") in ACTIVE and f" · {platform} · " in run.get("display_title", "")

@@ -43,15 +43,15 @@ jobs:
                       if attempt==5:raise
                   print('GITHUB_READ_RETRY',attempt+1,flush=True)
                   time.sleep(min(30,2**(attempt+1)))
-          assert get('a_esthetic','/branches/release%2Festhetic-calendar-b72-20261130')['commit']['sha']=='3f3afc02c2445f3f10dc409861783867d7397984'
+          assert get('a_esthetic','/branches/release%2Festhetic-calendar-b72-20261130')['commit']['sha']=='b518869aba7fa458ecc778d77276165960852fb5'
           for attempt in range(270):
-              run=get('a_esthetic','/actions/runs/46454542836')
-              assert run['head_sha']=='3f3afc02c2445f3f10dc409861783867d7397984'
+              run=get('a_esthetic','/actions/runs/46482181679')
+              assert run['head_sha']=='b518869aba7fa458ecc778d77276165960852fb5'
               if run['status']=='completed':break
               if attempt%10==0:print('B72_QA_STATUS',run['status'],flush=True)
               time.sleep(20)
           assert run['status']=='completed' and run['conclusion']=='success'
-          jobs=get('a_esthetic','/actions/runs/46454542836/jobs')['jobs']
+          jobs=get('a_esthetic','/actions/runs/46482181679/jobs')['jobs']
           assert {j['name'] for j in jobs if j['conclusion']=='success'} >= {'verify','ios','android'}
           print('EXACT_B72_QA_OK')
           PY
@@ -75,7 +75,7 @@ jobs:
             from apps.publisher.tasks import enqueue_job
             from apps.integrations.apple_store import AppleStoreClient
             from apps.integrations.google_play import GooglePlayClient
-            source='3f3afc02c2445f3f10dc409861783867d7397984'
+            source='b518869aba7fa458ecc778d77276165960852fb5'
             branch='release/esthetic-calendar-b72-20261130'
             app=MobileApp.objects.get(slug='a-esthetic')
             assert app.bundle_id==app.package_name=='de.aplusesthetic.app'
@@ -155,7 +155,7 @@ jobs:
             from apps.integrations.apple_store import AppleStoreClient
             from apps.integrations.google_play import GooglePlayClient
             app=MobileApp.objects.get(slug='a-esthetic')
-            r=Release.objects.get(app=app,version_name='1.0.66',build_number=72,source_commit='3f3afc02c2445f3f10dc409861783867d7397984')
+            r=Release.objects.get(app=app,version_name='1.0.66',build_number=72,source_commit='b518869aba7fa458ecc778d77276165960852fb5')
             assert app.bundle_id==app.package_name=='de.aplusesthetic.app'
             assert not Release.objects.filter(app=app,build_number__gt=72).exists()
             def state():

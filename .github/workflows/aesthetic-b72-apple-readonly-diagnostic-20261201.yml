@@ -1,0 +1,59 @@
+name: A+ Esthetic B72 Apple read-only delivery diagnostic
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/aesthetic-b72-apple-readonly-diagnostic-20261201.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 8
+    steps:
+      - name: Inspect exact upload and App Store Connect build state
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          command_timeout: 5m
+          script: |
+            set -euo pipefail
+            cd /opt/aplus-publisher
+            docker compose exec -T web python manage.py shell <<'PY'
+            import time
+            from apps.publisher.models import MobileApp,Release
+            from apps.integrations.apple_store import AppleStoreClient
+            app=MobileApp.objects.get(slug='a-esthetic')
+            assert app.bundle_id=='de.aplusesthetic.app'
+            r=Release.objects.get(app=app,version_name='1.0.66',build_number=72,source_commit='b518869aba7fa458ecc778d77276165960852fb5')
+            b=r.builds.get(platform='ios')
+            upload=r.jobs.get(pk=1392,type='upload_apple',build=b)
+            print('LOCAL',b.status,b.external_build_id,upload.status,str(upload.error)[:400],flush=True)
+            print('SUBMISSIONS',list(r.submissions.values_list('platform','state')),flush=True)
+            client=AppleStoreClient(app.apple_account)
+            def read(label,fn):
+                for i in range(3):
+                    try:return fn()
+                    except Exception as exc:
+                        print(label,'API_ERROR',str(exc)[:650],flush=True)
+                        if i<2:time.sleep(5)
+                return None
+            aid=client.find_app(app.bundle_id)['id']
+            delivery=read('DELIVERY',lambda:client.request('GET','/buildUploads/0659016c-4de0-4d94-bb4f-b996bf5b14c6').get('data'))
+            if delivery:
+                a=delivery['attributes']
+                print('DELIVERY', {k:a.get(k) for k in ['cfBundleVersion','cfBundleShortVersionString','createdDate','uploadedDate','state','platform']},flush=True)
+                files=read('UPLOAD_FILES',lambda:client.request('GET','/buildUploads/0659016c-4de0-4d94-bb4f-b996bf5b14c6/buildUploadFiles').get('data'))
+                if files is not None:
+                    print('UPLOAD_FILES',[(x['id'],{k:x['attributes'].get(k) for k in ['fileName','fileSize','assetDeliveryState','sourceFileChecksum','uti']}) for x in files],flush=True)
+            builds=read('BUILDS',lambda:client.list_builds(aid,72))
+            if builds is not None:print('EXACT_BUILDS',[(x['id'],x['attributes'].get('processingState'),x['attributes'].get('uploadedDate')) for x in builds],flush=True)
+            versions=read('VERSIONS',lambda:client.list_versions(aid))
+            if versions is not None:print('VERSION_STATES',[(x['attributes'].get('versionString'),x['attributes'].get('appStoreState') or x['attributes'].get('appVersionState')) for x in versions[:8]],flush=True)
+            PY

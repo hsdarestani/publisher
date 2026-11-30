@@ -127,13 +127,6 @@ jobs:
                     print('SIGNED_BUILD',platform,build.pk,build.status)
                 print('RELEASE_QUEUED',release.pk,release.version_name,release.build_number,release.source_commit,'AUTO_SUBMIT',release.auto_submit)
             PY
-      - name: Wake existing Android and iOS build agents
-        uses: actions/github-script@v7
-        with:
-          script: |
-            for (const workflow_id of ['cloud-linux.yml','cloud-macos.yml']) {
-              await github.rest.actions.createWorkflowDispatch({owner:context.repo.owner,repo:context.repo.repo,workflow_id,ref:'main'});
-            }
       - name: Wait for signed builds and finish exact store review if needed
         uses: appleboy/ssh-action@v1.2.0
         with:
@@ -189,7 +182,7 @@ jobs:
                 upload=r.jobs.get(pk=1392,type='upload_apple',build=b,status='failed')
                 assert 'Timed out waiting for App Store build processing' in upload.error
                 delivery_id='0659016c-4de0-4d94-bb4f-b996bf5b14c6'
-                for attempt in range(24):
+                for attempt in range(120):
                     builds=client.list_builds(aid,72)
                     if builds:
                         print('APPLE_B72_BUILD_STATES',[(x['id'],x['attributes'].get('processingState')) for x in builds],flush=True)
@@ -202,7 +195,7 @@ jobs:
                         build_id=candidate
                         recovered=True
                         break
-                    if attempt in (0,23) or any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds):
+                    if attempt % 12 == 0 or attempt == 119 or any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds):
                         try:
                             delivery=client.request('GET',f'/buildUploads/{delivery_id}').get('data')
                         except Exception as exc:

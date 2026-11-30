@@ -1,8 +1,5 @@
 name: Publisher Mobile Testing initial proof of concept
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/mobile-testing-poc.yml']
   workflow_dispatch:
     inputs:
       platform:
@@ -22,7 +19,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PLATFORM: ${{ inputs.platform || 'ios' }}
+          PLATFORM: ${{ inputs.platform }}
         run: |
           set -euo pipefail
           for n in 1 2 3; do

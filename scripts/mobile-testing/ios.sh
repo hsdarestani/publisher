@@ -9,6 +9,12 @@ test "$(git rev-parse HEAD)" = "$TEST_COMMIT"
 test "$(uname -m)" = arm64
 DERIVED="$RUNNER_TEMP/mobile-ios-derived"
 TEST_ARGS=(-parallel-testing-enabled NO)
+BUILD_ARGS=(CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_DEBUG_DYLIB=NO)
+# Use the existing A+ Esthetic native calendar QA deployment target.
+# Do not lower other applications' project-defined minimum OS.
+if [ "$TEST_REPOSITORY" = "hsdarestani/a_esthetic" ]; then
+  BUILD_ARGS+=(IPHONEOS_DEPLOYMENT_TARGET=16.0)
+fi
 if [ -f pubspec.yaml ]; then
   flutter pub get
   flutter build ios --simulator --debug
@@ -41,7 +47,7 @@ else
   fi
   xcodebuild "${CONTAINER[@]}" -scheme "$SCHEME" -configuration Debug -sdk iphonesimulator \
     -destination 'generic/platform=iOS Simulator' -derivedDataPath "$DERIVED" \
-    ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_DEBUG_DYLIB=NO build
+    ARCHS=arm64 ONLY_ACTIVE_ARCH=NO "${BUILD_ARGS[@]}" build
   APP="$(find "$DERIVED/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name '*.app' -print -quit)"
 fi
 test -d "$APP"
@@ -90,6 +96,6 @@ printf 'PASS: build, arm64, boot, install, launch, screenshot\ncommit=%s\nruntim
 if [ "$TEST_SUITE" = true ]; then
   xcodebuild "${CONTAINER[@]}" -scheme "${TEST_SCHEME:-$SCHEME}" -destination "platform=iOS Simulator,id=$UDID" \
     -derivedDataPath "$DERIVED" -resultBundlePath "$RESULT/evidence/tests.xcresult" \
-    CODE_SIGNING_ALLOWED=NO ENABLE_DEBUG_DYLIB=NO "${TEST_ARGS[@]}" test
+    "${BUILD_ARGS[@]}" "${TEST_ARGS[@]}" test
 fi
 echo 'iOS simulator smoke succeeded.' >> "$GITHUB_STEP_SUMMARY"

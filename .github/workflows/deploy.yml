@@ -8,6 +8,7 @@ on:
     # rebuilding the live Publisher web service or interrupting active uploads.
     paths-ignore:
       - '.github/workflows/**'
+      - 'scripts/mobile-testing/**' # Hosted QA runner scripts never run in production.
       - 'status/**'
       - 'ops/taskservice/**' # Isolated TaskService release tooling.
       - 'Caddyfile' # Edge route updates are handled by isolated app workflows; no Publisher restart.

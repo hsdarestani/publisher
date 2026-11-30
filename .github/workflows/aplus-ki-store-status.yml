@@ -1,4 +1,4 @@
-name: Observe exact A+ Solution KI Publisher release
+name: Observe A+ Solution app store delivery
 on:
   push:
     branches: [ops/aplus-ki-store-status-20261130]

@@ -182,7 +182,7 @@ jobs:
                 upload=r.jobs.get(pk=1392,type='upload_apple',build=b,status='failed')
                 assert 'Timed out waiting for App Store build processing' in upload.error
                 delivery_id='0659016c-4de0-4d94-bb4f-b996bf5b14c6'
-                for attempt in range(120):
+                for attempt in range(18):
                     builds=client.list_builds(aid,72)
                     if builds:
                         print('APPLE_B72_BUILD_STATES',[(x['id'],x['attributes'].get('processingState')) for x in builds],flush=True)
@@ -195,7 +195,7 @@ jobs:
                         build_id=candidate
                         recovered=True
                         break
-                    if attempt % 12 == 0 or attempt == 119 or any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds):
+                    if attempt % 5 == 0 or attempt == 17 or any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds):
                         try:
                             delivery=client.request('GET',f'/buildUploads/{delivery_id}').get('data')
                         except Exception as exc:
@@ -208,7 +208,8 @@ jobs:
                             upload_state=attrs.get('state') or {}
                             assert (upload_state.get('state') if isinstance(upload_state,dict) else upload_state)!='FAILED','Apple marked the Build 72 delivery failed'
                     assert not any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds),'Apple marked Build 72 invalid'
-                    time.sleep(25)
+                    if attempt < 17:
+                        time.sleep(60)
                 assert build_id,'Apple accepted delivery but has not exposed a valid Build 72'
             valid=[x for x in client.list_builds(aid,72) if x['id']==build_id and x['attributes'].get('processingState')=='VALID']
             assert len(valid)==1,'Exact new binary not valid'

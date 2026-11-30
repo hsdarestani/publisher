@@ -168,11 +168,58 @@ jobs:
             else:raise RuntimeError('Store delivery still in progress')
             state()
             b=r.builds.get(platform='ios',status='succeeded')
-            assert b.external_build_id and b.artifact,'Apple binary not processed; do not withdraw prior review'
+            google=GooglePlayClient(app.google_account)
+            edit=google._open_edit(app.package_name)
+            try:
+                prefix=f'/applications/{google._q(app.package_name)}/edits/{edit.edit_id}'
+                tracks=google._edit_request(edit,'GET',prefix+'/tracks').get('tracks',[])
+                live=[v.get('status') for t in tracks if t.get('track')=='production' for v in t.get('releases',[]) if '72' in list(map(str,v.get('versionCodes',[])))]
+            finally:google._safe_delete_edit(edit)
+            sub=Submission.objects.filter(release=r,platform='android').first()
+            print('GOOGLE_B72_STATE',sub.state if sub else 'unconfirmed','PRODUCTION_TRACK',live,flush=True)
+            assert live and sub and sub.state in ['in_review','approved','live'],'Google B72 review not confirmed'
+            assert b.artifact,'Signed iOS artifact is missing'
             client=AppleStoreClient(app.apple_account)
             aid=client.find_app(app.bundle_id)['id']
-            valid=[x for x in client.list_builds(aid,72) if x['id']==b.external_build_id and x['attributes'].get('processingState')=='VALID']
+            build_id=b.external_build_id
+            recovered=False
+            if not build_id:
+                from types import SimpleNamespace
+                from apps.publisher.tasks import handle_submit_apple
+                upload=r.jobs.get(pk=1392,type='upload_apple',build=b,status='failed')
+                assert 'Timed out waiting for App Store build processing' in upload.error
+                delivery_id='0659016c-4de0-4d94-bb4f-b996bf5b14c6'
+                for attempt in range(24):
+                    builds=client.list_builds(aid,72)
+                    if builds:
+                        print('APPLE_B72_BUILD_STATES',[(x['id'],x['attributes'].get('processingState')) for x in builds],flush=True)
+                    valid=[x for x in builds if x['attributes'].get('processingState')=='VALID']
+                    assert len(valid)<=1,'Ambiguous Build 72 in App Store Connect'
+                    if valid:
+                        candidate=valid[0]['id']
+                        prerelease=client.request('GET',f'/builds/{candidate}/preReleaseVersion')['data']
+                        assert prerelease['attributes']['version']=='1.0.66'
+                        build_id=candidate
+                        recovered=True
+                        break
+                    if attempt in (0,23) or any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds):
+                        try:
+                            delivery=client.request('GET',f'/buildUploads/{delivery_id}').get('data')
+                        except Exception as exc:
+                            print('APPLE_B72_DELIVERY_LOOKUP',str(exc)[:500],flush=True)
+                            delivery=None
+                        if delivery:
+                            attrs=delivery['attributes']
+                            assert str(attrs['cfBundleVersion'])=='72' and attrs['cfBundleShortVersionString']=='1.0.66'
+                            print('APPLE_B72_DELIVERY_STATE',attrs.get('state'),flush=True)
+                            upload_state=attrs.get('state') or {}
+                            assert (upload_state.get('state') if isinstance(upload_state,dict) else upload_state)!='FAILED','Apple marked the Build 72 delivery failed'
+                    assert not any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds),'Apple marked Build 72 invalid'
+                    time.sleep(25)
+                assert build_id,'Apple accepted delivery but has not exposed a valid Build 72'
+            valid=[x for x in client.list_builds(aid,72) if x['id']==build_id and x['attributes'].get('processingState')=='VALID']
             assert len(valid)==1,'Exact new binary not valid'
+            print('APPLE_B72_PROCESSED',build_id,flush=True)
             def vs(v):return v['attributes'].get('appStoreState') or v['attributes'].get('appVersionState')
             review={'WAITING_FOR_REVIEW','IN_REVIEW'}
             done=review|{'PENDING_DEVELOPER_RELEASE','READY_FOR_DISTRIBUTION','READY_FOR_SALE','PENDING_APPLE_RELEASE'}
@@ -189,29 +236,24 @@ jobs:
                 if candidates:
                     prior=candidates[0]
                     raise RuntimeError('Existing Apple review is active for '+prior['attributes'].get('versionString','unknown')+'; retain it and do not withdraw automatically')
-                with transaction.atomic():
-                    Release.objects.select_for_update().get(pk=r.pk)
-                    j=r.jobs.filter(type='submit_apple',status__in=['queued','running']).first()
-                    if j is None:j=enqueue_job('submit_apple',app=app,release=r,build=b)
-                for i in range(90):
-                    j.refresh_from_db()
-                    if j.status in {'succeeded','failed','cancelled'}:break
-                    time.sleep(5)
-                print('APPLE_REVIEW_JOB',j.status,(' '.join(j.error.split())[:450] if j.status=='failed' else ''),flush=True)
+                if recovered:
+                    assert not r.jobs.filter(type='submit_apple',status__in=['queued','running']).exists()
+                    b.external_build_id=build_id
+                    handle_submit_apple(SimpleNamespace(release=r, build=b))
+                else:
+                    with transaction.atomic():
+                        Release.objects.select_for_update().get(pk=r.pk)
+                        j=r.jobs.filter(type='submit_apple',status__in=['queued','running']).first()
+                        if j is None:j=enqueue_job('submit_apple',app=app,release=r,build=b)
+                    for i in range(90):
+                        j.refresh_from_db()
+                        if j.status in {'succeeded','failed','cancelled'}:break
+                        time.sleep(5)
+                    print('APPLE_REVIEW_JOB',j.status,(' '.join(j.error.split())[:450] if j.status=='failed' else ''),flush=True)
             target,_=exact()
             assert len(target)==1 and vs(target[0]) in done,'Apple B72 review not confirmed'
             a=attached(target[0])
-            assert a and a['id']==b.external_build_id,'Wrong Apple build attached'
+            assert a and a['id']==build_id,'Wrong Apple build attached'
             print('APPLE_B72_CONFIRMED',vs(target[0]),flush=True)
-            google=GooglePlayClient(app.google_account)
-            edit=google._open_edit(app.package_name)
-            try:
-                prefix=f'/applications/{google._q(app.package_name)}/edits/{edit.edit_id}'
-                tracks=google._edit_request(edit,'GET',prefix+'/tracks').get('tracks',[])
-                live=[v.get('status') for t in tracks if t.get('track')=='production' for v in t.get('releases',[]) if '72' in list(map(str,v.get('versionCodes',[])))]
-            finally:google._safe_delete_edit(edit)
-            sub=Submission.objects.filter(release=r,platform='android').first()
-            print('GOOGLE_B72_STATE',sub.state if sub else 'unconfirmed','PRODUCTION_TRACK',live,flush=True)
-            assert live and sub and sub.state in ['in_review','approved','live'],'Google B72 review not confirmed'
             print('B72_BOTH_STORES_CONFIRMED',flush=True)
             PY

@@ -1,0 +1,220 @@
+name: A+ Esthetic 1.0.66 iOS-only Build 73 recovery
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/aesthetic-b73-ios-only-recovery-20261201.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: a-esthetic-v4-build61-store-submit-20261124
+  cancel-in-progress: false
+jobs:
+  queue:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 165
+    steps:
+      - name: Verify exact B72 source and successful synthetic QA
+        env:
+          SOURCE_TOKEN: ${{ secrets.PUBLISHER_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+          base='https://api.github.com/repos/hsdarestani/'
+          headers={'Accept':'application/vnd.github+json','User-Agent':'aesthetic-integrated-release'}
+          if os.getenv('SOURCE_TOKEN'): headers['Authorization']='Bearer '+os.environ['SOURCE_TOKEN']
+          def get(repo,path):
+              import http.client,socket
+              for attempt in range(6):
+                  try:
+                      try:
+                          with urllib.request.urlopen(urllib.request.Request(base+repo+path,headers=headers),timeout=25) as r:return json.load(r)
+                      except urllib.error.HTTPError as e:
+                          if e.code in (401,403,404) and 'Authorization' in headers:
+                              h={k:v for k,v in headers.items() if k!='Authorization'}
+                              with urllib.request.urlopen(urllib.request.Request(base+repo+path,headers=h),timeout=25) as r:return json.load(r)
+                          raise
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (429,500,502,503,504) or attempt==5:raise
+                  except (urllib.error.URLError,http.client.RemoteDisconnected,TimeoutError,ConnectionError,socket.timeout):
+                      if attempt==5:raise
+                  print('GITHUB_READ_RETRY',attempt+1,flush=True)
+                  time.sleep(min(30,2**(attempt+1)))
+          assert get('a_esthetic','/branches/release%2Festhetic-calendar-b72-20261130')['commit']['sha']=='b518869aba7fa458ecc778d77276165960852fb5'
+          for attempt in range(270):
+              run=get('a_esthetic','/actions/runs/46482181679')
+              assert run['head_sha']=='b518869aba7fa458ecc778d77276165960852fb5'
+              if run['status']=='completed':break
+              if attempt%10==0:print('B72_QA_STATUS',run['status'],flush=True)
+              time.sleep(20)
+          assert run['status']=='completed' and run['conclusion']=='success'
+          jobs=get('a_esthetic','/actions/runs/46482181679/jobs')['jobs']
+          assert {j['name'] for j in jobs if j['conclusion']=='success'} >= {'verify','ios','android'}
+          print('EXACT_B72_QA_OK')
+          PY
+      - name: Recover valid B72 or queue only iOS B73
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          command_timeout: 8m
+          script: |
+            set -euo pipefail
+            cd /opt/aplus-publisher
+            docker compose exec -T web python manage.py shell <<'PY'
+            from django.db import transaction
+            from apps.publisher.models import MobileApp,Release,Build,Job
+            from apps.publisher.tasks import enqueue_job
+            from apps.integrations.apple_store import AppleStoreClient
+            source='b518869aba7fa458ecc778d77276165960852fb5'
+            branch='release/esthetic-calendar-b72-20261130'
+            app=MobileApp.objects.get(slug='a-esthetic')
+            assert app.bundle_id==app.package_name=='de.aplusesthetic.app'
+            assert app.apple_account and app.apple_account.configured
+            assert app.repository_url.rstrip('/').endswith('hsdarestani/a_esthetic')
+            assert 'scripts/build-ios.sh' in app.build_config.get('ios_command','')
+            assert app.build_config.get('ios_artifact')=='artifacts/a-esthetic.ipa'
+            old=Release.objects.get(app=app,version_name='1.0.66',build_number=72,source_commit=source)
+            assert old.submissions.filter(platform='android',state__in=['in_review','approved','live']).exists()
+            assert not Release.objects.filter(app=app,build_number__gt=73).exists()
+            client=AppleStoreClient(app.apple_account)
+            aid=client.find_app(app.bundle_id)['id']
+            builds=client.list_builds(aid,72)
+            valid=[x for x in builds if x['attributes'].get('processingState')=='VALID']
+            assert len(valid)<=1
+            if valid:
+                build_id=valid[0]['id']
+                assert client.request('GET',f'/builds/{build_id}/preReleaseVersion')['data']['attributes']['version']=='1.0.66'
+                b=old.builds.get(platform='ios',status='succeeded')
+                assert b.external_build_id in ('',build_id)
+                if not b.external_build_id:
+                    b.external_build_id=build_id
+                    b.save(update_fields=['external_build_id','updated_at'])
+                print('RECOVERED_B72',build_id,flush=True)
+            else:
+                d=client.request('GET','/buildUploads/0659016c-4de0-4d94-bb4f-b996bf5b14c6')['data']['attributes']
+                assert str(d['cfBundleVersion'])=='72' and d['cfBundleShortVersionString']=='1.0.66'
+                print('ORIGINAL_B72_DELIVERY',d.get('state'),flush=True)
+                versions=client.list_versions(aid)
+                assert not any(v['attributes'].get('versionString')=='1.0.66' and (v['attributes'].get('appStoreState') or v['attributes'].get('appVersionState')) in {'WAITING_FOR_REVIEW','IN_REVIEW','READY_FOR_SALE','READY_FOR_DISTRIBUTION','PENDING_DEVELOPER_RELEASE','PENDING_APPLE_RELEASE'} for v in versions),'Version already submitted; verify attachment instead'
+                with transaction.atomic():
+                    MobileApp.objects.select_for_update().get(pk=app.pk)
+                    r=Release.objects.filter(app=app,build_number=73).first()
+                    if r is None:
+                        assert not client.list_builds(aid,73),'Build 73 already exists remotely; no duplicate'
+                        assert max([int(x['attributes']['version']) for x in client.list_builds(aid) if str(x['attributes'].get('version','')).isdigit()] or [0])<73
+                        r=Release.objects.create(app=app,version_name='1.0.66',build_number=73,source_commit=source,source_branch=branch,status='building',auto_submit=False,ios_release_type='manual',release_notes=old.release_notes)
+                        b=Build.objects.create(release=r,platform='ios',status='queued',commit_sha=source)
+                        j=enqueue_job('build_ios',app=app,release=r,build=b,agent=True,platform='macos')
+                        print('IOS_B73_BUILD_QUEUED',r.pk,b.pk,j.pk,flush=True)
+                    else:
+                        assert r.version_name=='1.0.66' and r.source_commit==source and r.source_branch==branch and not r.auto_submit
+                        b=r.builds.get(platform='ios')
+                        assert not r.builds.exclude(platform='ios').exists()
+                        print('IOS_B73_EXISTING',r.pk,b.pk,b.status,flush=True)
+            print('ANDROID_B72_UNCHANGED',flush=True)
+            PY
+      - name: Complete only selected iOS delivery and confirm review
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          command_timeout: 140m
+          script: |
+            set -euo pipefail
+            cd /opt/aplus-publisher
+            docker compose exec -T web python manage.py shell <<'PY'
+            import time
+            from django.db import transaction
+            from apps.publisher.models import MobileApp,Release
+            from apps.publisher.tasks import enqueue_job
+            from apps.integrations.apple_store import AppleStoreClient
+            from apps.integrations.google_play import GooglePlayClient
+            app=MobileApp.objects.get(slug='a-esthetic')
+            source='b518869aba7fa458ecc778d77276165960852fb5'
+            old=Release.objects.get(app=app,version_name='1.0.66',build_number=72,source_commit=source)
+            r=old if old.builds.get(platform='ios').external_build_id else Release.objects.get(app=app,version_name='1.0.66',build_number=73,source_commit=source)
+            b=r.builds.get(platform='ios')
+            client=AppleStoreClient(app.apple_account)
+            aid=client.find_app(app.bundle_id)['id']
+            def get_retry(fn):
+                for i in range(5):
+                    try:return fn()
+                    except Exception as exc:
+                        if i==4 or not any(x in str(exc) for x in ('Apple API 500','Apple API 502','Apple API 503','Apple API 504','Apple API 429')):raise
+                        time.sleep(10*(i+1))
+            for i in range(120):
+                b.refresh_from_db()
+                if i%6==0:print('IOS_BUILD_STATE',r.build_number,b.status,flush=True)
+                if b.status=='succeeded':break
+                assert b.status not in {'failed','cancelled'},'Signed iOS build failed'
+                time.sleep(30)
+            else:raise RuntimeError('iOS build still queued or running')
+            assert b.commit_sha==source and b.artifact and b.artifact_size>0
+            if not b.external_build_id:
+                assert r.build_number==73
+                with transaction.atomic():
+                    Release.objects.select_for_update().get(pk=r.pk)
+                    jobs=r.jobs.filter(type='upload_apple',build=b)
+                    if not jobs.exists():
+                        j=enqueue_job('upload_apple',app=app,release=r,build=b,agent=True,platform='macos')
+                        print('IOS_B73_UPLOAD_QUEUED',j.pk,flush=True)
+                for i in range(100):
+                    b.refresh_from_db()
+                    builds=get_retry(lambda:client.list_builds(aid,73))
+                    assert not any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds),'Apple marked B73 invalid'
+                    valid=[x for x in builds if x['attributes'].get('processingState')=='VALID']
+                    assert len(valid)<=1
+                    if valid:
+                        candidate=valid[0]['id']
+                        assert get_retry(lambda:client.request('GET',f'/builds/{candidate}/preReleaseVersion'))['data']['attributes']['version']=='1.0.66'
+                        assert b.external_build_id in ('',candidate)
+                        if not b.external_build_id:
+                            b.external_build_id=candidate
+                            b.save(update_fields=['external_build_id','updated_at'])
+                        break
+                    if i%4==0:print('IOS_B73_UPLOAD_STATE',list(r.jobs.filter(type='upload_apple').values_list('status','error')),flush=True)
+                    time.sleep(30)
+                else:raise RuntimeError('B73 has not become valid; no duplicate upload')
+            b.refresh_from_db()
+            assert b.external_build_id
+            valid=[x for x in get_retry(lambda:client.list_builds(aid,r.build_number)) if x['id']==b.external_build_id and x['attributes'].get('processingState')=='VALID']
+            assert len(valid)==1
+            review={'WAITING_FOR_REVIEW','IN_REVIEW'}
+            done=review|{'PENDING_DEVELOPER_RELEASE','READY_FOR_DISTRIBUTION','READY_FOR_SALE','PENDING_APPLE_RELEASE'}
+            def vs(v):return v['attributes'].get('appStoreState') or v['attributes'].get('appVersionState')
+            def versions():return get_retry(lambda:client.list_versions(aid))
+            vv=versions()
+            target=[v for v in vv if v['attributes'].get('versionString')=='1.0.66']
+            assert len(target)<=1
+            if not (target and vs(target[0]) in done):
+                assert not any(vs(v) in review and v['attributes'].get('versionString')!='1.0.66' for v in vv),'Previous review active; do not withdraw automatically'
+                with transaction.atomic():
+                    Release.objects.select_for_update().get(pk=r.pk)
+                    j=r.jobs.filter(type='submit_apple',status__in=['queued','running']).first()
+                    if j is None:j=enqueue_job('submit_apple',app=app,release=r,build=b)
+                for i in range(120):
+                    j.refresh_from_db()
+                    if j.status in {'succeeded','failed','cancelled'}:break
+                    time.sleep(5)
+                print('APPLE_REVIEW_JOB',j.status,str(j.error)[:450],flush=True)
+                assert j.status=='succeeded'
+            target=[v for v in versions() if v['attributes'].get('versionString')=='1.0.66']
+            assert len(target)==1 and vs(target[0]) in done
+            attached=get_retry(lambda:client.request('GET',f"/appStoreVersions/{target[0]['id']}/build"))['data']
+            assert attached['id']==b.external_build_id
+            print('APPLE_REVIEW_CONFIRMED',r.build_number,vs(target[0]),flush=True)
+            assert old.submissions.filter(platform='android',state__in=['in_review','approved','live']).exists()
+            print('ANDROID_B72_UNCHANGED_IN_REVIEW',flush=True)
+            PY

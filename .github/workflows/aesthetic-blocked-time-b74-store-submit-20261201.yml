@@ -120,8 +120,15 @@ jobs:
                 for platform,runner in [('android','linux'),('ios','macos')]:
                     build,_=Build.objects.get_or_create(release=release,platform=platform,defaults={'status':'queued','commit_sha':source})
                     assert not build.commit_sha or build.commit_sha==source
-                    assert not Job.objects.filter(build=build,type=f'build_{platform}',status__in=['failed','cancelled']).exists(),'Existing failed job: diagnose before retry'
-                    if build.status not in ('succeeded','running') and not Job.objects.filter(build=build,type=f'build_{platform}',status__in=['queued','running','succeeded']).exists():
+                    failed=Job.objects.filter(build=build,type=f'build_{platform}',status__in=['failed','cancelled']).order_by('-pk').first()
+                    if failed and build.status not in ('succeeded','running','claimed') and not Job.objects.filter(build=build,type=f'build_{platform}',status__in=['queued','running']).exists():
+                        # Only the observed pre-artifact Maven 429 failure may be retried.
+                        assert platform=='android' and failed.pk==1410 and failed.status=='failed' and build.status=='failed','Unexpected failed job; diagnose separately'
+                        assert not build.artifact and not build.external_build_id
+                        assert not Job.objects.filter(build=build,type__in=['upload_google','submit_google']).exists()
+                        assert '429' in (failed.logs or '')+' '+(build.logs or '')+' '+(failed.error or ''),'Maven rate-limit evidence missing'
+                        print('RETRYING_ANDROID_MAVEN_429',failed.pk,flush=True)
+                    if build.status not in ('succeeded','running','claimed') and not Job.objects.filter(build=build,type=f'build_{platform}',status__in=['queued','running','succeeded']).exists():
                         build.status='queued'; build.commit_sha=source; build.save(update_fields=['status','commit_sha','updated_at'])
                         enqueue_job(f'build_{platform}',app=app,release=release,build=build,agent=True,platform=runner)
                     print('SIGNED_BUILD',platform,build.pk,build.status)
@@ -153,7 +160,7 @@ jobs:
             assert not Release.objects.filter(app=app,build_number__gt=74).exists()
             def state():
                 print('BUILDS',list(r.builds.values_list('platform','status')), 'JOBS',list(r.jobs.values_list('type','status')), 'SUBMISSIONS',list(r.submissions.values_list('platform','state')),flush=True)
-            for i in range(150):
+            for i in range(240):
                 if i%6==0:state()
                 if r.builds.filter(status='failed').exists():raise RuntimeError('Signed build failed')
                 if r.builds.filter(status='succeeded').count()==2 and not r.jobs.filter(type__in=['build_ios','build_android','upload_apple','submit_apple','submit_google','upload_google'],status__in=['queued','running']).exists():break

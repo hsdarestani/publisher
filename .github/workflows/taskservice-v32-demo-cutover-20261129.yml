@@ -1,4 +1,4 @@
-name: TaskService V3.2 synthetic demo cutover (2026-11-29)
+name: TaskService synthetic demo cutover
 on:
   push:
     branches: [main]
@@ -23,7 +23,7 @@ jobs:
           bash -n ops/taskservice/publisher-ssh.sh
           bash -n ops/taskservice/host-release.sh
           python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
-          python3 -m py_compile ops/taskservice/live-smoke.py ops/taskservice/ui-recovery-live-smoke.py
+          python3 -m py_compile ops/taskservice/live-smoke.py ops/taskservice/ui-recovery-live-smoke.py ops/taskservice/v32-authenticated-smoke.py
   verify:
     needs: validate
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '15'
-          SOURCE_VALIDATED_SHA: '74f5a72b53fcb9fdb00a4e9ecef05db502494d09'
+          SOURCE_PR: '17'
+          SOURCE_VALIDATED_SHA: 'dd60ede84ef7354ac9b7e0128b0a370cb6838b9a'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -130,18 +130,18 @@ jobs:
             headers=$(mktemp)
             worker=$(mktemp)
             curl --fail --silent --show-error --max-time 20 --dump-header "$headers" \
-              'https://taskservice.smarbiz.sbs/sw.js?version=2' --output "$worker" &&
+              'https://taskservice.smarbiz.sbs/sw.js?version=3' --output "$worker" &&
               grep -Eiq '^cache-control:.*no-store' "$headers" &&
               cmp "$worker" taskservice-src/v2/web/public/sw.js
           }
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
              ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
-             ! verify_worker; then
+             ! verify_worker ||
+             ! "${SSH[@]}" root@"$HOST" 'exec python3 -I - --verify-push-hold' < ops/taskservice/v32-authenticated-smoke.py; then
             host_release rollback "$REVISION" "$BACKUP_SCOPE"
             exit 1
           fi
           echo 'PUBLIC_SERVICE_WORKER=verified'
-          "${SSH[@]}" root@"$HOST" 'exec python3 -I -' < ops/taskservice/v32-authenticated-smoke.py
           code=$(curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' \
             'https://taskservice.smarbiz.sbs/api/v1/tenants/demo/notification-preferences')
           [[ "$code" == 403 ]]

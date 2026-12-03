@@ -8,9 +8,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: taskservice-platform-gate-recovery
-  cancel-in-progress: false
 jobs:
   validate:
     runs-on: ubuntu-latest
@@ -24,9 +21,12 @@ jobs:
           python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
   acceptance:
     needs: validate
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment: production
+    concurrency:
+      group: taskservice-platform-gate-recovery
+      cancel-in-progress: false
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4

@@ -1,6 +1,7 @@
 """Run inspection acceptance through the public synthetic demo and retire its dedicated tenant."""
+import argparse
 from contextlib import ExitStack
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http.cookiejar import CookieJar
 import hashlib
 import importlib.util
@@ -10,6 +11,7 @@ import re
 from pathlib import Path
 import secrets
 import subprocess
+import time
 from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPCookieProcessor, Request
 from uuid import uuid4
@@ -32,7 +34,7 @@ class Session:
         self.workforce = workforce
         self.http = build_opener(HTTPCookieProcessor(CookieJar()), smoke.StopRedirect())
 
-    def call(self, path, status=200, body=None, rev=None, binary=False):
+    def call(self, path, status=200, body=None, rev=None, binary=False, invoice_name=None):
         headers = {"Accept": "application/json", "User-Agent": "curl/8.0.1"}
         if self.workforce:
             headers["X-TaskService-Session"] = "workforce"
@@ -42,7 +44,11 @@ class Session:
                             "Idempotency-Key": str(uuid4())})
         if rev is not None:
             headers["If-Match"] = f'"r{rev}"'
-        request = Request(ORIGIN + "/api/v1" + path, None if body is None else json.dumps(body).encode(), headers)
+        if invoice_name:
+            check(isinstance(body, bytes), "Expected raw invoice bytes")
+            headers.update({"Content-Type": "application/xml", "X-Invoice-Name": invoice_name})
+        payload = body if invoice_name or body is None else json.dumps(body).encode()
+        request = Request(ORIGIN + "/api/v1" + path, payload, headers)
         try:
             with self.http.open(request, timeout=15) as result:
                 actual, data = result.status, result.read(2_000_000)
@@ -61,14 +67,14 @@ class Session:
         check(not self.call("/session")["signedIn"], "Session revocation failed")
 
 
-def verify_host():
+def verify_host(revision):
     expected = {"demo": True, "native": True, "mailEnabled": False, "signedIn": False}
     session = Session().call("/session")
     check(all(session.get(key) == value for key, value in expected.items()), "Synthetic native demo with held mail required")
     for role in ("api", "worker"):
         label = '{{index .Config.Labels "org.opencontainers.image.revision"}}'
         running = subprocess.check_output(("docker", "inspect", "-f", label, f"taskservice-{role}-1"), text=True)
-        check(running.strip() == REVISION, "Unexpected hosted revision")
+        check(running.strip() == revision, "Unexpected hosted revision")
     subprocess.run(("docker", "exec", "taskservice-api-1", "sh", "-ec",
                     'test "$Demo__Enabled" = true && test "$Identity__Mode" = native && '
                     'test "$Identity__DemoPasswordOnly" = true && test "$Mail__DeliveryMode" = disabled'),
@@ -119,7 +125,7 @@ def provision_staff(slug, role, name):
     return identity
 
 
-def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug):
+def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug, document_queues=False):
     today = date.today()
     def request(title):
         result = recipient.call(api + "/requests", 201, {"title": title, "description": "Hosted synthetic inspection fixture", "email": email})
@@ -128,6 +134,12 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
             rev = admin.call(path)["revision"]
             admin.call(path + "/commands", 200, body, rev)
         return path, result["id"]
+
+    def queue(session, kind, request_path, expected):
+        if document_queues:
+            rows = session.call(api + "/requests?view=staff&queue=" + kind)["items"]
+            check(any(row["id"] == request_path.rsplit("/", 1)[-1] for row in rows) == expected,
+                  f"Unexpected queue membership for {kind}")
 
     path, source = request("Synthetic periodic inspection")
     parent = None
@@ -156,7 +168,10 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
                         "notes": "Synthetic observations", "assessment": "fail" if failed else "pass",
                         "defects": "Synthetic defect" if failed else "", "measurements": [
                             {"label": "Synthetic quantity", "value": 1.25, "unit": "V", "note": "Synthetic note"}]}}, 1)
+        queue(reviewer, "inspection-review", request_path, True)
         reviewer.call(commands, 200, {"action": "approve", "reason": "Synthetic independent review", "attested": True}, 2)
+        queue(reviewer, "inspection-review", request_path, False)
+        queue(admin, "inspection-publication", request_path, True)
         return resource, commands
 
     resource, commands = inspect(path, "periodic", True)
@@ -164,6 +179,11 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
     internal = tech.call(protocol, binary=True)
     check(internal.startswith(b"%PDF-") and hashlib.sha256(internal).hexdigest() ==
           tech.call(resource)["protocols"][0]["sha256"], "Internal PDF failed checksum or format")
+    if document_queues:
+        recipient.call(api + "/requests?view=staff&queue=inspection-review", 403)
+        tech.call(api + "/requests?view=staff&queue=inspection-publication", 403)
+        reviewer.call(api + "/requests?view=staff&queue=inspection-publication", 404)
+        reviewer.call("/tenants/demo/requests?view=staff&queue=inspection-review", 403)
     recipient.call(resource, 404)
     recipient.call(protocol, 404)
     reviewer.call(resource.replace(f"/tenants/{slug}/", "/tenants/demo/"), 404)
@@ -171,16 +191,21 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
     first = publication + "/versions/3/pdf"
     recipient.call(first, 404)
     admin.call(publication + "/commands", 200, {"action": "publish", "revision": 3, "reason": "Synthetic publication", "attested": True}, 0)
+    queue(admin, "inspection-publication", path, False)
     check(recipient.call(first, binary=True) == admin.call(first, binary=True), "Customer PDF differs from staff preview")
     check(recipient.call(first, binary=True) != internal, "Customer PDF equals the internal protocol")
     unrelated.call(first, 404)
     tech.call(commands, 200, {"action": "record_correction", "correction": "Synthetic correction"}, 3)
+    queue(reviewer, "inspection-review", path, True)
     reviewer.call(commands, 200, {"action": "review_correction", "reason": "Synthetic independent correction review", "attested": True}, 4)
+    queue(reviewer, "inspection-review", path, False)
+    queue(admin, "inspection-publication", path, True)
     latest = publication + "/versions/5/pdf"
     admin.call(publication + "/commands", 200, {"action": "publish", "revision": 5, "reason": "Synthetic replacement", "attested": True}, 1)
     recipient.call(first, 404)
     check(recipient.call(latest, binary=True) == admin.call(latest, binary=True), "Replacement differs from staff preview")
     admin.call(publication + "/commands", 200, {"action": "revoke", "revision": 5, "reason": "Synthetic revocation"}, 2)
+    queue(admin, "inspection-publication", path, False)
     recipient.call(latest, 404)
     check(tech.call(protocol, binary=True) == internal, "Internal archive changed after correction")
     schedule = api + "/inspection-schedules/commands"
@@ -191,11 +216,58 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
     completed = admin.call(schedule, 200, {"id": opened["id"], "action": "complete",
                                          "completedRequestId": repair_id, "note": "Synthetic reinspection closed"}, 1)
     check(completed["status"] == "closed", "Reinspection schedule is not closed")
+    if document_queues:
+        report_path, _ = request("Synthetic report publication queue")
+        slot = datetime.now(timezone.utc) + timedelta(days=1)
+        admin.call(report_path + "/commands", 200, {
+            "action": "schedule", "startsAt": slot.isoformat(), "endsAt": (slot + timedelta(minutes=30)).isoformat(),
+        }, admin.call(report_path)["revision"])
+        tech.call(report_path + "/commands", 200, {"action": "start"}, tech.call(report_path)["revision"])
+        report = report_path + "/report"
+        tech.call(report + "/commands", 200, {"action": "submit", "result": "Synthetic queue report",
+                                             "activities": [{"description": "Synthetic service", "minutes": 15}]}, 0)
+        queue(admin, "report-publication", report_path, False)
+        reviewer.call(report + "/commands", 200, {"action": "approve", "version": 1}, 1)
+        wait_for(lambda: admin.call(report)["pdfReady"], "Report PDF did not reach ready state")
+        queue(admin, "report-publication", report_path, True)
+        admin.call(report + "/commands", 200, {"action": "publish", "version": 1}, 2)
+        queue(admin, "report-publication", report_path, False)
+
+        invoice_path, _ = request("Synthetic invoice publication queue")
+        invoices = invoice_path + "/invoices"
+        xml = b'<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"><Synthetic>1</Synthetic></Invoice>'
+        invoice_id = tech.call(invoices + "/upload", 201, xml, 0, invoice_name="synthetic.xml")["id"]
+        queue(admin, "invoice-publication", invoice_path, False)
+        wait_for(lambda: any(item["id"] == invoice_id and item["scanStatus"] == "clean"
+                             for item in reviewer.call(invoices)["items"]), "Invoice scanner did not return a clean verdict")
+        commands = f"{invoices}/{invoice_id}/commands"
+        reviewer.call(commands, 200, {"action": "approve", "version": 1}, 1)
+        queue(admin, "invoice-publication", invoice_path, True)
+        admin.call(commands, 200, {"action": "publish", "version": 1}, 2)
+        queue(admin, "invoice-publication", invoice_path, False)
+        print("LIVE_DOCUMENT_QUEUES=verified", flush=True)
+
+
+def wait_for(predicate, label):
+    until = time.monotonic() + 40
+    while time.monotonic() < until:
+        if predicate():
+            return
+        time.sleep(2)
+    raise RuntimeError(label)
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revision", default=REVISION)
+    parser.add_argument("--document-queues", action="store_true")
+    args = parser.parse_args()
+    check(re.fullmatch(r"[a-f0-9]{40}", args.revision), "An exact application revision is required")
     check(os.geteuid() == 0, "Host-local execution required")
-    verify_host()
+    verify_host(args.revision)
+    if args.document_queues:
+        # The preceding fixture has already used the enrolled platform operator in this TOTP period.
+        time.sleep(30 - time.time() % 30 + .25)
     owner = Session(True).sign_in(smoke.credentials("platform"))
     slug = "qa-inspection-" + secrets.token_hex(5)
     company = "/platform/companies/" + slug
@@ -222,10 +294,15 @@ def main():
             tech = login(Session(True), provision_staff(slug, "technician", "technician"))
             reviewer = login(Session(True), provision_staff(slug, "dispatcher", "reviewer"))
             staff = {member["name"]: member for member in admin.call(api + "/team")["members"]}
-            for name, permission in (("admin", "report.publish"), ("reviewer", "report.approve")):
+            grants = {"admin": ["report.publish"], "reviewer": ["report.approve"]}
+            if args.document_queues:
+                grants["admin"].append("invoice.publish")
+                grants["reviewer"].append("invoice.approve")
+                grants["technician"] = ["invoice.upload"]
+            for name, permissions in grants.items():
                 member = staff[name]
                 admin.call(f'{api}/team/members/{member["id"]}/commands', 200,
-                           {"active": True, "permissions": [permission]}, member["revision"])
+                           {"active": True, "permissions": permissions}, member["revision"])
 
             def customer(name):
                 browser = Session()
@@ -236,7 +313,7 @@ def main():
 
             recipient, email = customer("recipient")
             unrelated, _ = customer("unrelated")
-            verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug)
+            verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug, args.document_queues)
         print("HOSTED_INSPECTION=passed", flush=True)
     finally:
         try:

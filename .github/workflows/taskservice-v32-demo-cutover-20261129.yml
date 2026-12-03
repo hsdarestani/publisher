@@ -197,7 +197,7 @@ jobs:
                 set -eu
                 umask 077
                 dir=$(mktemp -d)
-                trap '''rm -rf "$dir"''' EXIT
+                trap '\''rm -rf "$dir"'\'' EXIT
                 tar -C "$dir" -xf -
                 flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v35-logo-smoke.py"
               '

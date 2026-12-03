@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '19'
-          SOURCE_VALIDATED_SHA: 'c99c75b63b2ea6fdce60c87979f6472845c451db'
+          SOURCE_PR: '22'
+          SOURCE_VALIDATED_SHA: '6672ba0a55c65aa120273015e682141dfb1da37e'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -228,6 +228,19 @@ jobs:
           print("LIVE_SIGNED_INBOUND_CONTRACT=verified", flush=True)
           PYCODE
           }
+          verify_document_queues() {
+            [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+            tar -C ops/taskservice -cf - v32-authenticated-smoke.py v32-hosted-inspection.py |
+              "${SSH[@]}" root@"$HOST" '
+                set -eu
+                umask 077
+                dir=$(mktemp -d)
+                trap '\''rm -rf "$dir"'\'' EXIT
+                tar -C "$dir" -xf -
+                cd /opt/taskservice
+                flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v32-hosted-inspection.py" --document-queues --revision '"$REVISION"'
+              '
+          }
           # Browser verification waits for the selected responsive hero source.
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
              ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
@@ -235,7 +248,8 @@ jobs:
              ! verify_push_hold ||
              ! verify_staff ||
              ! verify_logo ||
-             ! verify_contract; then
+             ! verify_contract ||
+             ! verify_document_queues; then
             host_release rollback "$REVISION" "$BACKUP_SCOPE"
             exit 1
           fi

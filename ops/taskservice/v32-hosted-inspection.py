@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import subprocess
@@ -106,16 +107,15 @@ def provision_staff(slug, role, name):
     check(slug.startswith("qa-inspection-"), "Fixture slug required")
     fixture_capacity()
     identity = {"email": f"{slug}-{name}@taskservice-demo.invalid", "password": secrets.token_urlsafe(27), "workforce": True}
-    source = Path("/opt/taskservice/secrets/migrate.env")
-    lines = source.read_text().splitlines()
-    connection, = [line.split("=", 1)[1] for line in lines if line.startswith("ConnectionStrings__Migration=")]
     command = {"action": "provision", "role": role, "tenant": slug, "name": name,
                "email": identity["email"], "password": identity["password"], "totpSecretHex": secrets.token_hex(20)}
-    result = subprocess.run((*COMPOSE, "run", "--rm", "--no-deps", "-T",
-                             "-e", "ConnectionStrings__Migration", "api", "native-account"),
-                            env={**os.environ, "ConnectionStrings__Migration": connection}, input=json.dumps(command),
-                            text=True, capture_output=True, timeout=45)
-    check(result.returncode == 0, f"Synthetic {name} provisioning failed (status {result.returncode})")
+    result = subprocess.run((*COMPOSE, "run", "--rm", "--no-deps", "--pull", "never", "-T",
+                             "-e", "DataProtection__KeyDirectory=/var/lib/taskservice/keys",
+                             "-v", "taskservice_keys:/var/lib/taskservice/keys", "migrate", "native-account"),
+                            input=json.dumps(command), text=True, capture_output=True, timeout=45)
+    diagnostic = re.search(r"Account operation stopped \(([A-Za-z][A-Za-z0-9_]{0,80})\)", result.stderr)
+    detail = diagnostic.group(1) if diagnostic else "compose or command startup"
+    check(result.returncode == 0, f"Synthetic {name} provisioning failed (status {result.returncode}, {detail})")
     return identity
 
 

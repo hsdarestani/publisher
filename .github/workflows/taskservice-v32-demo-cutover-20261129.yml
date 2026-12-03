@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '20'
-          SOURCE_VALIDATED_SHA: 'a47dddacbc0dd2bd9ea84a979e7d1d596829df8a'
+          SOURCE_PR: '19'
+          SOURCE_VALIDATED_SHA: 'c99c75b63b2ea6fdce60c87979f6472845c451db'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -202,13 +202,40 @@ jobs:
                 flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v35-logo-smoke.py"
               '
           }
+          verify_contract() {
+            python3 -I - <<'PYCODE'
+          import json
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          from uuid import uuid4
+
+          origin = "https://taskservice.smarbiz.sbs"
+          headers = {"Accept": "application/json", "User-Agent": "curl/8.0.1"}
+          with urlopen(Request(origin + "/api/openapi/v1.json", headers=headers), timeout=15) as result:
+              document = json.load(result)
+          assert document["openapi"].startswith("3.1")
+          incoming = document["paths"]["/api/v1/inbound/{connectionId}"]["post"]
+          assert "application/json" in incoming["requestBody"]["content"]
+          names = {param["name"] for param in incoming["parameters"] if param["in"] == "header"}
+          assert names == {"webhook-id", "webhook-timestamp", "webhook-signature"}
+          assert {"200", "202", "403", "404", "409", "413", "415", "422", "429"} <= incoming["responses"].keys()
+          try:
+              with urlopen(Request(origin + "/api/v1/inbound/" + str(uuid4()), data=b"{}",
+                                  headers={**headers, "Content-Type": "application/json"}), timeout=15):
+                  raise RuntimeError("Unknown unsigned integration connection was accepted")
+          except HTTPError as error:
+              assert error.code == 403
+          print("LIVE_SIGNED_INBOUND_CONTRACT=verified", flush=True)
+          PYCODE
+          }
           # Browser verification waits for the selected responsive hero source.
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
              ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
              ! verify_worker ||
              ! verify_push_hold ||
              ! verify_staff ||
-             ! verify_logo; then
+             ! verify_logo ||
+             ! verify_contract; then
             host_release rollback "$REVISION" "$BACKUP_SCOPE"
             exit 1
           fi

@@ -582,9 +582,9 @@ jobs:
                 fi
               done
               [[ "$SITE" == *'comic-variants.css?v=20261014-de1'* ]]
-              [[ "$SITE" == *'ecosystem.js?v=1'* && "$SITE" == *'ecosystem.css?v=1'* ]]
-              curl -fsSL --max-time 12 https://reimflow.smarbiz.sbs/api/platform/ec/snapshot | python3 -c                 'import json,sys; j=json.load(sys.stdin); assert j["ok"] and not j["demo"] and j["user"] is None and len(j["courses"])>=4'
-              echo "Original and two new designs, ecosystem assets and public Academy API: verified"
+              [[ "$SITE" == *'ecosystem.js?v=2'* && "$SITE" == *'ecosystem.css?v=2'* ]]
+              curl -fsSL --max-time 12 https://reimflow.smarbiz.sbs/api/platform/ec/snapshot | python3 -c                 'import json,sys; j=json.load(sys.stdin); assert j["ok"] and not j["demo"] and j["user"] is None and len(j["courses"])>=4 and isinstance(j["live_classes"],list)'
+              echo "Original and two new designs, ecosystem assets, public Academy and Live-Kurse catalog API: verified"
               # Validate the new self-contained rhythm challenge assets after publishing.
               FLOW_JS="$(curl -fsSL --max-time 12 'https://reimflow.smarbiz.sbs/flow-challenge.js?v=20261014-de1')"
               FLOW_SCORE="$(curl -fsSL --max-time 12 'https://reimflow.smarbiz.sbs/flow-scoring.js?v=20261014-de1')"

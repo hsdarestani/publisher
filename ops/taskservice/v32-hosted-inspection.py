@@ -126,7 +126,8 @@ def provision_staff(slug, role, name):
     return identity
 
 
-def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug, document_queues=False):
+def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
+                       document_queues=False, asset_passport=False):
     today = datetime.now(ZoneInfo("Europe/Berlin")).date()
     def request(title):
         result = recipient.call(api + "/requests", 201, {"title": title, "description": "Hosted synthetic inspection fixture", "email": email})
@@ -144,10 +145,16 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
 
     path, source = request("Synthetic periodic inspection")
     parent = None
+    building = None
     for kind in ("customer", "building", "asset"):
         parent = admin.call(api + "/register", 201,
                             {"kind": kind, "parentId": parent, "label": "Synthetic " + kind, "reference": "HOST-QA", "details": ""}, 0)["id"]
+        if kind == "building":
+            building = parent
     asset = parent
+    passport = f"{api}/register/assets/{asset}/passport"
+    if asset_passport:
+        tech.call(passport, 404)
     tool = admin.call(api + "/inspection-instruments", 201, {
         "name": "Synthetic QA meter", "serial": "HOST-METER-01", "certificateReference": "HOST-CAL-01",
         "calibratedOn": str(today - timedelta(days=30)), "validUntil": str(today + timedelta(days=60)), "active": True,
@@ -176,6 +183,19 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
         return resource, commands
 
     resource, commands = inspect(path, "periodic", True)
+    if asset_passport:
+        saved = tech.call(passport)
+        check(saved == {"id": asset, "label": "Synthetic asset", "reference": "HOST-QA", "details": "", "revision": 1},
+              "Assigned passport returned unexpected data")
+        recipient.call(passport, 404)
+        tech.call(passport.replace(f"/tenants/{slug}/", "/tenants/demo/"), 404)
+        admin.call(api + "/register", 200, {"id": asset, "kind": "asset", "parentId": building,
+                                            "label": "Synthetic asset revised", "reference": "HOST-QA",
+                                            "details": "Synthetic asset record"}, 1)
+        changed = tech.call(passport)
+        check(changed["id"] == asset and changed["revision"] == 2 and changed["label"] == "Synthetic asset revised",
+              "Asset edit changed the canonical passport or did not publish the new revision")
+        print("LIVE_ASSIGNED_ASSET_PASSPORT=verified", flush=True)
     protocol = resource + "/protocols/3/pdf"
     internal = tech.call(protocol, binary=True)
     check(internal.startswith(b"%PDF-") and hashlib.sha256(internal).hexdigest() ==
@@ -287,6 +307,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default=REVISION)
     parser.add_argument("--document-queues", action="store_true")
+    parser.add_argument("--asset-passport", action="store_true")
     args = parser.parse_args()
     check(re.fullmatch(r"[a-f0-9]{40}", args.revision), "An exact application revision is required")
     check(os.geteuid() == 0, "Host-local execution required")
@@ -339,7 +360,8 @@ def main():
 
             recipient, email = customer("recipient")
             unrelated, _ = customer("unrelated")
-            verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug, args.document_queues)
+            verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
+                               args.document_queues, args.asset_passport)
         print("HOSTED_INSPECTION=passed", flush=True)
     finally:
         try:

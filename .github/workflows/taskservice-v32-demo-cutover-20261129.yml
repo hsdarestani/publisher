@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '24'
-          SOURCE_VALIDATED_SHA: '0d4d30bef067b44332532332a13d90facfa88ed0'
+          SOURCE_PR: '27'
+          SOURCE_VALIDATED_SHA: '456d665d5642ecbf773900d4bab28b6b90689a0a'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -239,7 +239,7 @@ jobs:
                 trap '\''rm -rf "$dir"'\'' EXIT
                 tar -C "$dir" -xf -
                 cd /opt/taskservice
-                flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v32-hosted-inspection.py" --document-queues --revision '"$REVISION"'
+                flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v32-hosted-inspection.py" --document-queues --asset-passport --revision '"$REVISION"'
               '
           }
           # Browser verification waits for the selected responsive hero source.

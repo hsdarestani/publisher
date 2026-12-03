@@ -27,6 +27,7 @@ load_backup_config() {
   [[ $(findmnt -n -T "$dest" -o FSTYPE) =~ ^(nfs|nfs4|cifs|fuse.sshfs|ceph)$ ]] || die 'BACKUP_GATE: off-host storage not verified'
   [[ -r $TASKSERVICE_RECOVERY_IDENTITY ]] || die 'BACKUP_GATE: recovery identity unavailable'
   command -v age >/dev/null
+  checkpoint_storage=off_host
 }
 require_demo() {
   local api
@@ -47,6 +48,7 @@ load_demo_backup_config() {
   TASKSERVICE_BACKUP_DIR=$root
   TASKSERVICE_RECOVERY_IDENTITY=$identity
   TASKSERVICE_AGE_RECIPIENT=$(age-keygen -y "$identity")
+  checkpoint_storage=host_local_demo
   echo 'BACKUP_SCOPE=host_local_demo_only'
 }
 load_release_backup_config() {
@@ -253,7 +255,7 @@ SQL
   elapsed=$((SECONDS-started))
   restore_elapsed=$((SECONDS-restore_started))
   printf '{"storage":"%s","databaseBytes":%d,"encryptedDumpBytes":%d,"restoreSeconds":%d,"checkpointSeconds":%d}\n' \
-    "$backup_scope" "$bytes" "$archive_bytes" "$restore_elapsed" "$elapsed" > "$tmp/restore-evidence.json"
+    "$checkpoint_storage" "$bytes" "$archive_bytes" "$restore_elapsed" "$elapsed" > "$tmp/restore-evidence.json"
   date -u +%FT%TZ > "$tmp/RESTORE_VERIFIED"
   echo "BACKUP_RESTORE=verified ARCHIVE=$(basename "$tmp") RESTORE_SECONDS=$restore_elapsed CHECKPOINT_SECONDS=$elapsed"
 )
@@ -326,6 +328,7 @@ if [[ $phase == checkpoint ]]; then
     TASKSERVICE_BACKUP_DIR=$root
     TASKSERVICE_RECOVERY_IDENTITY=$identity
     TASKSERVICE_AGE_RECIPIENT=$(age-keygen -y "$identity")
+    checkpoint_storage=host_local
     echo 'CHECKPOINT_STORAGE=host_local'
   fi
   backup_and_restore

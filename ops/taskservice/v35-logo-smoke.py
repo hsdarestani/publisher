@@ -1,4 +1,4 @@
-"""Verify publication and removal of a fixed synthetic company logo."""
+"""Verify branding, readiness and initial invitations on the synthetic demo."""
 from base64 import b64decode
 import importlib.util
 import os
@@ -11,6 +11,25 @@ spec = importlib.util.spec_from_file_location("inspection_fixture", Path(__file_
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 ICON = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAYAAABWKLW/AAAAFUlEQVR4nGMUCZj9nwEKmBiQAAoHAEfNAgSbCjArAAAAAElFTkSuQmCC"
+
+
+def verify_initial_invitation(operator, public, company, slug):
+    setup = company + "/setup"
+    initial = {"name": "Synthetic initial administrator", "email": f"{slug}@taskservice-demo.invalid"}
+    fixture.check(operator.call(setup) == {"state": "missing", "pendingId": None}, "Fresh setup should be missing")
+    issued = operator.call(setup, 201, initial)["id"]
+    fixture.check(operator.call(setup) == {"state": "pending", "pendingId": issued}, "Initial invitation was not pending")
+    revoke = f"{setup}/{issued}/revoke"
+    public.call(revoke, 403, {})
+    operator.call(revoke, 204, {})
+    fixture.check(operator.call(setup) == {"state": "missing", "pendingId": None}, "Invitation did not clear")
+    replacement = operator.call(setup, 201, initial)["id"]
+    fixture.check(replacement != issued, "Replacement reused an old invitation")
+    operator.call(revoke, 204, {})
+    fixture.check(operator.call(setup) == {"state": "pending", "pendingId": replacement}, "Replay changed the replacement")
+    operator.call(f"{setup}/{replacement}/revoke", 204, {})
+    fixture.check(operator.call(setup) == {"state": "missing", "pendingId": None}, "Replacement did not clear")
+    print("LIVE_INITIAL_INVITATION_RECOVERY=verified", flush=True)
 
 
 def main():
@@ -26,7 +45,7 @@ def main():
     public = fixture.Session()
     created = False
     try:
-        if sys.argv[1:] == ["--system-status"]:
+        if "--system-status" in sys.argv[1:]:
             public.call("/platform/system-status", 403)
             status = operator.call("/platform/system-status")
             fixture.check(status.pop("checkedAt", None), "System status needs a check time")
@@ -50,6 +69,8 @@ def main():
         fixture.check(removed.get("logoVersion") is None, "Logo version was not cleared")
         public.call(tenant + photo, 404)
         print("LIVE_PLATFORM_SEARCH_AND_TENANT_LOGO=verified", flush=True)
+        if "--initial-invite-recovery" in sys.argv[1:]:
+            verify_initial_invitation(operator, public, company, slug)
     finally:
         try:
             if created:

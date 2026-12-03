@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '23'
-          SOURCE_VALIDATED_SHA: '7524bea0a2459d99f5ce9188a6632308c27a04e8'
+          SOURCE_PR: '24'
+          SOURCE_VALIDATED_SHA: '0d4d30bef067b44332532332a13d90facfa88ed0'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -200,7 +200,7 @@ jobs:
                 dir=$(mktemp -d)
                 trap '\''rm -rf "$dir"'\'' EXIT
                 tar -C "$dir" -xf -
-                flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v35-logo-smoke.py" --system-status
+                flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v35-logo-smoke.py" --system-status --initial-invite-recovery
               '
           }
           verify_contract() {

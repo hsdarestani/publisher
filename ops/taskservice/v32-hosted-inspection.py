@@ -15,6 +15,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPCookieProcessor, Request
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 spec = importlib.util.spec_from_file_location("smoke", Path(__file__).with_name("v32-authenticated-smoke.py"))
 smoke = importlib.util.module_from_spec(spec)
@@ -126,7 +127,7 @@ def provision_staff(slug, role, name):
 
 
 def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug, document_queues=False):
-    today = date.today()
+    today = datetime.now(ZoneInfo("Europe/Berlin")).date()
     def request(title):
         result = recipient.call(api + "/requests", 201, {"title": title, "description": "Hosted synthetic inspection fixture", "email": email})
         path = api + "/requests/" + result["id"]
@@ -208,15 +209,40 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
     queue(admin, "inspection-publication", path, False)
     recipient.call(latest, 404)
     check(tech.call(protocol, binary=True) == internal, "Internal archive changed after correction")
-    schedule = api + "/inspection-schedules/commands"
+    schedules = api + "/inspection-schedules"
+    schedule = schedules + "/commands"
+    due = today - timedelta(days=3) if document_queues else today
     opened = admin.call(schedule, 201, {"action": "create", "sourceRequestId": source, "kind": "reinspection",
-                                      "dueOn": str(today), "intervalMonths": 0, "note": "Synthetic reinspection"}, 0)
+                                      "dueOn": str(due), "intervalMonths": 0, "note": "Synthetic reinspection"}, 0)
+    if document_queues:
+        overdue = reviewer.call(schedules + "?status=overdue")
+        check(any(item["schedule"]["id"] == opened["id"] for item in overdue["items"]),
+              "Overdue reinspection is missing")
     repair, repair_id = request("Synthetic clean reinspection")
     inspect(repair, "repair", False)
     completed = admin.call(schedule, 200, {"id": opened["id"], "action": "complete",
                                          "completedRequestId": repair_id, "note": "Synthetic reinspection closed"}, 1)
     check(completed["status"] == "closed", "Reinspection schedule is not closed")
     if document_queues:
+        overdue = reviewer.call(schedules + "?status=overdue")
+        check(not any(item["schedule"]["id"] == opened["id"] for item in overdue["items"]),
+              "Closed reinspection remains overdue")
+        recurring = admin.call(schedule, 201, {"action": "create", "sourceRequestId": repair_id, "kind": "periodic",
+                                               "dueOn": str(today + timedelta(days=15)), "intervalMonths": 6,
+                                               "note": "Synthetic periodic schedule"}, 0)
+        periodic, periodic_id = request("Synthetic periodic schedule completion")
+        inspect(periodic, "periodic", False)
+        completion = {"id": recurring["id"], "action": "complete", "completedRequestId": periodic_id,
+                      "note": "Synthetic periodic schedule advanced"}
+        advanced = admin.call(schedule, 200, completion, 1)
+        check(advanced["status"] == "open" and advanced["completedRequestId"] == periodic_id and
+              date.fromisoformat(advanced["dueOn"]) > date.fromisoformat(recurring["dueOn"]),
+              "Periodic completion did not advance the schedule")
+        admin.call(schedule, 422, completion, 2)
+        history = reviewer.call(f'{schedules}/{recurring["id"]}/history')["items"]
+        check(sorted(item["revision"] for item in history) == [1, 2], "Periodic schedule history is incomplete")
+        print("LIVE_INSPECTION_SCHEDULES=verified", flush=True)
+
         report_path, _ = request("Synthetic report publication queue")
         slot = datetime.now(timezone.utc) + timedelta(days=1)
         admin.call(report_path + "/commands", 200, {

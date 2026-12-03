@@ -134,10 +134,42 @@ jobs:
               grep -Eiq '^cache-control:.*no-store' "$headers" &&
               cmp "$worker" taskservice-src/v2/web/public/sw.js
           }
+          verify_push_hold() {
+            python3 -I - <<'PYCODE'
+          import runpy
+          import secrets
+
+          smoke = runpy.run_path("ops/taskservice/v32-authenticated-smoke.py")
+          client, session, expect_status, check, logout = (
+              smoke[name] for name in ("client", "session", "expect_status", "check", "logout"))
+          guest = client(False)
+          path = "/tenants/demo/push/subscription"
+          expect_status(guest, "/push/session", 403, "Anonymous push receiver verification")
+          expect_status(guest, path, 403, "Anonymous push preference")
+          credentials = {"email": f"qa-push-hold-{secrets.token_hex(6)}@taskservice-demo.invalid",
+                         "password": secrets.token_urlsafe(27)}
+          token = session(guest, False)["csrfToken"]
+          status, _ = guest("/auth/register", credentials, token)
+          check(status == 204, f"Customer fixture registration HTTP {status}")
+          status, _ = guest("/auth/login", credentials, token)
+          check(status == 204, f"Customer fixture sign-in HTTP {status}")
+          try:
+              token = session(guest, True)["csrfToken"]
+              preference = expect_status(guest, path, 200, "Customer push preference")
+              check(preference == {"available": False}, "Synthetic demo must hold external push")
+              expect_status(guest, "/push/session", 403, "Receiver proof requires an active subscription")
+              status, _ = guest(path, {}, token)
+              check(status == 403, f"Synthetic push enrollment must be held, HTTP {status}")
+          finally:
+              logout(guest)
+          print("DEMO_CUSTOMER_PUSH_HOLD=verified", flush=True)
+          PYCODE
+          }
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
              ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
              ! verify_worker ||
-             ! "${SSH[@]}" root@"$HOST" 'exec python3 -I - --verify-push-hold' < ops/taskservice/v32-authenticated-smoke.py; then
+             ! verify_push_hold ||
+             ! "${SSH[@]}" root@"$HOST" 'exec python3 -I -' < ops/taskservice/v32-authenticated-smoke.py; then
             host_release rollback "$REVISION" "$BACKUP_SCOPE"
             exit 1
           fi

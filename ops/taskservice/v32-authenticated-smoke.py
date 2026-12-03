@@ -4,11 +4,9 @@ import hmac
 import http.cookiejar
 import json
 import os
-import secrets
 from pathlib import Path
 import stat
 import struct
-import sys
 import time
 from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPCookieProcessor, HTTPRedirectHandler, Request
@@ -88,30 +86,6 @@ def logout(call):
     check(status == 204, "Logout failed")
     session(call, False)
 
-def verify_push_hold():
-    guest = client(False)
-    path = "/tenants/demo/push/subscription"
-    expect_status(guest, "/push/session", 403, "Anonymous push receiver verification")
-    expect_status(guest, path, 403, "Anonymous push preference")
-    credentials = {"email": f"qa-push-hold-{secrets.token_hex(6)}@taskservice-demo.invalid",
-                   "password": secrets.token_urlsafe(27)}
-    state = session(guest, False)
-    status, _ = guest("/auth/register", credentials, state["csrfToken"])
-    check(status == 204, f"Customer fixture registration HTTP {status}")
-    status, _ = guest("/auth/login", credentials, state["csrfToken"])
-    check(status == 204, f"Customer fixture sign-in HTTP {status}")
-    try:
-        state = session(guest, True)
-        preference = expect_status(guest, path, 200, "Customer push preference")
-        check(preference == {"available": False}, "Synthetic demo must hold external push")
-        expect_status(guest, "/push/session", 403, "Receiver proof requires an active subscription")
-        status, _ = guest(path, {}, state["csrfToken"])
-        check(status == 403, f"Synthetic push enrollment must be held, HTTP {status}")
-    finally:
-        logout(guest)
-    print("DEMO_CUSTOMER_PUSH_HOLD=verified", flush=True)
-
-
 def main():
     check(os.geteuid() == 0, "Host-local execution required")
     guest = client(False)
@@ -156,5 +130,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    if sys.argv[1:] == ["--verify-push-hold"]:
-        verify_push_hold()

@@ -1,0 +1,230 @@
+"""Run inspection acceptance through the public synthetic demo and retire its dedicated tenant."""
+from contextlib import ExitStack
+from datetime import date, timedelta
+from http.cookiejar import CookieJar
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+from urllib.error import HTTPError
+from urllib.request import build_opener, HTTPCookieProcessor, Request
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("smoke", Path(__file__).with_name("v32-authenticated-smoke.py"))
+smoke = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(smoke)
+ORIGIN = smoke.ORIGIN
+COMPOSE = ("docker", "compose", "-p", "taskservice", "-f", "compose.yaml", "-f", "compose-lowmem.experimental.yaml")
+REVISION = "74f5a72b53fcb9fdb00a4e9ecef05db502494d09"
+
+
+def check(ok, label):
+    if not ok:
+        raise RuntimeError(label)
+
+
+class Session:
+    def __init__(self, workforce=False):
+        self.workforce = workforce
+        self.http = build_opener(HTTPCookieProcessor(CookieJar()), smoke.StopRedirect())
+
+    def call(self, path, status=200, body=None, rev=None, binary=False):
+        headers = {"Accept": "application/json", "User-Agent": "curl/8.0.1"}
+        if self.workforce:
+            headers["X-TaskService-Session"] = "workforce"
+        if body is not None:
+            token = self.call("/session")["csrfToken"]
+            headers.update({"Origin": ORIGIN, "X-CSRF-Token": token, "Content-Type": "application/json",
+                            "Idempotency-Key": str(uuid4())})
+        if rev is not None:
+            headers["If-Match"] = f'"r{rev}"'
+        request = Request(ORIGIN + "/api/v1" + path, None if body is None else json.dumps(body).encode(), headers)
+        try:
+            with self.http.open(request, timeout=15) as result:
+                actual, data = result.status, result.read(2_000_000)
+        except HTTPError as error:
+            actual, data = error.code, b""
+        check(actual == status, f"{path}: HTTP {actual}, expected {status}")
+        return data if binary else json.loads(data) if data else None
+
+    def sign_in(self, identity):
+        self.call("/auth/login", 204, identity)
+        check(self.call("/session")["signedIn"], "Expected an authenticated native session")
+        return self
+
+    def close(self):
+        self.call("/logout", 204, {})
+        check(not self.call("/session")["signedIn"], "Session revocation failed")
+
+
+def verify_host():
+    expected = {"demo": True, "native": True, "mailEnabled": False, "signedIn": False}
+    session = Session().call("/session")
+    check(all(session.get(key) == value for key, value in expected.items()), "Synthetic native demo with held mail required")
+    for role in ("api", "worker"):
+        label = '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+        running = subprocess.check_output(("docker", "inspect", "-f", label, f"taskservice-{role}-1"), text=True)
+        check(running.strip() == REVISION, "Unexpected hosted revision")
+    subprocess.run(("docker", "exec", "taskservice-api-1", "sh", "-ec",
+                    'test "$Demo__Enabled" = true && test "$Identity__Mode" = native && '
+                    'test "$Identity__DemoPasswordOnly" = true && test "$Mail__DeliveryMode" = disabled'),
+                   check=True, timeout=10)
+
+
+def provision_staff(slug, role, name):
+    check(slug.startswith("qa-inspection-"), "Fixture slug required")
+    cg = Path("/sys/fs/cgroup/taskservice.slice")
+    available = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
+                         if line.startswith("MemAvailable:"))) * 1024
+    check(available >= 384 * 1024**2 and int((cg / "memory.max").read_text()) -
+          int((cg / "memory.current").read_text()) >= 192 * 1024**2, "Fixture provisioning capacity gate")
+    identity = {"email": f"{slug}-{name}@taskservice-demo.invalid", "password": secrets.token_urlsafe(27), "workforce": True}
+    source = Path("/opt/taskservice/secrets/migrate.env")
+    lines = source.read_text().splitlines()
+    connection, = [line.split("=", 1)[1] for line in lines if line.startswith("ConnectionStrings__Migration=")]
+    command = {"action": "provision", "role": role, "tenant": slug, "name": name,
+               "email": identity["email"], "password": identity["password"], "totpSecretHex": secrets.token_hex(20)}
+    result = subprocess.run((*COMPOSE, "run", "--rm", "--no-deps", "-T",
+                             "-e", "ConnectionStrings__Migration", "api", "native-account"),
+                            env={**os.environ, "ConnectionStrings__Migration": connection}, input=json.dumps(command),
+                            text=True, capture_output=True, timeout=45)
+    check(result.returncode == 0, f"Synthetic {name} provisioning failed (status {result.returncode})")
+    return identity
+
+
+def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug):
+    today = date.today()
+    def request(title):
+        result = recipient.call(api + "/requests", 201, {"title": title, "description": "Hosted synthetic inspection fixture", "email": email})
+        path = api + "/requests/" + result["id"]
+        for body in ({"action": "triage"}, {"action": "assign", "technicianId": staff["technician"]["id"]}):
+            rev = admin.call(path)["revision"]
+            admin.call(path + "/commands", 200, body, rev)
+        return path, result["id"]
+
+    path, source = request("Synthetic periodic inspection")
+    parent = None
+    for kind in ("customer", "building", "asset"):
+        parent = admin.call(api + "/register", 201,
+                            {"kind": kind, "parentId": parent, "label": "Synthetic " + kind, "reference": "HOST-QA", "details": ""}, 0)["id"]
+    asset = parent
+    tool = admin.call(api + "/inspection-instruments", 201, {
+        "name": "Synthetic QA meter", "serial": "HOST-METER-01", "certificateReference": "HOST-CAL-01",
+        "calibratedOn": str(today - timedelta(days=30)), "validUntil": str(today + timedelta(days=60)), "active": True,
+    }, 0)
+    for name in ("technician", "reviewer"):
+        admin.call(api + "/inspection-qualifications", 201, {
+            "memberId": staff[name]["id"], "title": "Synthetic qualification", "evidenceReference": "HOST-QUAL-01",
+            "validFrom": str(today - timedelta(days=30)), "validUntil": str(today + timedelta(days=60)),
+            "scopes": ["periodic", "repair"], "mayInspect": name == "technician", "mayReview": name == "reviewer", "active": True,
+        }, 0)
+
+    def inspect(request_path, template, failed):
+        resource = request_path + "/inspection"
+        commands = resource + "/commands"
+        admin.call(commands, 201, {"action": "create", "assetId": asset, "template": template}, 0)
+        tech.call(commands, 200, {"action": "submit", "registeredInstrument": {
+            "id": tool["id"], "revision": 1, "measuredOn": str(today - timedelta(days=1)),
+        }, "evidence": {"basis": "Synthetic fixture", "instrument": "Synthetic QA meter", "instrumentId": "HOST-METER-01",
+                        "notes": "Synthetic observations", "assessment": "fail" if failed else "pass",
+                        "defects": "Synthetic defect" if failed else "", "measurements": [
+                            {"label": "Synthetic quantity", "value": 1.25, "unit": "V", "note": "Synthetic note"}]}}, 1)
+        reviewer.call(commands, 200, {"action": "approve", "reason": "Synthetic independent review", "attested": True}, 2)
+        return resource, commands
+
+    resource, commands = inspect(path, "periodic", True)
+    protocol = resource + "/protocols/3/pdf"
+    internal = tech.call(protocol, binary=True)
+    check(internal.startswith(b"%PDF-") and hashlib.sha256(internal).hexdigest() ==
+          tech.call(resource)["protocols"][0]["sha256"], "Internal PDF failed checksum or format")
+    recipient.call(resource, 404)
+    recipient.call(protocol, 404)
+    reviewer.call(resource.replace(f"/tenants/{slug}/", "/tenants/demo/"), 404)
+    publication = path + "/inspection-publication"
+    first = publication + "/versions/3/pdf"
+    recipient.call(first, 404)
+    admin.call(publication + "/commands", 200, {"action": "publish", "revision": 3, "reason": "Synthetic publication", "attested": True}, 0)
+    check(recipient.call(first, binary=True) == admin.call(first, binary=True), "Customer PDF differs from staff preview")
+    check(recipient.call(first, binary=True) != internal, "Customer PDF equals the internal protocol")
+    unrelated.call(first, 404)
+    tech.call(commands, 200, {"action": "record_correction", "correction": "Synthetic correction"}, 3)
+    reviewer.call(commands, 200, {"action": "review_correction", "reason": "Synthetic independent correction review", "attested": True}, 4)
+    latest = publication + "/versions/5/pdf"
+    admin.call(publication + "/commands", 200, {"action": "publish", "revision": 5, "reason": "Synthetic replacement", "attested": True}, 1)
+    recipient.call(first, 404)
+    check(recipient.call(latest, binary=True) == admin.call(latest, binary=True), "Replacement differs from staff preview")
+    admin.call(publication + "/commands", 200, {"action": "revoke", "revision": 5, "reason": "Synthetic revocation"}, 2)
+    recipient.call(latest, 404)
+    check(tech.call(protocol, binary=True) == internal, "Internal archive changed after correction")
+    schedule = api + "/inspection-schedules/commands"
+    opened = admin.call(schedule, 201, {"action": "create", "sourceRequestId": source, "kind": "reinspection",
+                                      "dueOn": str(today), "intervalMonths": 0, "note": "Synthetic reinspection"}, 0)
+    repair, repair_id = request("Synthetic clean reinspection")
+    inspect(repair, "repair", False)
+    completed = admin.call(schedule, 200, {"id": opened["id"], "action": "complete",
+                                         "completedRequestId": repair_id, "note": "Synthetic reinspection closed"}, 1)
+    check(completed["status"] == "closed", "Reinspection schedule is not closed")
+
+
+def main():
+    check(os.geteuid() == 0, "Host-local execution required")
+    verify_host()
+    owner = Session(True).sign_in(smoke.credentials("platform"))
+    slug = "qa-inspection-" + secrets.token_hex(5)
+    company = "/platform/companies/" + slug
+    api = "/tenants/" + slug
+    created = False
+    try:
+        for existing in ("demo", "demo-validation"):
+            features = owner.call("/platform/companies/" + existing + "/features")["items"]
+            check(not next(feature for feature in features if feature["key"] == "electrical.inspections")["effective"],
+                  "Shared demo inspection controls must be off")
+        owner.call("/platform/companies", 201, {"slug": slug, "name": "Isolated inspection QA " + slug[-10:], "accent": "#154a7b"}, 0)
+        created = True
+        print("INSPECTION_FIXTURE=" + slug, flush=True)
+        owner.call(company + "/commands", 200, {"action": "features", "features": [
+            {"key": "assets.register", "state": "enabled"}, {"key": "electrical.inspections", "state": "enabled"},
+        ]}, 1)
+        with ExitStack() as stack:
+            def login(session, credentials):
+                session.sign_in(credentials)
+                stack.callback(session.close)
+                return session
+
+            admin = login(Session(True), provision_staff(slug, "admin", "admin"))
+            tech = login(Session(True), provision_staff(slug, "technician", "technician"))
+            reviewer = login(Session(True), provision_staff(slug, "dispatcher", "reviewer"))
+            staff = {member["name"]: member for member in admin.call(api + "/team")["members"]}
+            for name, permission in (("admin", "report.publish"), ("reviewer", "report.approve")):
+                member = staff[name]
+                admin.call(f'{api}/team/members/{member["id"]}/commands', 200,
+                           {"active": True, "permissions": [permission]}, member["revision"])
+
+            def customer(name):
+                browser = Session()
+                email = f"{slug}-{name}@taskservice-demo.invalid"
+                password = secrets.token_urlsafe(27)
+                browser.call("/auth/register", 204, {"email": email, "password": password})
+                return login(browser, {"email": email, "password": password, "workforce": False}), email
+
+            recipient, email = customer("recipient")
+            unrelated, _ = customer("unrelated")
+            verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug)
+        print("HOSTED_INSPECTION=passed", flush=True)
+    finally:
+        try:
+            if created:
+                revision = owner.call(company + "/features")["revision"]
+                owner.call(company + "/commands", 200,
+                           {"action": "deactivate", "reason": "Isolated synthetic acceptance finished"}, revision)
+                Session().call(api + "/catalog", 404)
+                print("INSPECTION_FIXTURE=deactivated", flush=True)
+        finally:
+            owner.close()
+
+
+if __name__ == "__main__":
+    main()

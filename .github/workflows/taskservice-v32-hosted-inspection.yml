@@ -1,0 +1,54 @@
+name: TaskService hosted inspection acceptance
+on:
+  pull_request:
+    paths: ['.github/workflows/taskservice-v32-hosted-inspection.yml', 'ops/taskservice/v32-hosted-inspection.py']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-v32-hosted-inspection.yml', 'ops/taskservice/v32-hosted-inspection.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n ops/taskservice/publisher-ssh.sh
+          python3 -m py_compile ops/taskservice/v32-hosted-inspection.py ops/taskservice/v32-authenticated-smoke.py
+          python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
+  acceptance:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the full inspection lifecycle in an isolated synthetic tenant
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          tar -C ops/taskservice -cf - v32-authenticated-smoke.py v32-hosted-inspection.py |
+            "${SSH[@]}" root@"$HOST" '
+              set -eu
+              umask 077
+              dir=$(mktemp -d)
+              trap '\''rm -rf "$dir"'\'' EXIT
+              tar -C "$dir" -xf -
+              cd /opt/taskservice
+              flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v32-hosted-inspection.py"
+            '

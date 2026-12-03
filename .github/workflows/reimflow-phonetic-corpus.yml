@@ -82,10 +82,7 @@ jobs:
           docker compose exec -T api python -c 'import json,urllib.request; h=json.load(urllib.request.urlopen("http://127.0.0.1:8787/api/health",timeout=10)); assert h["ok"] and h["lexicon"]; print("Existing live engine remains healthy")' </dev/null
           REMOTE
           grep -q '^PHONETIC_CORPUS_VERIFIED ' "$RUNNER_TEMP/reimflow-corpus-result.log"
-          grep -q '^Existing live engine remains healthy
-        run: |
-          curl -fsS --max-time 20 https://reimflow.smarbiz.sbs/api/health | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h["ok"] and h["lexicon"] and h["ai"]; print("Public API healthy")'
- "$RUNNER_TEMP/reimflow-corpus-result.log"
+          grep -Fxq 'Existing live engine remains healthy' "$RUNNER_TEMP/reimflow-corpus-result.log"
       - name: Verify public API health
         run: |
           curl -fsS --max-time 20 https://reimflow.smarbiz.sbs/api/health | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h["ok"] and h["lexicon"] and h["ai"]; print("Public API healthy")'

@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '17'
-          SOURCE_VALIDATED_SHA: 'dd60ede84ef7354ac9b7e0128b0a370cb6838b9a'
+          SOURCE_PR: '18'
+          SOURCE_VALIDATED_SHA: '7672f14721a0b740c8263f6f95567fdbc3cb7c8c'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -165,12 +165,38 @@ jobs:
           print("DEMO_CUSTOMER_PUSH_HOLD=verified", flush=True)
           PYCODE
           }
+          verify_staff() {
+            {
+              cat ops/taskservice/v32-authenticated-smoke.py
+              cat <<'PYCODE'
+
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          company = login("company")
+          try:
+              for queue, accepted in (("triage", {"verified"}), ("dispatch", {"triage", "assigned"})):
+                  data = expect_status(company, f"/tenants/demo/requests?view=staff&queue={queue}", 200, queue)
+                  check(all(row["state"] in accepted for row in data["items"]), "Queue includes an unrelated state")
+          finally:
+              logout(company)
+          technician = login("technician")
+          try:
+              expect_status(technician, "/tenants/demo/requests?view=staff&queue=dispatch", 403, "Technician company queue denial")
+              today = datetime.now(ZoneInfo("Europe/Berlin")).date().isoformat()
+              agenda = expect_status(technician, f"/tenants/demo/dispatch?view=day&date={today}", 200, "Technician day plan")
+              check(agenda["first"] == today and isinstance(agenda["items"], list), "Expected Berlin-day appointments")
+          finally:
+              logout(technician)
+          print("LIVE_STAFF_QUEUES_AND_DAY_PLAN=verified", flush=True)
+          PYCODE
+            } | "${SSH[@]}" root@"$HOST" 'exec python3 -I -'
+          }
           # Browser verification waits for the selected responsive hero source.
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
              ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
              ! verify_worker ||
              ! verify_push_hold ||
-             ! "${SSH[@]}" root@"$HOST" 'exec python3 -I -' < ops/taskservice/v32-authenticated-smoke.py; then
+             ! verify_staff; then
             host_release rollback "$REVISION" "$BACKUP_SCOPE"
             exit 1
           fi

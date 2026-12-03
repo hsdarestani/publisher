@@ -27,6 +27,7 @@ load_backup_config() {
   [[ $(findmnt -n -T "$dest" -o FSTYPE) =~ ^(nfs|nfs4|cifs|fuse.sshfs|ceph)$ ]] || die 'BACKUP_GATE: off-host storage not verified'
   [[ -r $TASKSERVICE_RECOVERY_IDENTITY ]] || die 'BACKUP_GATE: recovery identity unavailable'
   command -v age >/dev/null
+  checkpoint_storage=off_host
 }
 require_demo() {
   local api
@@ -47,6 +48,7 @@ load_demo_backup_config() {
   TASKSERVICE_BACKUP_DIR=$root
   TASKSERVICE_RECOVERY_IDENTITY=$identity
   TASKSERVICE_AGE_RECIPIENT=$(age-keygen -y "$identity")
+  checkpoint_storage=host_local_demo
   echo 'BACKUP_SCOPE=host_local_demo_only'
 }
 load_release_backup_config() {
@@ -188,7 +190,7 @@ check_capacity() {
 }
 backup_and_restore() (
   set -euo pipefail
-  local bytes free tmp scratch created=false
+  local bytes free tmp scratch created=false started=$SECONDS restore_started
   bytes=$(sql taskservice -c "SELECT pg_database_size(current_database())")
   free=$(df -PB1 "$TASKSERVICE_BACKUP_DIR" | awk 'NR==2 {print $4}')
   ((free > bytes + 64 * 1024 * 1024)) || die 'BACKUP_GATE: recovery destination has insufficient free space'
@@ -206,24 +208,56 @@ backup_and_restore() (
     awk '/(^|\/)key-[^/]+\.xml$/ {found=1} END {exit !found}'
   sql postgres -c "CREATE DATABASE $scratch TEMPLATE template0" >/dev/null
   created=true
+  restore_started=$SECONDS
   age -d -i "$TASKSERVICE_RECOVERY_IDENTITY" "$tmp/postgres.age" |
     compose exec -T -e 'PGOPTIONS=-c maintenance_work_mem=16MB -c work_mem=2MB -c max_parallel_maintenance_workers=0 -c statement_timeout=180000 -c lock_timeout=10000' db pg_restore -U postgres --exit-on-error --single-transaction --dbname="$scratch"
   sql "$scratch" <<'SQL'
-DO $$ BEGIN
+DO $$
+DECLARE relation regclass;
+BEGIN
  IF NOT EXISTS (SELECT FROM ts.tenants) OR NOT EXISTS (SELECT FROM public."__EFMigrationsHistory") THEN
    RAISE EXCEPTION 'Restored schema or company records are missing';
  END IF;
- IF NOT (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='ts.requests'::regclass) THEN
-   RAISE EXCEPTION 'Tenant isolation missing on restored requests';
- END IF;
+ FOR relation IN SELECT unnest(ARRAY[
+   'ts.requests'::regclass, 'ts.outbox'::regclass,
+   to_regclass('ts.inspection_publications'), to_regclass('ts.push_subscriptions'),
+   to_regclass('ts.company_logos')
+ ]) LOOP
+   CONTINUE WHEN relation IS NULL;
+   IF (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid=relation) IS NOT TRUE THEN
+     RAISE EXCEPTION 'Restored tenant isolation missing on %', relation;
+   END IF;
+ END LOOP;
 END $$;
 SET ROLE taskservice_api;
-DO $$ BEGIN
- IF EXISTS (SELECT FROM ts.requests) THEN RAISE EXCEPTION 'Unscoped restored data exposed'; END IF;
+DO $$
+DECLARE relation regclass;
+DECLARE exposed boolean;
+BEGIN
+ FOR relation IN SELECT unnest(ARRAY[
+   'ts.requests'::regclass, to_regclass('ts.inspection_publications'),
+   to_regclass('ts.push_subscriptions'), to_regclass('ts.company_logos')
+ ]) LOOP
+   CONTINUE WHEN relation IS NULL;
+   EXECUTE format('SELECT EXISTS (SELECT FROM %s)', relation) INTO exposed;
+   IF exposed THEN RAISE EXCEPTION 'Unscoped restored data exposed on %', relation; END IF;
+ END LOOP;
+END $$;
+RESET ROLE;
+SET ROLE taskservice_worker;
+DO $$
+BEGIN
+ IF EXISTS (SELECT FROM ts.outbox) THEN RAISE EXCEPTION 'Unscoped restored worker outbox exposed'; END IF;
 END $$;
 SQL
+  local archive_bytes elapsed restore_elapsed
+  archive_bytes=$(stat -c '%s' "$tmp/postgres.age")
+  elapsed=$((SECONDS-started))
+  restore_elapsed=$((SECONDS-restore_started))
+  printf '{"storage":"%s","databaseBytes":%d,"encryptedDumpBytes":%d,"restoreSeconds":%d,"checkpointSeconds":%d}\n' \
+    "$checkpoint_storage" "$bytes" "$archive_bytes" "$restore_elapsed" "$elapsed" > "$tmp/restore-evidence.json"
   date -u +%FT%TZ > "$tmp/RESTORE_VERIFIED"
-  echo "BACKUP_RESTORE=verified ARCHIVE=$(basename "$tmp")"
+  echo "BACKUP_RESTORE=verified ARCHIVE=$(basename "$tmp") RESTORE_SECONDS=$restore_elapsed CHECKPOINT_SECONDS=$elapsed"
 )
 capture_previous() {
   local cid
@@ -294,6 +328,7 @@ if [[ $phase == checkpoint ]]; then
     TASKSERVICE_BACKUP_DIR=$root
     TASKSERVICE_RECOVERY_IDENTITY=$identity
     TASKSERVICE_AGE_RECIPIENT=$(age-keygen -y "$identity")
+    checkpoint_storage=host_local
     echo 'CHECKPOINT_STORAGE=host_local'
   fi
   backup_and_restore

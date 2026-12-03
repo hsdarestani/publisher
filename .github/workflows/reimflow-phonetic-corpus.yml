@@ -1,0 +1,86 @@
+name: Reimflow phonetic corpus rebuild
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/reimflow-phonetic-corpus.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reimflow-strato
+  cancel-in-progress: false
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 55
+    steps:
+      - name: Reprocess previously registered sources without restarting Reimflow
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.HOST }}
+          DEPLOY_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_KEY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          EXPECTED_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test "$DEPLOY_HOST" = "82.165.187.14"
+          test -n "$DEPLOY_KEY"
+          PORT="${DEPLOY_PORT:-22}"
+          umask 077
+          KEY="$RUNNER_TEMP/reimflow-corpus-key"
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$KEY"
+          chmod 600 "$KEY"
+          if [ -n "$DEPLOY_KEY_PASSPHRASE" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            ASKPASS="$RUNNER_TEMP/reimflow-corpus-askpass"
+            printf '%s\n' '#!/bin/sh' 'printf "%s" "$DEPLOY_KEY_PASSPHRASE"' > "$ASKPASS"
+            chmod 700 "$ASKPASS"
+            DISPLAY=:0 SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$KEY" </dev/null
+          fi
+          mkdir -p "$HOME/.ssh"
+          ssh-keyscan -T 10 -p "$PORT" -H "$DEPLOY_HOST" > "$HOME/.ssh/known_hosts" 2>/dev/null
+          test -s "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          if [ -n "$EXPECTED_FINGERPRINT" ]; then
+            ssh-keygen -lf "$HOME/.ssh/known_hosts" | grep -F -- "$EXPECTED_FINGERPRINT" >/dev/null
+          fi
+          ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -p "$PORT" root@"$DEPLOY_HOST" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/reimflow
+          docker compose exec -T api python -c 'import json,urllib.request; h=json.load(urllib.request.urlopen("http://127.0.0.1:8787/api/health",timeout=8)); assert h["ok"] and h["lexicon"] and "coverage-v2" in h["rhyme_revision"]; print("Existing live engine healthy")'
+          RIGHTS_REF="user-attested-direct-artist-consent-2026-11-12"
+          REVIEW_DAY="$(date -u +%F)"
+          # Reuse the previously recorded attestation only; the importer independently
+          # checks active source rights, exact source identity and original digest.
+          # No expiration dates or original corpus records are changed.
+          docker compose exec -T api python /app/lyrics_import_expanded.py \
+            --reprocess-existing --db /var/lib/reimflow/reimflow.sqlite3 \
+            --rights-ref "$RIGHTS_REF" --review-due "$REVIEW_DAY" \
+            --rights-confirmed --source-terms-confirmed --dry-run
+          echo "Starting bounded, resumable phonetic extraction; no service restart."
+          docker compose exec -T api nice -n 10 python -u /app/lyrics_import_expanded.py \
+            --reprocess-existing --db /var/lib/reimflow/reimflow.sqlite3 \
+            --rights-ref "$RIGHTS_REF" --review-due "$REVIEW_DAY" \
+            --rights-confirmed --source-terms-confirmed --time-budget-seconds 2400
+          docker compose exec -T api python - <<'PY'
+          import json, sqlite3
+          db=sqlite3.connect("file:/var/lib/reimflow/reimflow.sqlite3?mode=ro",uri=True)
+          active="s.valid_until>=date('now')"
+          source_count=db.execute("SELECT COUNT(*) FROM rf_lyric_sources s WHERE "+active).fetchone()[0]
+          processed=db.execute("SELECT COUNT(*) FROM rf_phonetic_processed p JOIN rf_lyric_sources s ON s.source_id=p.source_id AND s.digest=p.digest WHERE "+active).fetchone()[0]
+          rows,relations=db.execute("SELECT COUNT(*),COALESCE(SUM(p.occurrences),0) FROM rf_phonetic_patterns p JOIN rf_lyric_sources s ON s.source_id=p.source_id WHERE "+active).fetchone()
+          groups=db.execute("SELECT COUNT(*) FROM (SELECT p.anchor_key,p.relation,p.syllables FROM rf_phonetic_patterns p JOIN rf_lyric_sources s ON s.source_id=p.source_id WHERE "+active+" GROUP BY p.anchor_key,p.relation,p.syllables HAVING COUNT(DISTINCT p.source_id)>=2)").fetchone()[0]
+          print("PHONETIC_CORPUS_VERIFIED "+json.dumps(dict(active_tracks=source_count,processed_tracks=processed,remaining_tracks=source_count-processed,feature_rows=rows,relation_occurrences=relations,retrievable_groups=groups)),flush=True)
+          assert processed>0 and groups>0,"No usable phonetic context verified"
+          PY
+          docker compose exec -T api python -c 'import json,urllib.request; h=json.load(urllib.request.urlopen("http://127.0.0.1:8787/api/health",timeout=10)); assert h["ok"] and h["lexicon"]; print("Existing live engine remains healthy")'
+          REMOTE
+      - name: Verify public API health
+        run: |
+          curl -fsS --max-time 20 https://reimflow.smarbiz.sbs/api/health | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h["ok"] and h["lexicon"] and h["ai"]; print("Public API healthy")'

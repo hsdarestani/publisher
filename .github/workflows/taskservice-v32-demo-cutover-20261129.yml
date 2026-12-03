@@ -9,9 +9,6 @@ on:
 permissions:
   contents: read
   actions: read
-concurrency:
-  group: taskservice-platform-gate-recovery
-  cancel-in-progress: false
 jobs:
   validate:
     runs-on: ubuntu-latest
@@ -29,6 +26,9 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment: production
+    concurrency:
+      group: taskservice-platform-gate-recovery
+      cancel-in-progress: false
     timeout-minutes: 45
     env:
       PHASE: release

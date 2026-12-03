@@ -396,7 +396,7 @@ jobs:
         run: |
           set -euo pipefail
           # Exercise the reported slow phrase cold and warm; retain the existing smoke case.
-          for QUERY in "Nacht" "Nacht" "Karim Benzema" "Karim Benzema" "Pokerface" "Blue Ferrari" "Jude Bellingham" "Alexanderplatz"; do
+          for QUERY in "Nacht" "Nacht" "Karim Benzema" "Karim Benzema" "Pokerface" "Blue Ferrari" "Bellingham" "Jude Bellingham" "Alexanderplatz"; do
             STARTED=$SECONDS
             START_MS=$(date +%s%3N)
             PAYLOAD="$(python3 -c 'import json,sys;print(json.dumps({"query":sys.argv[1],"category":"Alle","syllables":"Alle"}))' "$QUERY")"
@@ -459,6 +459,8 @@ jobs:
               assert len(items)>=15 and not {"space","case","race"}.intersection(x["word"].casefold() for x in items)
           if query=="Nacht":
               assert len(items)>=20
+          if query=="Bellingham":
+              assert items,"Reported standalone Bellingham search must produce verified candidates"
           if query=="Jude Bellingham":
               assert len(items)>=5 and all(x.get("strength")=="brauchbar" for x in items),"Unknown-name hypotheses must not claim exact rhymes"
               assert data["analysis"].get("pronunciation_variants"),"Missing pronunciation provenance"
@@ -511,7 +513,7 @@ jobs:
                 echo "::error::Real community client missing after deploy."
                 exit 1
               fi
-              if [[ "$SITE" != *"app.js?v=20261125-generalized41"* ]] || [[ "$HEALTH" != *'"lexicon": true'* ]] || [[ "$HEALTH" != *'"g2p": true'* ]] || [[ "$HEALTH" != *'2026-11-25-generalized-phonetics-v4.1'* ]]; then
+              if [[ "$SITE" != *"app.js?v=20261125-generalized41-coverage2"* ]] || [[ "$HEALTH" != *'"lexicon": true'* ]] || [[ "$HEALTH" != *'"g2p": true'* ]] || [[ "$HEALTH" != *'2026-11-25-generalized-phonetics-v4.1-coverage-v2'* ]]; then
                 echo "::error::German-only rhyme client is missing from the deployed site."
                 exit 1
               fi

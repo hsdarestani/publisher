@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 import secrets
+import sys
 import time
 
 spec = importlib.util.spec_from_file_location("inspection_fixture", Path(__file__).with_name("v32-hosted-inspection.py"))
@@ -25,6 +26,13 @@ def main():
     public = fixture.Session()
     created = False
     try:
+        if sys.argv[1:] == ["--system-status"]:
+            public.call("/platform/system-status", 403)
+            status = operator.call("/platform/system-status")
+            fixture.check(status.pop("checkedAt", None), "System status needs a check time")
+            fixture.check(status == {"readiness": "ready", "blockedAt": None, "enforced": True, "demo": True,
+                                     "mailHeld": True, "pushHeld": True}, "Unexpected sanitized system status")
+            print("LIVE_PLATFORM_SYSTEM_STATUS=verified", flush=True)
         operator.call("/platform/companies", 201, {"slug": slug, "name": "Synthetic logo review " + slug[-10:],
                                                      "accent": "#154a7b"}, 0)
         created = True

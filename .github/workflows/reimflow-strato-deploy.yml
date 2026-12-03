@@ -396,7 +396,7 @@ jobs:
         run: |
           set -euo pipefail
           # Exercise the reported slow phrase cold and warm; retain the existing smoke case.
-          for QUERY in "Nacht" "Nacht" "Karim Benzema" "Karim Benzema" "Pokerface" "Blue Ferrari" "Bellingham" "Jude Bellingham" "Alexanderplatz"; do
+          for QUERY in "Nacht" "Nacht" "Karim Benzema" "Karim Benzema" "Pokerface" "Blue Ferrari" "Bellingham" "Jude Bellingham" "Alexanderplatz" "Schmetterling" "Bahnhofsvorplatz" "Erling Haaland" "Harry Kane" "Gucci" "Dior" "Balenciaga" "Dolce vita" "Verzweiflng" "Florian Wirtz"; do
             STARTED=$SECONDS
             START_MS=$(date +%s%3N)
             PAYLOAD="$(python3 -c 'import json,sys;print(json.dumps({"query":sys.argv[1],"category":"Alle","syllables":"Alle"}))' "$QUERY")"
@@ -466,8 +466,10 @@ jobs:
               assert data["analysis"].get("pronunciation_variants"),"Missing pronunciation provenance"
           if query=="Alexanderplatz":
               assert len(items)>=5
-          # Foreign input is allowed, but German-only mode may have zero legitimate rhymes.
-          # Never force English suggestions to satisfy a result-count assertion.
+          assert items, ("Empty rhyme result",query)
+          if query in ("Schmetterling","Bahnhofsvorplatz","Erling Haaland","Harry Kane","Gucci","Dior","Balenciaga","Dolce vita","Verzweiflng","Florian Wirtz"):
+              assert all(x.get("strength")=="brauchbar" for x in items),("Fallback must not claim exact rhymes",query)
+              assert all(x.get("approximation") is True for x in items),("Missing fallback label",query)
           if query=="Blue Ferrari":
               rejected={"toyota","karaoke","marinade","batterie","fabriki"}
               assert not rejected.intersection(str(x.get("word","")).casefold() for x in items),"Phonetically weak Ferrari matches passed"
@@ -513,7 +515,7 @@ jobs:
                 echo "::error::Real community client missing after deploy."
                 exit 1
               fi
-              if [[ "$SITE" != *"app.js?v=20261125-generalized41-coverage2"* ]] || [[ "$HEALTH" != *'"lexicon": true'* ]] || [[ "$HEALTH" != *'"g2p": true'* ]] || [[ "$HEALTH" != *'2026-11-25-generalized-phonetics-v4.1-coverage-v2'* ]]; then
+              if [[ "$SITE" != *"app.js?v=20261125-generalized41-coverage2"* ]] || [[ "$HEALTH" != *'"lexicon": true'* ]] || [[ "$HEALTH" != *'"g2p": true'* ]] || [[ "$HEALTH" != *'2026-12-03-generalized-phonetics-v4.2-coverage-fallback'* ]]; then
                 echo "::error::German-only rhyme client is missing from the deployed site."
                 exit 1
               fi

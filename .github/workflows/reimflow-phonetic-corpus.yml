@@ -50,10 +50,10 @@ jobs:
           if [ -n "$EXPECTED_FINGERPRINT" ]; then
             ssh-keygen -lf "$HOME/.ssh/known_hosts" | grep -F -- "$EXPECTED_FINGERPRINT" >/dev/null
           fi
-          ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -p "$PORT" root@"$DEPLOY_HOST" 'bash -se' <<'REMOTE'
+          ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -p "$PORT" root@"$DEPLOY_HOST" 'bash -se' <<'REMOTE' | tee "$RUNNER_TEMP/reimflow-corpus-result.log"
           set -euo pipefail
           cd /opt/reimflow
-          docker compose exec -T api python -c 'import json,urllib.request; h=json.load(urllib.request.urlopen("http://127.0.0.1:8787/api/health",timeout=8)); assert h["ok"] and h["lexicon"] and "coverage-v2" in h["rhyme_revision"]; print("Existing live engine healthy")'
+          docker compose exec -T api python -c 'import json,urllib.request; h=json.load(urllib.request.urlopen("http://127.0.0.1:8787/api/health",timeout=8)); assert h["ok"] and h["lexicon"] and "coverage-v2" in h["rhyme_revision"]; print("Existing live engine healthy")' </dev/null
           RIGHTS_REF="user-attested-direct-artist-consent-2026-11-12"
           REVIEW_DAY="$(date -u +%F)"
           # Reuse the previously recorded attestation only; the importer independently
@@ -62,12 +62,12 @@ jobs:
           docker compose exec -T api python /app/lyrics_import_expanded.py \
             --reprocess-existing --db /var/lib/reimflow/reimflow.sqlite3 \
             --rights-ref "$RIGHTS_REF" --review-due "$REVIEW_DAY" \
-            --rights-confirmed --source-terms-confirmed --dry-run
+            --rights-confirmed --source-terms-confirmed --dry-run </dev/null
           echo "Starting bounded, resumable phonetic extraction; no service restart."
           docker compose exec -T api nice -n 10 python -u /app/lyrics_import_expanded.py \
             --reprocess-existing --db /var/lib/reimflow/reimflow.sqlite3 \
             --rights-ref "$RIGHTS_REF" --review-due "$REVIEW_DAY" \
-            --rights-confirmed --source-terms-confirmed --time-budget-seconds 2400
+            --rights-confirmed --source-terms-confirmed --time-budget-seconds 2400 </dev/null
           docker compose exec -T api python - <<'PY'
           import json, sqlite3
           db=sqlite3.connect("file:/var/lib/reimflow/reimflow.sqlite3?mode=ro",uri=True)
@@ -79,8 +79,13 @@ jobs:
           print("PHONETIC_CORPUS_VERIFIED "+json.dumps(dict(active_tracks=source_count,processed_tracks=processed,remaining_tracks=source_count-processed,feature_rows=rows,relation_occurrences=relations,retrievable_groups=groups)),flush=True)
           assert processed>0 and groups>0,"No usable phonetic context verified"
           PY
-          docker compose exec -T api python -c 'import json,urllib.request; h=json.load(urllib.request.urlopen("http://127.0.0.1:8787/api/health",timeout=10)); assert h["ok"] and h["lexicon"]; print("Existing live engine remains healthy")'
+          docker compose exec -T api python -c 'import json,urllib.request; h=json.load(urllib.request.urlopen("http://127.0.0.1:8787/api/health",timeout=10)); assert h["ok"] and h["lexicon"]; print("Existing live engine remains healthy")' </dev/null
           REMOTE
+          grep -q '^PHONETIC_CORPUS_VERIFIED ' "$RUNNER_TEMP/reimflow-corpus-result.log"
+          grep -q '^Existing live engine remains healthy
+        run: |
+          curl -fsS --max-time 20 https://reimflow.smarbiz.sbs/api/health | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h["ok"] and h["lexicon"] and h["ai"]; print("Public API healthy")'
+ "$RUNNER_TEMP/reimflow-corpus-result.log"
       - name: Verify public API health
         run: |
           curl -fsS --max-time 20 https://reimflow.smarbiz.sbs/api/health | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h["ok"] and h["lexicon"] and h["ai"]; print("Public API healthy")'

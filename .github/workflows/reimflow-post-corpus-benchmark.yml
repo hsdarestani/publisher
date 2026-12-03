@@ -1,0 +1,191 @@
+name: Reimflow post-corpus acceptance benchmark
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/reimflow-post-corpus-benchmark.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reimflow-strato
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 25
+    steps:
+      - name: Benchmark 100 local queries, corpus lookup and real prompt context
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.HOST }}
+          DEPLOY_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_KEY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          EXPECTED_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test "$DEPLOY_HOST" = "82.165.187.14"
+          test -n "$DEPLOY_KEY"
+          PORT="${DEPLOY_PORT:-22}"
+          umask 077
+          KEY="$RUNNER_TEMP/reimflow-corpus-key"
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$KEY"
+          chmod 600 "$KEY"
+          if [ -n "$DEPLOY_KEY_PASSPHRASE" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            ASKPASS="$RUNNER_TEMP/reimflow-corpus-askpass"
+            printf '%s\n' '#!/bin/sh' 'printf "%s" "$DEPLOY_KEY_PASSPHRASE"' > "$ASKPASS"
+            chmod 700 "$ASKPASS"
+            DISPLAY=:0 SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$KEY" </dev/null
+          fi
+          mkdir -p "$HOME/.ssh"
+          ssh-keyscan -T 10 -p "$PORT" -H "$DEPLOY_HOST" > "$HOME/.ssh/known_hosts" 2>/dev/null
+          test -s "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          if [ -n "$EXPECTED_FINGERPRINT" ]; then
+            ssh-keygen -lf "$HOME/.ssh/known_hosts" | grep -F -- "$EXPECTED_FINGERPRINT" >/dev/null
+          fi
+          ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -p "$PORT" root@"$DEPLOY_HOST" 'bash -se' <<'REMOTE' | tee "$RUNNER_TEMP/reimflow-benchmark.log"
+          set -euo pipefail
+          cd /opt/reimflow
+          docker compose exec -T api nice -n 10 python -u - <<'PY'
+          import json, sqlite3, statistics, time, tempfile
+          from unittest.mock import patch
+          import api, rhyme_lexicon as lex, style_intelligence as si, rhyme_jobs
+          holdout=("Brot","Laufen","Kuchen","Wand","Tanz","Sicht","Schnee","Blut","Buch","Nebel",
+              "Sommer","Kälte","Traum","Schlange","Wunde","Reise","Schatten","Kuss","Fluss","Fisch",
+              "Gedicht","Vertrauen","Verbrechen","Versprechen","Erinnerung","Verzweiflung","Unendlichkeit","Wissenschaft","Freundschaft","Gerechtigkeit",
+              "Schmetterling","Fahrradkette","Sonnenuntergang","Bundespräsident","Krankenhaus","Autobahnbrücke","Klimawandel","Wasserflasche","Regenbogen","Schlüsselbund",
+              "Bahnhofsvorplatz","Feuerwehrmann","Weihnachtsmarkt","Fußballstadion","Kühlschranktür","Eichhörnchen","Doppelgänger","Zusammenarbeit","Lebensfreude","Bücherregal",
+              "Gianluigi Donnarumma","Kylian Mbappé","Erling Haaland","Bukayo Saka","Pedri","Lamine Yamal","Harry Kane","Kevin De Bruyne","Victor Osimhen","Luka Modrić",
+              "Antoine Griezmann","Federico Valverde","Virgil van Dijk","Khvicha Kvaratskhelia","Achraf Hakimi","Neymar Junior","Mikel Arteta","Alexander Isak","Florian Wirtz","Jamal Musiala",
+              "Pepsi","Microsoft","YouTube","WhatsApp","Samsung","Lacoste","Dior","Gucci","Balenciaga","PlayStation",
+              "Midnight Express","Bonne soirée","Dolce vita","hasta mañana","Schwarzer Panther","kalte Nacht","keinen Bock","krass drauf","Schmetterlng","Verzweiflng",
+              "Nacht","Bellingham","Jude Bellingham","Karim Benzema","Blue Ferrari","Pokerface","Alexanderplatz","Ehrenmann","fetter Beat","keine Chance")
+          assert len(set(holdout))==100 and lex.available()
+          def stats(values):
+              a=sorted(values)
+              return dict(p50=round(statistics.median(a),3),p95=round(a[max(0,(95*len(a)+99)//100-1)],3),max=round(max(a),3))
+          db=api.DB_PATH
+          # Copy ONLY source/aggregate corpus data into a temporary isolated database.
+          # No account data, feedback, cache, raw lyrics, or production writes.
+          manager=rhyme_jobs.Manager(max_workers=1)
+          with tempfile.TemporaryDirectory() as temp:
+              scratch=temp+"/corpus.sqlite"
+              with si.connect(scratch) as dest:
+                  dest.execute("ATTACH DATABASE ? AS live",("file:"+db+"?mode=ro",))
+                  for name in ("rf_lyric_sources","rf_lyric_features","rf_phonetic_patterns","rf_phonetic_processed"):
+                      dest.execute("INSERT INTO main."+name+" SELECT * FROM live."+name)
+                  dest.commit()
+                  dest.execute("DETACH DATABASE live")
+              summary=si.status(scratch)
+              assert summary["licensed_tracks"]==779 and summary["artists_covered"]==9,summary
+              with si.connect(scratch) as c:
+                  done=c.execute("SELECT COUNT(*) FROM rf_phonetic_processed").fetchone()[0]
+              assert done==779,done
+              local_ms=[]; pattern_ms=[]; base_ms=[]; combined_ms=[]; empty=[]; uncovered=[]; with_patterns=0; invalid=[]; count=0; original_nonempty=0
+              for query in holdout:
+                  start=time.perf_counter()
+                  variants,source=lex.pronunciation_info(query)
+                  ipa=variants[0] if variants else ""
+                  rows=lex.retrieve_variants(query,variants,source) if variants else []
+                  if rows and query in holdout[:90]:original_nonempty+=1
+                  if ipa and len(rows)<5 and " " not in query and source in ("editorial","inferred","variant"):
+                      for alt in lex.recovery_pronunciations(query,variants):
+                          rows=api.merge_candidates(rows,lex.retrieve_variants(query,(alt,),"inferred",limit=12))
+                  phrases=lex.curated_phrases(query,ipa)
+                  if source=="inferred":
+                      for row in phrases:row["strength"]="brauchbar"
+                  if ipa and source not in ("inferred","variant"):
+                      phrases+=lex.constructed_phrases(query,ipa,rows)
+                  if phrases:rows=api.merge_candidates(rows,phrases)
+                  local_ms.append((time.perf_counter()-start)*1000)
+                  if not ipa:uncovered.append(query)
+                  if not rows:empty.append(query)
+                  count+=len(rows)
+                  words=[r["word"].casefold() for r in rows]
+                  if len(words)!=len(set(words)) or any(r.get("german_valid") is not True or r["strength"] not in ("stark","brauchbar") for r in rows):invalid.append(query)
+                  anchor=ipa.split()[-1] if ipa else ""
+                  start=time.perf_counter(); si.context(scratch,query); base_ms.append((time.perf_counter()-start)*1000)
+                  start=time.perf_counter(); patterns=si.phonetic_context(scratch,anchor); pattern_ms.append((time.perf_counter()-start)*1000)
+                  start=time.perf_counter(); si.context(scratch,query); si.phonetic_context(scratch,anchor); combined_ms.append((time.perf_counter()-start)*1000)
+                  with_patterns+=bool(patterns)
+                  assert len(patterns)<=6 and all(p["tracks"]>=2 for p in patterns)
+              print("LOCAL_ACCEPTANCE "+json.dumps(dict(queries=len(holdout),pronunciation_covered=100-len(uncovered),nonempty=100-len(empty),zero_queries=empty,invalid=invalid,mean_results=round(count/100,2),original_90_nonempty=original_nonempty,local_ms=stats(local_ms),context_matches=with_patterns,old_context_ms=stats(base_ms),additional_lookup_ms=stats(pattern_ms),combined_context_ms=stats(combined_ms)),ensure_ascii=False),flush=True)
+              assert not invalid and len(uncovered)<=5 and with_patterns>0
+              # Real model requests from the same handler, with the exact current aggregate corpus
+              # and no access to production caches or account data. Record only count of context items.
+              class Request:
+                  command="POST";path="/api/rhymes";headers={};client_address=("127.0.0.99",1)
+                  def __init__(self,q):self.q=q;self.response=None
+                  def read_json(self):return {"query":self.q}
+                  def send_json(self,status,data):self.response=(status,data)
+              real=api.call_openai; captures=[]; results=[]
+              def spy(*args,**kwargs):
+                  payload=json.loads(args[0]) if isinstance(args[0],str) else args[0]
+                  if isinstance(payload,dict) and "phonetic_patterns" in payload:
+                      captures.append(dict(query=payload.get("query"),patterns=len(payload["phonetic_patterns"]),techniques=len(payload.get("rap_techniques",[])),input_bytes=len(args[0].encode("utf8"))))
+                  return real(*args,**kwargs)
+              try:
+                  with patch.object(api,"DB_PATH",scratch),patch.object(api,"_rhyme_jobs",manager),patch.object(api,"call_openai",side_effect=spy):
+                      for q in ("Blue Ferrari","Bellingham","kalte Nacht","fetter Beat"):
+                          req=Request(q);t=time.perf_counter();api.Handler.do_POST(req)
+                          status,data=req.response
+                          if status==202:
+                              jid=data["job_id"]
+                              while time.perf_counter()-t<85:
+                                  status,data=manager.get(jid)
+                                  if status!=202:break
+                                  time.sleep(.1)
+                          results.append(dict(query=q,status=status,ms=round((time.perf_counter()-t)*1000,1),count=len(data.get("rhymes",[])),context_applied=bool(data.get("knowledge",{}).get("phonetic_patterns_applied")),quality_reviewed=data.get("quality_reviewed",False)))
+              finally:manager.pool.shutdown(wait=True)
+              print("REAL_CONTEXT_ACCEPTANCE "+json.dumps(dict(captured=captures,results=results),ensure_ascii=False),flush=True)
+              assert any(x["patterns"]>0 for x in captures),"No populated phonetic context reached real generation"
+              assert all(x["status"]==200 and x["quality_reviewed"] for x in results),"Model/quality failure"
+          PY
+          REMOTE
+          grep -q '^LOCAL_ACCEPTANCE ' "$RUNNER_TEMP/reimflow-benchmark.log"
+          grep -q '^REAL_CONTEXT_ACCEPTANCE ' "$RUNNER_TEMP/reimflow-benchmark.log"
+      - name: Benchmark public live API and cache after corpus rebuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import urllib.request, urllib.error, json, statistics, time
+          base="https://reimflow.smarbiz.sbs"
+          queries=["Nacht","Karim Benzema","Blue Ferrari","Bellingham","Jude Bellingham","Pokerface","Alexanderplatz","Brot","Gedicht","Schmetterling","Bahnhofsvorplatz","Erling Haaland","Harry Kane","Gucci","Dior","Balenciaga","Dolce vita","krass drauf","kalte Nacht","Verzweiflng"]
+          def fetch(path,data=None):
+              req=urllib.request.Request(base+path,data=json.dumps(data,ensure_ascii=False).encode() if data is not None else None,headers={"Content-Type":"application/json","Accept":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=20) as r:return r.status,json.load(r)
+              except urllib.error.HTTPError as e:return e.code,json.load(e)
+          def check(q):
+              t=time.perf_counter();status,d=fetch("/api/rhymes",{"query":q})
+              first=(time.perf_counter()-t)*1000
+              partial=len(d.get("partial",{}).get("rhymes",[]))
+              if status==202:
+                  jid=d["job_id"]
+                  while time.perf_counter()-t<90:
+                      time.sleep(.7);status,d=fetch("/api/rhymes/jobs/"+jid)
+                      if status!=202:break
+              rows=d.get("rhymes",[])
+              words=[r["word"].casefold() for r in rows]
+              ok=status==200 and d.get("quality_reviewed") is True and d.get("analysis",{}).get("input")==q and len(words)==len(set(words)) and all(r.get("german_valid") is True and r.get("strength") in ("stark","brauchbar") for r in rows)
+              result=dict(query=q,status=status,verified=ok,cached=d.get("cached",False),first_ms=round(first,1),total_ms=round((time.perf_counter()-t)*1000,1),count=len(rows),partial=partial,strong=sum(r.get("strength")=="stark" for r in rows),phrase_count=sum(r.get("kind")=="Phrase" for r in rows),sample=[r["word"] for r in rows[:4]],error=d.get("error"))
+              print("LIVE_QUERY "+json.dumps(result,ensure_ascii=False),flush=True);return result
+          cold=[check(q) for q in queries]
+          warm=[check(q) for q in ("Nacht","Karim Benzema","Blue Ferrari","Bellingham")]
+          def stats(a):
+              a=sorted(a);return dict(p50=round(statistics.median(a),1),p95=round(a[(95*len(a)+99)//100-1],1),max=round(max(a),1))
+          summary=dict(queries=len(cold),nonempty=sum(x["count"]>0 for x in cold),zero=[x["query"] for x in cold if not x["count"]],errors=[x["query"] for x in cold+warm if not x["verified"]],cold_ms=stats([x["total_ms"] for x in cold]),first_ms=stats([x["first_ms"] for x in cold]),warm_ms=stats([x["total_ms"] for x in warm]),cache_hits=sum(x["cached"] for x in warm))
+          print("LIVE_ACCEPTANCE "+json.dumps(summary,ensure_ascii=False),flush=True)
+          health=fetch("/api/health")[1];assert health["ok"] and health["ai"] and health["lexicon"] and "coverage-v2" in health["rhyme_revision"]
+          assert not summary["errors"],summary
+          required={"Nacht","Karim Benzema","Blue Ferrari","Bellingham","Jude Bellingham","Pokerface","Alexanderplatz","Brot","Gedicht"}
+          assert all(x["count"]>0 for x in cold if x["query"] in required),"Core regression"
+          PY

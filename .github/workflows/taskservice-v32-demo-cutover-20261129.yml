@@ -165,6 +165,7 @@ jobs:
           print("DEMO_CUSTOMER_PUSH_HOLD=verified", flush=True)
           PYCODE
           }
+          # Browser verification waits for the selected responsive hero source.
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
              ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
              ! verify_worker ||

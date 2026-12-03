@@ -15,7 +15,22 @@ with sync_playwright() as p:
         expect(nav.get_by_role("link", name="Super-Admin", exact=False)).to_have_attribute("href", "/plattform")
         hero = page.locator(".discovery-hero-image img")
         expect(hero).to_have_attribute("src", "/services/electric-hero-800.webp")
-        assert hero.evaluate("async el => (await createImageBitmap(await (await fetch(el.currentSrc)).blob())).width >= 800")
+        # Wait for the responsive source to be selected before requesting its bytes.
+        image_width = hero.evaluate("""async el => {
+            await el.decode();
+            const image = new URL(el.currentSrc);
+            if (image.origin !== location.origin ||
+                !/^\/services\/electric-hero-(800|1600)\.webp$/.test(image.pathname))
+                throw new Error('Unexpected public hero source');
+            const response = await fetch(image);
+            if (!response.ok || !response.headers.get('content-type')?.startsWith('image/webp'))
+                throw new Error(`Public hero response HTTP ${response.status} is not WebP`);
+            const bitmap = await createImageBitmap(await response.blob());
+            const width = bitmap.width;
+            bitmap.close();
+            return width;
+        }""")
+        assert image_width >= 800
         page.get_by_role("combobox", name="Darstellung").select_option("dark")
         expect(page.locator("html")).to_have_attribute("data-theme", "dark")
         expect(page.locator(".customer-header")).to_have_css("background-color", "rgb(24, 35, 48)")

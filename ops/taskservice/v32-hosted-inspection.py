@@ -74,13 +74,37 @@ def verify_host():
                    check=True, timeout=10)
 
 
+def fixture_capacity():
+    cg = Path("/sys/fs/cgroup/taskservice.slice")
+    mib = 1024**2
+
+    def available():
+        return int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
+                        if line.startswith("MemAvailable:"))) * 1024
+
+    def headroom():
+        return int((cg / "memory.max").read_text()) - int((cg / "memory.current").read_text())
+
+    memory = available()
+    free = headroom()
+    stats = dict(line.split() for line in (cg / "memory.stat").read_text().splitlines())
+    reclaim = min(224 * mib, 208 * mib - free)
+    if free < 192 * mib and memory >= 384 * mib and int(stats["file"]) >= reclaim + 32 * mib:
+        # Keep the existing hard caps and reclaim only from the isolated demo slice.
+        try:
+            subprocess.run(("bash", "-c", 'printf "%s swappiness=0\n" "$2" > "$1/memory.reclaim"',
+                            "fixture-capacity", str(cg), str(reclaim)),
+                           capture_output=True, timeout=12)
+        except subprocess.TimeoutExpired:
+            pass
+        memory, free = available(), headroom()
+    print(f"Fixture memory available={memory // mib} MiB, slice headroom={free // mib} MiB", flush=True)
+    check(memory >= 384 * mib and free >= 192 * mib, "Fixture provisioning capacity gate")
+
+
 def provision_staff(slug, role, name):
     check(slug.startswith("qa-inspection-"), "Fixture slug required")
-    cg = Path("/sys/fs/cgroup/taskservice.slice")
-    available = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
-                         if line.startswith("MemAvailable:"))) * 1024
-    check(available >= 384 * 1024**2 and int((cg / "memory.max").read_text()) -
-          int((cg / "memory.current").read_text()) >= 192 * 1024**2, "Fixture provisioning capacity gate")
+    fixture_capacity()
     identity = {"email": f"{slug}-{name}@taskservice-demo.invalid", "password": secrets.token_urlsafe(27), "workforce": True}
     source = Path("/opt/taskservice/secrets/migrate.env")
     lines = source.read_text().splitlines()

@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '13'
-          SOURCE_VALIDATED_SHA: 'd35ac0284bb3a2bf01671f753c78afbeda2cf5d5'
+          SOURCE_PR: '14'
+          SOURCE_VALIDATED_SHA: '169e4119ababc7aa90b803dfb418483ae0b22c55'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -142,3 +142,7 @@ jobs:
           fi
           echo 'PUBLIC_SERVICE_WORKER=verified'
           "${SSH[@]}" root@"$HOST" 'exec python3 -I -' < ops/taskservice/v32-authenticated-smoke.py
+          code=$(curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' \
+            'https://taskservice.smarbiz.sbs/api/v1/tenants/demo/notification-preferences')
+          [[ "$code" == 403 ]]
+          echo 'ANONYMOUS_NOTIFICATION_PREFERENCES=denied'

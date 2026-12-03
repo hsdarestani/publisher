@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '11'
-          SOURCE_VALIDATED_SHA: '64772c76edae7828063d995c0933a888f28947a9'
+          SOURCE_PR: '13'
+          SOURCE_VALIDATED_SHA: 'd35ac0284bb3a2bf01671f753c78afbeda2cf5d5'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -125,7 +125,20 @@ jobs:
           (( available > bytes * 2 ))
           docker save "taskservice:v3-$REVISION" | gzip -1 | "${SSH[@]}" root@"$HOST" 'gzip -dc | docker load >/dev/null'
           host_release release "$REVISION" "$BACKUP_SCOPE"
-          if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py || ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py; then
+          verify_worker() {
+            local headers worker
+            headers=$(mktemp)
+            worker=$(mktemp)
+            curl --fail --silent --show-error --max-time 20 --dump-header "$headers" \
+              'https://taskservice.smarbiz.sbs/sw.js?version=2' --output "$worker" &&
+              grep -Eiq '^cache-control:.*no-store' "$headers" &&
+              cmp "$worker" taskservice-src/v2/web/public/sw.js
+          }
+          if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
+             ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
+             ! verify_worker; then
             host_release rollback "$REVISION" "$BACKUP_SCOPE"
             exit 1
           fi
+          echo 'PUBLIC_SERVICE_WORKER=verified'
+          "${SSH[@]}" root@"$HOST" 'exec python3 -I -' < ops/taskservice/v32-authenticated-smoke.py

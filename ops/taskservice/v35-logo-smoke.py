@@ -1,0 +1,58 @@
+"""Verify publication and removal of a fixed synthetic company logo."""
+from base64 import b64decode
+import importlib.util
+import os
+from pathlib import Path
+import secrets
+import time
+
+spec = importlib.util.spec_from_file_location("inspection_fixture", Path(__file__).with_name("v32-hosted-inspection.py"))
+fixture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
+ICON = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAYAAABWKLW/AAAAFUlEQVR4nGMUCZj9nwEKmBiQAAoHAEfNAgSbCjArAAAAAElFTkSuQmCC"
+
+
+def main():
+    fixture.check(os.geteuid() == 0, "Host-local execution required")
+    state = fixture.Session().call("/session")
+    fixture.check(state["demo"] and state["native"] and not state["mailEnabled"], "Expected synthetic native demo")
+    # The preceding provider smoke used the same enrolled platform operator.
+    time.sleep(30 - time.time() % 30 + .25)
+    operator = fixture.Session(True).sign_in(fixture.smoke.credentials("platform"))
+    slug = "qa-brand-" + secrets.token_hex(5)
+    company = "/platform/companies/" + slug
+    tenant = "/tenants/" + slug
+    public = fixture.Session()
+    created = False
+    try:
+        operator.call("/platform/companies", 201, {"slug": slug, "name": "Synthetic logo review " + slug[-10:],
+                                                     "accent": "#154a7b"}, 0)
+        created = True
+        matches = operator.call("/platform/overview?q=" + slug + "&lifecycle=active")["items"]
+        fixture.check([item["slug"] for item in matches] == [slug], "Platform search did not return the exact fixture")
+        public.call(company + "/logo", 403, {"action": "publish", "content": ICON}, 1)
+        operator.call(company + "/logo", 422, {"action": "publish", "content": "invalid"}, 1)
+        saved = operator.call(company + "/logo", 200, {"action": "publish", "content": ICON}, 1)
+        version = saved["logoVersion"]
+        photo = "/brand/logo/" + str(version)
+        fixture.check(public.call(tenant)["logoVersion"] == version, "Logo metadata was not published")
+        fixture.check(public.call(tenant + photo, binary=True) == b64decode(ICON), "Published logo checksum changed")
+        public.call("/tenants/demo" + photo, 404)
+        removed = operator.call(company + "/logo", 200, {"action": "remove"}, saved["revision"])
+        fixture.check(removed.get("logoVersion") is None, "Logo version was not cleared")
+        public.call(tenant + photo, 404)
+        print("LIVE_PLATFORM_SEARCH_AND_TENANT_LOGO=verified", flush=True)
+    finally:
+        try:
+            if created:
+                revision = operator.call(company + "/features")["revision"]
+                operator.call(company + "/commands", 200,
+                              {"action": "deactivate", "reason": "Synthetic logo smoke completed"}, revision)
+                public.call(tenant, 404)
+                print("LOGO_FIXTURE=deactivated", flush=True)
+        finally:
+            operator.close()
+
+
+if __name__ == "__main__":
+    main()

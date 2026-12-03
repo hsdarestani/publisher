@@ -9,9 +9,6 @@ on:
 permissions:
   contents: read
   actions: read
-concurrency:
-  group: taskservice-platform-gate-recovery
-  cancel-in-progress: false
 jobs:
   validate:
     runs-on: ubuntu-latest
@@ -23,12 +20,15 @@ jobs:
           bash -n ops/taskservice/publisher-ssh.sh
           bash -n ops/taskservice/host-release.sh
           python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
-          python3 -m py_compile ops/taskservice/live-smoke.py ops/taskservice/ui-recovery-live-smoke.py ops/taskservice/v32-authenticated-smoke.py
+          python3 -m py_compile ops/taskservice/live-smoke.py ops/taskservice/ui-recovery-live-smoke.py ops/taskservice/v32-authenticated-smoke.py ops/taskservice/v35-logo-smoke.py
   verify:
     needs: validate
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment: production
+    concurrency:
+      group: taskservice-platform-gate-recovery
+      cancel-in-progress: false
     timeout-minutes: 45
     env:
       PHASE: release
@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '18'
-          SOURCE_VALIDATED_SHA: '7672f14721a0b740c8263f6f95567fdbc3cb7c8c'
+          SOURCE_PR: '20'
+          SOURCE_VALIDATED_SHA: 'a47dddacbc0dd2bd9ea84a979e7d1d596829df8a'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -191,12 +191,24 @@ jobs:
           PYCODE
             } | "${SSH[@]}" root@"$HOST" 'exec python3 -I -'
           }
+          verify_logo() {
+            tar -C ops/taskservice -cf - v32-authenticated-smoke.py v32-hosted-inspection.py v35-logo-smoke.py |
+              "${SSH[@]}" root@"$HOST" '
+                set -eu
+                umask 077
+                dir=$(mktemp -d)
+                trap '\''rm -rf "$dir"'\'' EXIT
+                tar -C "$dir" -xf -
+                flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v35-logo-smoke.py"
+              '
+          }
           # Browser verification waits for the selected responsive hero source.
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
              ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
              ! verify_worker ||
              ! verify_push_hold ||
-             ! verify_staff; then
+             ! verify_staff ||
+             ! verify_logo; then
             host_release rollback "$REVISION" "$BACKUP_SCOPE"
             exit 1
           fi

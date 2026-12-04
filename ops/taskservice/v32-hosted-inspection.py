@@ -1,5 +1,6 @@
 """Run inspection acceptance through the public synthetic demo and retire its dedicated tenant."""
 import argparse
+from base64 import b64decode
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
 from http.cookiejar import CookieJar
@@ -23,6 +24,7 @@ spec.loader.exec_module(smoke)
 ORIGIN = smoke.ORIGIN
 COMPOSE = ("docker", "compose", "-p", "taskservice", "-f", "compose.yaml", "-f", "compose-lowmem.experimental.yaml")
 REVISION = "74f5a72b53fcb9fdb00a4e9ecef05db502494d09"
+FIXTURE_PHOTO = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAYAAABWKLW/AAAAFUlEQVR4nGMUCZj9nwEKmBiQAAoHAEfNAgSbCjArAAAAAElFTkSuQmCC"
 
 
 def check(ok, label):
@@ -127,10 +129,15 @@ def provision_staff(slug, role, name):
 
 
 def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
-                       document_queues=False, asset_passport=False):
+                       document_queues=False, asset_passport=False, service_journey=False):
     today = datetime.now(ZoneInfo("Europe/Berlin")).date()
-    def request(title):
-        result = recipient.call(api + "/requests", 201, {"title": title, "description": "Hosted synthetic inspection fixture", "email": email})
+    def request(title, with_photo=False):
+        body = {"title": title, "description": "Hosted synthetic inspection fixture", "email": email}
+        if with_photo:
+            category = next(row for row in recipient.call(api + "/catalog") if row["id"] == "inspection")
+            body.update(category=category["id"], formVersion=category["formVersion"], name="Synthetic customer",
+                        phone="0000000000", photos=[{"mime": "image/png", "content": FIXTURE_PHOTO}])
+        result = recipient.call(api + "/requests", 201, body)
         path = api + "/requests/" + result["id"]
         for body in ({"action": "triage"}, {"action": "assign", "technicianId": staff["technician"]["id"]}):
             rev = admin.call(path)["revision"]
@@ -143,7 +150,51 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
             check(any(row["id"] == request_path.rsplit("/", 1)[-1] for row in rows) == expected,
                   f"Unexpected queue membership for {kind}")
 
-    path, source = request("Synthetic periodic inspection")
+    path, source = request("Synthetic periodic inspection", with_photo=service_journey)
+    if service_journey:
+        def action(session, body):
+            return session.call(path + "/commands", 200, body, session.call(path)["revision"])
+
+        technician = staff["technician"]["id"]
+        zone = ZoneInfo("Europe/Berlin")
+        planned = (datetime.now(zone) + timedelta(days=1)).replace(hour=11, minute=0, second=0, microsecond=0)
+        end = planned + timedelta(minutes=30)
+        availability = api + f"/dispatch/availability?start={planned:%Y-%m-%dT%H:%M}&end={end:%Y-%m-%dT%H:%M}"
+        check(any(row["id"] == technician and not row["booked"] for row in admin.call(availability)["items"]),
+              "Assigned technician was not available at the proposed appointment")
+        action(admin, {"action": "set_priority", "priority": "urgent"})
+        queue(admin, "priority", path, True)
+        check(admin.call(path)["priority"] == "urgent" and recipient.call(path)["priority"] is None,
+              "Dispatch priority was not scoped to the Company")
+        tech.call(api + "/requests?view=staff&queue=priority", 403)
+        action(admin, {"action": "schedule", "startsAtLocal": planned.strftime("%Y-%m-%dT%H:%M"),
+                       "endsAtLocal": end.strftime("%Y-%m-%dT%H:%M"), "note": "Synthetic appointment"})
+        check(any(row["id"] == technician and row["booked"] for row in admin.call(availability)["items"]),
+              "Booked appointment did not affect availability")
+        action(recipient, {"action": "confirm_appointment"})
+        confirmed = recipient.call(path)["appointment"]
+        check(confirmed["customerConfirmedAt"], "Customer confirmation was not recorded")
+        moved = planned + timedelta(hours=1)
+        action(admin, {"action": "schedule", "moveAppointment": True, "startsAtLocal": moved.strftime("%Y-%m-%dT%H:%M")})
+        rescheduled = recipient.call(path)["appointment"]
+        check(rescheduled["customerConfirmedAt"] is None and rescheduled["startsAt"] != confirmed["startsAt"] and
+              rescheduled["customerNote"] == confirmed["customerNote"], "Rescheduling did not reset the customer confirmation")
+        action(recipient, {"action": "confirm_appointment"})
+        action(tech, {"action": "arrival", "arrivalStatus": "arrived"})
+        check(recipient.call(path)["appointment"]["arrivalStatus"] == "arrived", "Customer could not see technician arrival")
+        action(tech, {"action": "start"})
+
+        photos = tech.call(path)["photos"]
+        check(len(photos) == 1, "Request did not receive exactly one evidence photo")
+        wait_for(lambda: tech.call(path)["photos"][0]["scanStatus"] == "clean", "Evidence photo was not scan-approved")
+        photo = path + "/photos/" + photos[0]["id"]
+        check(tech.call(photo, binary=True) == b64decode(FIXTURE_PHOTO), "Technician evidence photo bytes changed")
+        unrelated.call(photo, 404)
+        room = api + "/rooms/customer?requestId=" + source
+        message = admin.call(room, 201, {"body": "Synthetic appointment and work confirmed"})
+        check(any(item["sequence"] == message["sequence"] for item in recipient.call(room)["items"]),
+              "Customer did not receive the durable ticket message")
+        unrelated.call(room, 404)
     parent = None
     building = None
     for kind in ("customer", "building", "asset"):
@@ -263,23 +314,33 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
         check(sorted(item["revision"] for item in history) == [1, 2], "Periodic schedule history is incomplete")
         print("LIVE_INSPECTION_SCHEDULES=verified", flush=True)
 
-        report_path, _ = request("Synthetic report publication queue")
-        slot = datetime.now(timezone.utc) + timedelta(days=1)
-        admin.call(report_path + "/commands", 200, {
-            "action": "schedule", "startsAt": slot.isoformat(), "endsAt": (slot + timedelta(minutes=30)).isoformat(),
-        }, admin.call(report_path)["revision"])
-        tech.call(report_path + "/commands", 200, {"action": "start"}, tech.call(report_path)["revision"])
+        report_path = path
+        if not service_journey:
+            report_path, _ = request("Synthetic report publication queue")
+            slot = datetime.now(timezone.utc) + timedelta(days=1)
+            admin.call(report_path + "/commands", 200, {
+                "action": "schedule", "startsAt": slot.isoformat(), "endsAt": (slot + timedelta(minutes=30)).isoformat(),
+            }, admin.call(report_path)["revision"])
+            tech.call(report_path + "/commands", 200, {"action": "start"}, tech.call(report_path)["revision"])
         report = report_path + "/report"
         tech.call(report + "/commands", 200, {"action": "submit", "result": "Synthetic queue report",
-                                             "activities": [{"description": "Synthetic service", "minutes": 15}]}, 0)
+                                             "activities": [{"description": "Synthetic service", "minutes": 15}],
+                                             "materials": "Synthetic electrical supplies"}, 0)
         queue(admin, "report-publication", report_path, False)
         reviewer.call(report + "/commands", 200, {"action": "approve", "version": 1}, 1)
         wait_for(lambda: admin.call(report)["pdfReady"], "Report PDF did not reach ready state")
         queue(admin, "report-publication", report_path, True)
+        report_pdf = report + "/versions/1/pdf"
+        if service_journey:
+            recipient.call(report_pdf, 404)
+            admin.call(path + "/commands", 409, {"action": "complete"}, admin.call(path)["revision"])
         admin.call(report + "/commands", 200, {"action": "publish", "version": 1}, 2)
         queue(admin, "report-publication", report_path, False)
+        if service_journey:
+            check(recipient.call(report_pdf, binary=True).startswith(b"%PDF-"), "Customer report is not a PDF")
+            unrelated.call(report_pdf, 404)
 
-        invoice_path, _ = request("Synthetic invoice publication queue")
+        invoice_path = path if service_journey else request("Synthetic invoice publication queue")[0]
         invoices = invoice_path + "/invoices"
         xml = b'<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"><Synthetic>1</Synthetic></Invoice>'
         invoice_id = tech.call(invoices + "/upload", 201, xml, 0, invoice_name="synthetic.xml")["id"]
@@ -289,8 +350,18 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
         commands = f"{invoices}/{invoice_id}/commands"
         reviewer.call(commands, 200, {"action": "approve", "version": 1}, 1)
         queue(admin, "invoice-publication", invoice_path, True)
+        original = f"{invoices}/{invoice_id}/versions/1/download"
+        if service_journey:
+            recipient.call(original, 404)
         admin.call(commands, 200, {"action": "publish", "version": 1}, 2)
         queue(admin, "invoice-publication", invoice_path, False)
+        if service_journey:
+            check(recipient.call(original, binary=True) == xml, "Published invoice original changed")
+            unrelated.call(original, 404)
+            action(admin, {"action": "complete"})
+            check(recipient.call(path)["state"] == "completed", "Customer did not see completion")
+            queue(admin, "priority", path, False)
+            print("LIVE_UNIFIED_SERVICE_JOURNEY=verified", flush=True)
         print("LIVE_DOCUMENT_QUEUES=verified", flush=True)
 
 
@@ -308,7 +379,10 @@ def main():
     parser.add_argument("--revision", default=REVISION)
     parser.add_argument("--document-queues", action="store_true")
     parser.add_argument("--asset-passport", action="store_true")
+    parser.add_argument("--service-journey", action="store_true")
     args = parser.parse_args()
+    if args.service_journey and not args.document_queues:
+        parser.error("--service-journey requires --document-queues")
     check(re.fullmatch(r"[a-f0-9]{40}", args.revision), "An exact application revision is required")
     check(os.geteuid() == 0, "Host-local execution required")
     verify_host(args.revision)
@@ -361,7 +435,7 @@ def main():
             recipient, email = customer("recipient")
             unrelated, _ = customer("unrelated")
             verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
-                               args.document_queues, args.asset_passport)
+                               args.document_queues, args.asset_passport, args.service_journey)
         print("HOSTED_INSPECTION=passed", flush=True)
     finally:
         try:

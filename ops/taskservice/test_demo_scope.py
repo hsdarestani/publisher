@@ -6,6 +6,7 @@ import unittest
 
 source = Path(__file__).with_name("host-release.sh").read_text()
 functions = source[source.index("require_demo() {"):source.index("scanner_version_evidence() (")]
+capacity = source[source.index("release_capacity() {"):source.index("check_capacity() {")]
 
 class DemoScope(unittest.TestCase):
     def run_gate(self, command, config="1", session='{"demo":true,"signedIn":false}'):
@@ -36,3 +37,25 @@ curl() { printf '%s' "$DEMO_SESSION"; }
             result = self.run_gate(stub + "backup_scope=" + scope + "; load_release_backup_config")
             self.assertEqual(result.returncode, 0)
             self.assertEqual(result.stdout.strip(), expected)
+
+    def test_capacity_reports_every_blocker_at_the_existing_thresholds(self):
+        memory = 256 * 1024**2
+        db = 14 * 1024**2
+        disk = 3 * db + memory
+
+        def verify(host, group, storage):
+            return subprocess.run(["bash", "-eu", "-c", capacity + 'release_capacity "$@"', "--",
+                                   str(host), str(group), str(storage), str(db)],
+                                  text=True, capture_output=True)
+
+        passed = verify(memory + 1, memory + 1, disk + 1)
+        self.assertEqual(passed.returncode, 0)
+        self.assertEqual(passed.stdout, "")
+        measured = verify(723034112, 95072256, 62753316864)
+        self.assertEqual(measured.returncode, 1)
+        self.assertEqual(measured.stdout, "CAPACITY_BLOCKER=taskservice_slice_memory available=95072256 must_exceed=268435456\n")
+        failed = verify(memory, memory, disk)
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual([line.split()[0] for line in failed.stdout.splitlines()],
+                         ["CAPACITY_BLOCKER=host_memory", "CAPACITY_BLOCKER=taskservice_slice_memory",
+                          "CAPACITY_BLOCKER=database_disk"])

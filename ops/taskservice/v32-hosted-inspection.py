@@ -497,6 +497,18 @@ def verify_company_room(owner, company, api, admin, tech, recipient):
     print("LIVE_COMPANY_ROOM_POLICY=verified", flush=True)
 
 
+def verify_mail_recovery(api, admin, tech, recipient):
+    recovery = api + "/mail-recovery"
+    result = admin.call(recovery)
+    check(result == {"replayEnabled": False, "nextCursor": None, "items": []},
+          "A fresh demo tenant must hold manual delivery and have no existing failures")
+    for session in (tech, recipient, Session()):
+        session.call(recovery, 403)
+    admin.call(f"{recovery}/{uuid4()}/commands", 409,
+               {"action": "retry", "deadAt": datetime.now(timezone.utc).isoformat()})
+    print("LIVE_MAIL_RECOVERY_HOLD_AND_ROLE_POLICY=verified", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default=REVISION)
@@ -507,6 +519,7 @@ def main():
     parser.add_argument("--work-evidence", action="store_true")
     parser.add_argument("--working-time", action="store_true")
     parser.add_argument("--company-room-policy", action="store_true")
+    parser.add_argument("--mail-recovery", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
@@ -594,6 +607,8 @@ def main():
             unrelated, _ = customer("unrelated")
             if args.company_room_policy:
                 verify_company_room(owner, company, api, admin, tech, recipient)
+            if args.mail_recovery:
+                verify_mail_recovery(api, admin, tech, recipient)
             path = verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
                                       args.document_queues, args.asset_passport, args.service_journey,
                                       args.assigned_slot_review, args.work_evidence, args.working_time)

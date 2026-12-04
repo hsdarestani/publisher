@@ -129,14 +129,22 @@ def provision_staff(slug, role, name):
 
 
 def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
-                       document_queues=False, asset_passport=False, service_journey=False):
+                       document_queues=False, asset_passport=False, service_journey=False, slot_review=False):
     today = datetime.now(ZoneInfo("Europe/Berlin")).date()
     def request(title, with_photo=False):
         body = {"title": title, "description": "Hosted synthetic inspection fixture", "email": email}
-        if with_photo:
+        if with_photo or slot_review:
             category = next(row for row in recipient.call(api + "/catalog") if row["id"] == "inspection")
             body.update(category=category["id"], formVersion=category["formVersion"], name="Synthetic customer",
-                        phone="0000000000", photos=[{"mime": "image/png", "content": FIXTURE_PHOTO}])
+                        phone="0000000000")
+            if with_photo:
+                body["photos"] = [{"mime": "image/png", "content": FIXTURE_PHOTO}]
+            if slot_review:
+                check(category["form"]["instructions"] == "Synthetic entry instructions",
+                      "Configured company form did not reach the customer catalog")
+                if with_photo:
+                    recipient.call(api + "/requests", 422, body)
+                body["answers"] = {"entry": "Synthetic access instructions"}
         result = recipient.call(api + "/requests", 201, body)
         path = api + "/requests/" + result["id"]
         for body in ({"action": "triage"}, {"action": "assign", "technicianId": staff["technician"]["id"]}):
@@ -171,6 +179,15 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
                        "endsAtLocal": end.strftime("%Y-%m-%dT%H:%M"), "note": "Synthetic appointment"})
         check(any(row["id"] == technician and row["booked"] for row in admin.call(availability)["items"]),
               "Booked appointment did not affect availability")
+        if slot_review:
+            scoped = availability + "&requestId=" + source
+            rows = admin.call(scoped)["items"]
+            check(len(rows) == 1 and rows[0]["id"] == technician and not rows[0]["booked"],
+                  "Contextual slot preview included another technician or counted the same booking")
+            tech.call(scoped, 403)
+            check(recipient.call(path)["intakeAnswers"] == [{"label": "Site entry", "value": "Synthetic access instructions"}],
+                  "Customer form answer was not preserved on the request")
+            print("LIVE_ASSIGNED_SLOT_REVIEW=verified", flush=True)
         action(recipient, {"action": "confirm_appointment"})
         confirmed = recipient.call(path)["appointment"]
         check(confirmed["customerConfirmedAt"], "Customer confirmation was not recorded")
@@ -363,6 +380,24 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
             queue(admin, "priority", path, False)
             print("LIVE_UNIFIED_SERVICE_JOURNEY=verified", flush=True)
         print("LIVE_DOCUMENT_QUEUES=verified", flush=True)
+    return path
+
+
+def verify_company_lifecycle(owner, admin, recipient, company, api, slug, path):
+    public = Session()
+    revision = owner.call(company + "/features")["revision"]
+    suspended = owner.call(company + "/commands", 200,
+                           {"action": "suspend", "reason": "Synthetic lifecycle acceptance"}, revision)
+    public.call(api + "/catalog", 404)
+    admin.call(path, 404)
+    recipient.call(path, 404)
+    owner.call(company + "/commands", 200, {"action": "activate", "reason": "Synthetic lifecycle acceptance"},
+               suspended["revision"])
+    check(recipient.call(path)["state"] == "completed", "Reactivation did not restore retained customer access")
+    check(admin.call(path)["priority"] == "urgent", "Reactivation changed retained work data")
+    actions = {row["action"] for row in owner.call("/platform/audit")["items"] if row["slug"] == slug}
+    check({"provision", "form", "suspend", "activate"}.issubset(actions), "Company lifecycle audit is incomplete")
+    print("LIVE_TENANT_CATALOG_AND_LIFECYCLE=verified", flush=True)
 
 
 def wait_for(predicate, label):
@@ -380,9 +415,12 @@ def main():
     parser.add_argument("--document-queues", action="store_true")
     parser.add_argument("--asset-passport", action="store_true")
     parser.add_argument("--service-journey", action="store_true")
+    parser.add_argument("--assigned-slot-review", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
+    if args.assigned_slot_review and not args.service_journey:
+        parser.error("--assigned-slot-review requires --service-journey")
     check(re.fullmatch(r"[a-f0-9]{40}", args.revision), "An exact application revision is required")
     check(os.geteuid() == 0, "Host-local execution required")
     verify_host(args.revision)
@@ -405,6 +443,14 @@ def main():
         owner.call(company + "/commands", 200, {"action": "features", "features": [
             {"key": "assets.register", "state": "enabled"}, {"key": "electrical.inspections", "state": "enabled"},
         ]}, 1)
+        if args.assigned_slot_review:
+            revision = owner.call(company + "/features")["revision"]
+            owner.call(company + "/commands", 200, {"action": "form", "form": {"service": "inspection", "form": {
+                "instructions": "Synthetic entry instructions", "minimumPhotos": 0,
+                "fields": [{"key": "entry", "label": "Site entry", "kind": "text", "required": True}],
+            }}}, revision)
+            shared = next(row for row in Session().call("/tenants/demo/catalog") if row["id"] == "inspection")
+            check(shared["form"]["instructions"] != "Synthetic entry instructions", "Company form affected another tenant")
         with ExitStack() as stack:
             def login(session, credentials):
                 session.sign_in(credentials)
@@ -434,8 +480,10 @@ def main():
 
             recipient, email = customer("recipient")
             unrelated, _ = customer("unrelated")
-            verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
-                               args.document_queues, args.asset_passport, args.service_journey)
+            path = verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
+                                      args.document_queues, args.asset_passport, args.service_journey, args.assigned_slot_review)
+            if args.assigned_slot_review:
+                verify_company_lifecycle(owner, admin, recipient, company, api, slug, path)
         print("HOSTED_INSPECTION=passed", flush=True)
     finally:
         try:

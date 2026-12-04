@@ -60,7 +60,7 @@ jobs:
           cp docs/RHYME_LEXICON.md rhyme-lexicon-notice.txt
           cd ..
           cd reimflow-src
-          tar -czf "$RUNNER_TEMP/reimflow-strato.tar.gz" ecosystem.py ecosystem.js ecosystem.css index.html app.js platform.js rhyme-fallback.js rhyme-previews.js api.py rhyme_jobs.py rhyme_lexicon.py rhyme_pronunciation.py rhyme-g2p rhyme-lexicon.sqlite rhyme-lexicon-notice.txt platform_api.py role_admin.py rhyme-quality.py rhyme-intent.py styles.css themes.css platform.css ux-simple.css ai-engine.css sonic-atelier.css comic-flow.css comic-variants.css theme-engine.js sonic-atelier.js flow-scoring.js flow-challenge.js flow-challenge.css rap-audio.js rap-flow.js rap-flow.css rap-flow-analysis.py style_intelligence.py lyrics_import_lrclib.py lyrics_import_expanded.py
+          tar -czf "$RUNNER_TEMP/reimflow-strato.tar.gz" assets ecosystem.py ecosystem.js ecosystem.css index.html app.js platform.js rhyme-fallback.js rhyme-previews.js api.py rhyme_jobs.py rhyme_lexicon.py rhyme_pronunciation.py rhyme-g2p rhyme-lexicon.sqlite rhyme-lexicon-notice.txt platform_api.py role_admin.py rhyme-quality.py rhyme-intent.py styles.css themes.css platform.css ux-simple.css ai-engine.css sonic-atelier.css comic-flow.css comic-variants.css theme-engine.js sonic-atelier.js flow-scoring.js flow-challenge.js flow-challenge.css rap-audio.js rap-flow.js rap-flow.css rap-flow-analysis.py style_intelligence.py lyrics_import_lrclib.py lyrics_import_expanded.py
       - name: Verify scoped real model speed and creative quality before rollout
         if: contains(github.event.head_commit.message, '[reimflow-creative-benchmark]')
         env:
@@ -582,7 +582,9 @@ jobs:
                 fi
               done
               [[ "$SITE" == *'comic-variants.css?v=20261014-de1'* ]]
-              [[ "$SITE" == *'ecosystem.js?v=2'* && "$SITE" == *'ecosystem.css?v=2'* ]]
+              for file in index.html ecosystem.css ecosystem.js assets/academy-booth.webp assets/academy-writing.webp assets/market-vinyl.webp; do
+                curl -fsSL --max-time 20 "https://reimflow.smarbiz.sbs/$file?release=$(git -C reimflow-src rev-parse --short HEAD)" | cmp "reimflow-src/$file" -
+              done
               curl -fsSL --max-time 12 https://reimflow.smarbiz.sbs/api/platform/ec/snapshot | python3 -c                 'import json,sys; j=json.load(sys.stdin); assert j["ok"] and not j["demo"] and j["user"] is None and len(j["courses"])>=4 and isinstance(j["live_classes"],list)'
               echo "Original and two new designs, ecosystem assets, public Academy and Live-Kurse catalog API: verified"
               # Validate the new self-contained rhythm challenge assets after publishing.

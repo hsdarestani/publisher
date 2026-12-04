@@ -464,6 +464,23 @@ def main():
         owner.call(company + "/commands", 200, {"action": "features", "features": [
             {"key": "assets.register", "state": "enabled"}, {"key": "electrical.inspections", "state": "enabled"},
         ]}, 1)
+        if args.work_evidence:
+            public = Session()
+            shared_catalog = {row["id"] for row in public.call("/tenants/demo/catalog")}
+            original_catalog = {row["id"] for row in public.call(api + "/catalog")}
+            check("lighting" in original_catalog, "Fresh synthetic catalog lacks the selected service")
+            revision = owner.call(company + "/features")["revision"]
+            saved = owner.call(company + "/commands", 200, {"action": "feature",
+                               "feature": {"key": "service.lighting", "state": "disabled"}}, revision)
+            catalog = {row["id"] for row in public.call(api + "/catalog")}
+            check(catalog == original_catalog - {"lighting"}, "Company service choice did not reach the catalog")
+            check({row["id"] for row in public.call("/tenants/demo/catalog")} == shared_catalog,
+                  "Company service choice changed another catalog")
+            owner.call(company + "/commands", 200, {"action": "feature",
+                       "feature": {"key": "service.lighting", "state": "enabled"}}, saved["revision"])
+            check({row["id"] for row in public.call(api + "/catalog")} == original_catalog,
+                  "Re-enabling the company service did not restore its catalog")
+            print("LIVE_COMPANY_CATALOG_SCOPE=verified", flush=True)
         if args.assigned_slot_review:
             revision = owner.call(company + "/features")["revision"]
             owner.call(company + "/commands", 200, {"action": "form", "form": {"service": "inspection", "form": {

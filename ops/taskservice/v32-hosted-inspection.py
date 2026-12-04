@@ -129,9 +129,10 @@ def provision_staff(slug, role, name):
 
 
 def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
-                       document_queues=False, asset_passport=False, service_journey=False, slot_review=False, work_evidence=False):
+                       document_queues=False, asset_passport=False, service_journey=False, slot_review=False, work_evidence=False,
+                       working_time=False):
     today = datetime.now(ZoneInfo("Europe/Berlin")).date()
-    def request(title, with_photo=False):
+    def request(title, with_photo=False, assign=True):
         body = {"title": title, "description": "Hosted synthetic inspection fixture", "email": email}
         if with_photo or slot_review:
             category = next(row for row in recipient.call(api + "/catalog") if row["id"] == "inspection")
@@ -147,7 +148,10 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
                 body["answers"] = {"entry": "Synthetic access instructions"}
         result = recipient.call(api + "/requests", 201, body)
         path = api + "/requests/" + result["id"]
-        for body in ({"action": "triage"}, {"action": "assign", "technicianId": staff["technician"]["id"]}):
+        steps = [{"action": "triage"}]
+        if assign:
+            steps.append({"action": "assign", "technicianId": staff["technician"]["id"]})
+        for body in steps:
             rev = admin.call(path)["revision"]
             admin.call(path + "/commands", 200, body, rev)
         return path, result["id"]
@@ -158,7 +162,7 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
             check(any(row["id"] == request_path.rsplit("/", 1)[-1] for row in rows) == expected,
                   f"Unexpected queue membership for {kind}")
 
-    path, source = request("Synthetic periodic inspection", with_photo=service_journey)
+    path, source = request("Synthetic periodic inspection", with_photo=service_journey, assign=not working_time)
     if service_journey:
         def action(session, body):
             return session.call(path + "/commands", 200, body, session.call(path)["revision"])
@@ -167,6 +171,27 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
         zone = ZoneInfo("Europe/Berlin")
         planned = (datetime.now(zone) + timedelta(days=1)).replace(hour=11, minute=0, second=0, microsecond=0)
         end = planned + timedelta(minutes=30)
+        if working_time:
+            proposal = api + f"/dispatch/working-time/{technician}"
+            absent = {"start": f"{planned:%Y-%m-%d}T09:30", "end": f"{planned:%Y-%m-%d}T10:30"}
+            schedule = {"restrictHours": True, "hours": [{"day": planned.isoweekday(), "start": "09:00", "end": "17:00"}],
+                        "absences": [absent]}
+            admin.call(proposal, 200, schedule, 0)
+            tech.call(proposal, 403, schedule, 1)
+            own = tech.call(api + "/dispatch/working-time")
+            check(own["revision"] == 1 and own["schedule"]["hours"] == schedule["hours"], "Technician cannot read own working hours")
+            recipient.call(proposal, 403)
+            tech.call(f"/tenants/demo/dispatch/working-time/{technician}", 403)
+            revision = admin.call(path)["revision"]
+            for start, finish, reason in (("09:45", "10:00", "absence"), ("08:00", "08:30", "outside_hours")):
+                date_text = f"{planned:%Y-%m-%d}"
+                slot = f"start={date_text}T{start}&end={date_text}T{finish}"
+                rows = admin.call(api + f"/dispatch/availability?{slot}&requestId={source}&technicianId={technician}")["items"]
+                check(len(rows) == 1 and rows[0]["id"] == technician and rows[0]["unavailable"] == reason,
+                      "Proposed assignment did not report the expected working-time conflict")
+                admin.call(path + "/commands", 409, {"action": "assign", "technicianId": technician,
+                           "startsAtLocal": f"{date_text}T{start}", "endsAtLocal": f"{date_text}T{finish}"}, revision)
+                check(admin.call(path)["state"] == "triage", "Rejected assignment changed the request")
         availability = api + f"/dispatch/availability?start={planned:%Y-%m-%dT%H:%M}&end={end:%Y-%m-%dT%H:%M}"
         check(any(row["id"] == technician and not row["booked"] for row in admin.call(availability)["items"]),
               "Assigned technician was not available at the proposed appointment")
@@ -175,8 +200,11 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
         check(admin.call(path)["priority"] == "urgent" and recipient.call(path)["priority"] is None,
               "Dispatch priority was not scoped to the Company")
         tech.call(api + "/requests?view=staff&queue=priority", 403)
-        action(admin, {"action": "schedule", "startsAtLocal": planned.strftime("%Y-%m-%dT%H:%M"),
-                       "endsAtLocal": end.strftime("%Y-%m-%dT%H:%M"), "note": "Synthetic appointment"})
+        booking = {"action": "schedule", "startsAtLocal": planned.strftime("%Y-%m-%dT%H:%M"),
+                   "endsAtLocal": end.strftime("%Y-%m-%dT%H:%M"), "note": "Synthetic appointment"}
+        if working_time:
+            booking.update(action="assign", technicianId=technician)
+        action(admin, booking)
         check(any(row["id"] == technician and row["booked"] for row in admin.call(availability)["items"]),
               "Booked appointment did not affect availability")
         if slot_review:
@@ -191,12 +219,21 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
         action(recipient, {"action": "confirm_appointment"})
         confirmed = recipient.call(path)["appointment"]
         check(confirmed["customerConfirmedAt"], "Customer confirmation was not recorded")
+        if working_time:
+            incompatible = dict(schedule, hours=[])
+            admin.call(proposal, 409, incompatible, 1)
+            admin.call(path + "/commands", 409, {"action": "schedule", "moveAppointment": True,
+                       "startsAtLocal": f"{planned:%Y-%m-%d}T10:00"}, admin.call(path)["revision"])
+            check(recipient.call(path)["appointment"]["customerConfirmedAt"] == confirmed["customerConfirmedAt"],
+                  "Rejected reschedule discarded the confirmed appointment")
         moved = planned + timedelta(hours=1)
         action(admin, {"action": "schedule", "moveAppointment": True, "startsAtLocal": moved.strftime("%Y-%m-%dT%H:%M")})
         rescheduled = recipient.call(path)["appointment"]
         check(rescheduled["customerConfirmedAt"] is None and rescheduled["startsAt"] != confirmed["startsAt"] and
               rescheduled["customerNote"] == confirmed["customerNote"], "Rescheduling did not reset the customer confirmation")
         action(recipient, {"action": "confirm_appointment"})
+        if working_time:
+            print("LIVE_WORKING_AVAILABILITY=verified", flush=True)
         action(tech, {"action": "arrival", "arrivalStatus": "arrived"})
         check(recipient.call(path)["appointment"]["arrivalStatus"] == "arrived", "Customer could not see technician arrival")
         action(tech, {"action": "start"})
@@ -435,6 +472,7 @@ def main():
     parser.add_argument("--service-journey", action="store_true")
     parser.add_argument("--assigned-slot-review", action="store_true")
     parser.add_argument("--work-evidence", action="store_true")
+    parser.add_argument("--working-time", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
@@ -442,6 +480,8 @@ def main():
         parser.error("--assigned-slot-review requires --service-journey")
     if args.work_evidence and not args.service_journey:
         parser.error("--work-evidence requires --service-journey")
+    if args.working_time and not args.service_journey:
+        parser.error("--working-time requires --service-journey")
     check(re.fullmatch(r"[a-f0-9]{40}", args.revision), "An exact application revision is required")
     check(os.geteuid() == 0, "Host-local execution required")
     verify_host(args.revision)
@@ -520,7 +560,7 @@ def main():
             unrelated, _ = customer("unrelated")
             path = verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
                                       args.document_queues, args.asset_passport, args.service_journey,
-                                      args.assigned_slot_review, args.work_evidence)
+                                      args.assigned_slot_review, args.work_evidence, args.working_time)
             if args.assigned_slot_review:
                 verify_company_lifecycle(owner, admin, recipient, company, api, slug, path)
         print("HOSTED_INSPECTION=passed", flush=True)

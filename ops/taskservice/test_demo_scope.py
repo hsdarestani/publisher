@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 source = Path(__file__).with_name("host-release.sh").read_text()
@@ -59,3 +60,19 @@ curl() { printf '%s' "$DEMO_SESSION"; }
         self.assertEqual([line.split()[0] for line in failed.stdout.splitlines()],
                          ["CAPACITY_BLOCKER=host_memory", "CAPACITY_BLOCKER=taskservice_slice_memory",
                           "CAPACITY_BLOCKER=database_disk"])
+
+    def test_capacity_breakdown_reports_numeric_memory_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "memory.current").write_text("1500\n")
+            (path / "memory.stat").write_text("anon 900\nfile 300\nshmem 100\nother 35\n")
+            (path / "memory.events").write_text("high 30\noom 0\noom_kill 0\n")
+            (path / "memory.pressure").write_text("full avg10=0.16 avg60=0.04 avg300=0.01 total=900\n")
+            result = subprocess.run(["bash", "-eu", "-c", capacity + 'memory_breakdown "$@"', "--", "scanner", directory],
+                                    text=True, capture_output=True, check=True)
+        self.assertIn("CAPACITY_MEMORY scope=scanner memory.current=1500", result.stdout)
+        self.assertIn("CAPACITY_MEMORY scope=scanner anon=900", result.stdout)
+        self.assertIn("CAPACITY_MEMORY scope=scanner file=300", result.stdout)
+        self.assertIn("CAPACITY_MEMORY scope=scanner event_oom_kill=0", result.stdout)
+        self.assertIn("CAPACITY_MEMORY scope=scanner pressure_full avg10=0.16", result.stdout)
+        self.assertNotIn("other=", result.stdout)

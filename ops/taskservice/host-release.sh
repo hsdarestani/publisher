@@ -156,6 +156,25 @@ release_capacity() {
   fi
   return "$failed"
 }
+memory_breakdown() {
+  local subject=$1 cg=$2 metric
+  for metric in memory.current memory.max memory.high; do
+    if [[ -r $cg/$metric ]]; then printf 'CAPACITY_MEMORY scope=%s %s=%s\n' "$subject" "$metric" "$(cat "$cg/$metric")"; fi
+  done
+  if [[ -r $cg/memory.stat ]]; then
+    awk -v scope="$subject" '$1 ~ /^(anon|file|shmem|kernel|slab_reclaimable|inactive_file)$/ {
+      printf "CAPACITY_MEMORY scope=%s %s=%s\n", scope, $1, $2
+    }' "$cg/memory.stat"
+  fi
+  if [[ -r $cg/memory.events ]]; then
+    awk -v scope="$subject" '$1 ~ /^(high|max|oom|oom_kill)$/ {
+      printf "CAPACITY_MEMORY scope=%s event_%s=%s\n", scope, $1, $2
+    }' "$cg/memory.events"
+  fi
+  if [[ -r $cg/memory.pressure ]]; then
+    awk -v scope="$subject" '{printf "CAPACITY_MEMORY scope=%s pressure_%s %s %s %s\n", scope, $1, $2, $3, $4}' "$cg/memory.pressure"
+  fi
+}
 check_capacity() {
   local bytes headroom group limit current mem free_db free_image dbpath
   bytes=$(sql taskservice -c "SELECT pg_database_size(current_database())")
@@ -171,6 +190,17 @@ check_capacity() {
   free_db=$(df -PB1 "$dbpath" | awk 'NR==2 {print $4}')
   free_image=$(df -PB1 "$(docker info --format '{{.DockerRootDir}}')" | awk 'NR==2 {print $4}')
   printf 'HOST_AVAILABLE_BYTES=%s SLICE_HEADROOM_BYTES=%s DB_BYTES=%s DB_DISK_AVAILABLE_BYTES=%s IMAGE_DISK_AVAILABLE_BYTES=%s\n' "$mem" "$headroom" "$bytes" "$free_db" "$free_image"
+  if ((headroom <= 256*1024*1024)); then
+    memory_breakdown slice "/sys/fs/cgroup$group" || true
+    local service pid child
+    for service in db scanner api worker; do
+      pid=$(docker inspect -f '{{.State.Pid}}' "$(compose ps -q "$service")") || continue
+      [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/cgroup ]] || continue
+      child=$(awk -F: '$1=="0" {print $3}' "/proc/$pid/cgroup") || continue
+      [[ $child == "$group/"* ]] || continue
+      memory_breakdown "$service" "/sys/fs/cgroup$child" || true
+    done
+  fi
   if [[ $backup_scope == demo_local && $phase != checkpoint ]]; then
     # Recover reclaimable cache only; never raise the hard cap or evict other services.
     local filecache

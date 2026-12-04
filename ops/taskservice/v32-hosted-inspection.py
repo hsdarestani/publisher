@@ -129,7 +129,7 @@ def provision_staff(slug, role, name):
 
 
 def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
-                       document_queues=False, asset_passport=False, service_journey=False, slot_review=False):
+                       document_queues=False, asset_passport=False, service_journey=False, slot_review=False, work_evidence=False):
     today = datetime.now(ZoneInfo("Europe/Berlin")).date()
     def request(title, with_photo=False):
         body = {"title": title, "description": "Hosted synthetic inspection fixture", "email": email}
@@ -207,6 +207,24 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
         photo = path + "/photos/" + photos[0]["id"]
         check(tech.call(photo, binary=True) == b64decode(FIXTURE_PHOTO), "Technician evidence photo bytes changed")
         unrelated.call(photo, 404)
+        if work_evidence:
+            attachments = path + "/work-photos"
+            original = {"mime": "image/png", "content": FIXTURE_PHOTO}
+            recipient.call(attachments, 404, original)
+            admin.call(attachments, 403, original)
+            work_photo = tech.call(attachments, 201, original)["id"]
+            wait_for(lambda: any(item["id"] == work_photo and item["scanStatus"] == "clean"
+                                 for item in admin.call(attachments)["items"]), "Private work evidence did not reach clean state")
+            work_file = path + "/photos/" + work_photo
+            check(tech.call(work_file, binary=True) == b64decode(FIXTURE_PHOTO) == admin.call(work_file, binary=True),
+                  "Technician and Company could not read the exact scanned work evidence")
+            recipient.call(attachments, 404)
+            recipient.call(work_file, 404)
+            unrelated.call(work_file, 404)
+            check([item["id"] for item in recipient.call(path)["photos"]] == [photos[0]["id"]],
+                  "Work evidence appeared in the customer's attachment list")
+            tech.call(work_file.replace(f"/tenants/{slug}/", "/tenants/demo/"), 404)
+            print("LIVE_PRIVATE_WORK_EVIDENCE=verified", flush=True)
         room = api + "/rooms/customer?requestId=" + source
         message = admin.call(room, 201, {"body": "Synthetic appointment and work confirmed"})
         check(any(item["sequence"] == message["sequence"] for item in recipient.call(room)["items"]),
@@ -416,11 +434,14 @@ def main():
     parser.add_argument("--asset-passport", action="store_true")
     parser.add_argument("--service-journey", action="store_true")
     parser.add_argument("--assigned-slot-review", action="store_true")
+    parser.add_argument("--work-evidence", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
     if args.assigned_slot_review and not args.service_journey:
         parser.error("--assigned-slot-review requires --service-journey")
+    if args.work_evidence and not args.service_journey:
+        parser.error("--work-evidence requires --service-journey")
     check(re.fullmatch(r"[a-f0-9]{40}", args.revision), "An exact application revision is required")
     check(os.geteuid() == 0, "Host-local execution required")
     verify_host(args.revision)
@@ -443,6 +464,23 @@ def main():
         owner.call(company + "/commands", 200, {"action": "features", "features": [
             {"key": "assets.register", "state": "enabled"}, {"key": "electrical.inspections", "state": "enabled"},
         ]}, 1)
+        if args.work_evidence:
+            public = Session()
+            shared_catalog = {row["id"] for row in public.call("/tenants/demo/catalog")}
+            original_catalog = {row["id"] for row in public.call(api + "/catalog")}
+            check("lighting" in original_catalog, "Fresh synthetic catalog lacks the selected service")
+            revision = owner.call(company + "/features")["revision"]
+            saved = owner.call(company + "/commands", 200, {"action": "feature",
+                               "feature": {"key": "service.lighting", "state": "disabled"}}, revision)
+            catalog = {row["id"] for row in public.call(api + "/catalog")}
+            check(catalog == original_catalog - {"lighting"}, "Company service choice did not reach the catalog")
+            check({row["id"] for row in public.call("/tenants/demo/catalog")} == shared_catalog,
+                  "Company service choice changed another catalog")
+            owner.call(company + "/commands", 200, {"action": "feature",
+                       "feature": {"key": "service.lighting", "state": "enabled"}}, saved["revision"])
+            check({row["id"] for row in public.call(api + "/catalog")} == original_catalog,
+                  "Re-enabling the company service did not restore its catalog")
+            print("LIVE_COMPANY_CATALOG_SCOPE=verified", flush=True)
         if args.assigned_slot_review:
             revision = owner.call(company + "/features")["revision"]
             owner.call(company + "/commands", 200, {"action": "form", "form": {"service": "inspection", "form": {
@@ -481,7 +519,8 @@ def main():
             recipient, email = customer("recipient")
             unrelated, _ = customer("unrelated")
             path = verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
-                                      args.document_queues, args.asset_passport, args.service_journey, args.assigned_slot_review)
+                                      args.document_queues, args.asset_passport, args.service_journey,
+                                      args.assigned_slot_review, args.work_evidence)
             if args.assigned_slot_review:
                 verify_company_lifecycle(owner, admin, recipient, company, api, slug, path)
         print("HOSTED_INSPECTION=passed", flush=True)

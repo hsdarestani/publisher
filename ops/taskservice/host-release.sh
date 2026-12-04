@@ -139,6 +139,23 @@ service_health() {
     die 'READINESS_GATE: unhealthy baseline'
   fi
 }
+release_capacity() {
+  local host_available=$1 slice_available=$2 disk_available=$3 db_bytes=$4 failed=0
+  local memory_floor=$((256*1024*1024)) disk_floor=$((3*db_bytes+256*1024*1024))
+  if ((host_available <= memory_floor)); then
+    printf 'CAPACITY_BLOCKER=host_memory available=%s must_exceed=%s\n' "$host_available" "$memory_floor"
+    failed=1
+  fi
+  if ((slice_available <= memory_floor)); then
+    printf 'CAPACITY_BLOCKER=taskservice_slice_memory available=%s must_exceed=%s\n' "$slice_available" "$memory_floor"
+    failed=1
+  fi
+  if ((disk_available <= disk_floor)); then
+    printf 'CAPACITY_BLOCKER=database_disk available=%s must_exceed=%s\n' "$disk_available" "$disk_floor"
+    failed=1
+  fi
+  return "$failed"
+}
 check_capacity() {
   local bytes headroom group limit current mem free_db free_image dbpath
   bytes=$(sql taskservice -c "SELECT pg_database_size(current_database())")
@@ -185,7 +202,7 @@ check_capacity() {
     return
   fi
   # The release also starts a 256 MiB migration container.
-  ((free_db > 3 * bytes + 256 * 1024 * 1024 && mem > 256 * 1024 * 1024 && headroom > 256 * 1024 * 1024)) ||
+  release_capacity "$mem" "$headroom" "$free_db" "$bytes" ||
     die 'CAPACITY_GATE: insufficient current restore or migration headroom'
 }
 backup_and_restore() (

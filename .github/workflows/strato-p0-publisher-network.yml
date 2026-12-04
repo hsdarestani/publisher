@@ -1,0 +1,47 @@
+name: STRATO P0 network check from Publisher
+on:
+  push:
+    branches: [ops/strato-p0-network-20261204]
+    paths: ['.github/workflows/strato-p0-publisher-network.yml']
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 4
+    steps:
+      - name: Test Esthetic origin connectivity from the existing Publisher VPS
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KEY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          SSH_HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$SSH_PRIVATE_KEY"
+          port="${SSH_PORT:-22}"
+          umask 077
+          key="$RUNNER_TEMP/publisher-origin-probe-key"
+          known="$RUNNER_TEMP/publisher-origin-probe-known-hosts"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$key"
+          ssh-keyscan -T 8 -p "$port" -H "$HOST" > "$known" 2>/dev/null
+          test -s "$known"
+          if [[ -n "$SSH_HOST_FINGERPRINT" ]]; then
+            ssh-keygen -lf "$known" | grep -F -- "$SSH_HOST_FINGERPRINT" >/dev/null
+          fi
+          if [[ -n "$SSH_KEY_PASSPHRASE" ]]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            askpass="$RUNNER_TEMP/publisher-origin-probe-askpass"
+            printf '%s\n' '#!/bin/sh' 'printf "%s" "$SSH_KEY_PASSPHRASE"' > "$askpass"
+            chmod 700 "$askpass"
+            DISPLAY=:0 SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$key" </dev/null
+          fi
+          ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=9 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -p "$port" root@"$HOST" 'bash -s' <<'REMOTE'
+          echo 'Publisher VPS SSH reached'
+          (timeout 8 bash -c 'exec 3<>/dev/tcp/217.154.224.53/22; read -r line <&3; [[ $line == SSH-* ]]' 2>/dev/null; echo "Esthetic SSH banner probe exit=$?") &
+          (timeout 8 bash -c 'exec 3<>/dev/tcp/217.154.224.53/443' 2>/dev/null; echo "Esthetic HTTPS connection probe exit=$?") &
+          (code=$(curl -sS -o /dev/null --connect-timeout 8 --max-time 25 -w '%{http_code}' https://bedifferent.smarbiz.sbs/api/ready) || true
+           case "$code" in 522) echo 'BE DIFFERENT Cloudflare origin connection timeout';; 523) echo 'BE DIFFERENT Cloudflare origin unreachable';; 524) echo 'BE DIFFERENT Cloudflare origin response timeout';; *) echo "BE DIFFERENT readiness HTTP $code";; esac) &
+          wait
+          REMOTE

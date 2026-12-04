@@ -464,6 +464,39 @@ def wait_for(predicate, label):
     raise RuntimeError(label)
 
 
+def verify_company_room(owner, company, api, admin, tech, recipient):
+    room = api + "/rooms/company"
+    fixture_message = "Synthetic company dispatch handover"
+
+    def set_policy(change):
+        revision = owner.call(company + "/features")["revision"]
+        owner.call(company + "/commands", 200, change, revision)
+
+    def feature(state):
+        set_policy({"action": "feature", "feature": {"key": "conversations.company", "state": state}})
+
+    def role(state):
+        set_policy({"action": "scoped_feature", "scopedFeature": {
+            "scope": "role", "role": "technician", "key": "conversations.company", "state": state}})
+
+    check(tech.call(api)["companyRoomAvailable"], "New tenant should allow the existing chat by default")
+    receipt = admin.call(room, 201, {"body": fixture_message})
+    recipient.call(room, 404)
+    tech.call("/tenants/demo/rooms/company", 404)
+    role("disabled")
+    check(not tech.call(api)["companyRoomAvailable"], "Technician room policy not reflected in the workspace")
+    tech.call(room, 404)
+    tech.call(room, 404, {"body": "This message must not be stored"})
+    check(admin.call(room)["items"][0]["sequence"] == receipt["sequence"], "Role denial removed the admin room")
+    feature("disabled")
+    admin.call(room, 404)
+    role("default")
+    tech.call(room, 404)
+    feature("default")
+    check([item["body"] for item in tech.call(room)["items"]] == [fixture_message], "Restored room lost durable history")
+    print("LIVE_COMPANY_ROOM_POLICY=verified", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default=REVISION)
@@ -473,6 +506,7 @@ def main():
     parser.add_argument("--assigned-slot-review", action="store_true")
     parser.add_argument("--work-evidence", action="store_true")
     parser.add_argument("--working-time", action="store_true")
+    parser.add_argument("--company-room-policy", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
@@ -558,6 +592,8 @@ def main():
 
             recipient, email = customer("recipient")
             unrelated, _ = customer("unrelated")
+            if args.company_room_policy:
+                verify_company_room(owner, company, api, admin, tech, recipient)
             path = verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
                                       args.document_queues, args.asset_passport, args.service_journey,
                                       args.assigned_slot_review, args.work_evidence, args.working_time)

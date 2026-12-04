@@ -268,7 +268,7 @@ BEGIN
  FOR relation IN SELECT unnest(ARRAY[
    'ts.requests'::regclass, 'ts.outbox'::regclass,
    to_regclass('ts.inspection_publications'), to_regclass('ts.push_subscriptions'),
-   to_regclass('ts.company_logos')
+   to_regclass('ts.company_logos'), to_regclass('ts.working_availability')
  ]) LOOP
    CONTINUE WHEN relation IS NULL;
    IF (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid=relation) IS NOT TRUE THEN
@@ -283,7 +283,7 @@ DECLARE exposed boolean;
 BEGIN
  FOR relation IN SELECT unnest(ARRAY[
    'ts.requests'::regclass, to_regclass('ts.inspection_publications'),
-   to_regclass('ts.push_subscriptions'), to_regclass('ts.company_logos')
+   to_regclass('ts.push_subscriptions'), to_regclass('ts.company_logos'), to_regclass('ts.working_availability')
  ]) LOOP
    CONTINUE WHEN relation IS NULL;
    EXECUTE format('SELECT EXISTS (SELECT FROM %s)', relation) INTO exposed;

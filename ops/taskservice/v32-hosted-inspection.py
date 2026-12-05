@@ -520,6 +520,7 @@ def main():
     parser.add_argument("--working-time", action="store_true")
     parser.add_argument("--company-room-policy", action="store_true")
     parser.add_argument("--mail-recovery", action="store_true")
+    parser.add_argument("--domain-registry-hold", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
@@ -585,6 +586,11 @@ def main():
             admin = login(Session(True), provision_staff(slug, "admin", "admin"))
             tech = login(Session(True), provision_staff(slug, "technician", "technician"))
             reviewer = login(Session(True), provision_staff(slug, "dispatcher", "reviewer"))
+            if args.domain_registry_hold:
+                check(owner.call(company + "/domains") == {"available": False}, "The public demo must hold domain registration")
+                admin.call(company + "/domains", 403)
+                owner.call(company + "/domains", 404, {"action": "reserve", "hostname": "qa.example.test"}, 0)
+                print("LIVE_DOMAIN_REGISTRY_HELD=verified", flush=True)
             staff = {member["name"]: member for member in admin.call(api + "/team")["members"]}
             grants = {"admin": ["report.publish"], "reviewer": ["report.approve"]}
             if args.document_queues:

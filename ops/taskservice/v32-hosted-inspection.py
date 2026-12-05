@@ -130,7 +130,7 @@ def provision_staff(slug, role, name):
 
 def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
                        document_queues=False, asset_passport=False, service_journey=False, slot_review=False, work_evidence=False,
-                       working_time=False):
+                       working_time=False, customer_contact=False):
     today = datetime.now(ZoneInfo("Europe/Berlin")).date()
     def request(title, with_photo=False, assign=True):
         body = {"title": title, "description": "Hosted synthetic inspection fixture", "email": email}
@@ -148,6 +148,16 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
                 body["answers"] = {"entry": "Synthetic access instructions"}
         result = recipient.call(api + "/requests", 201, body)
         path = api + "/requests/" + result["id"]
+        if customer_contact and with_photo:
+            revision = recipient.call(path)["revision"]
+            correction = {"phone": "0000000001"}
+            endpoint = path + "/contact-correction"
+            unrelated.call(endpoint, 404, correction, revision)
+            admin.call(endpoint, 403, correction, revision)
+            recipient.call(endpoint, 200, correction, revision)
+            staff_view = admin.call(path)
+            check(staff_view["contactPhone"] == correction["phone"] and staff_view["state"] == "verified",
+                  "Corrected contact was missing or changed workflow state")
         steps = [{"action": "triage"}]
         if assign:
             steps.append({"action": "assign", "technicianId": staff["technician"]["id"]})
@@ -205,6 +215,12 @@ def verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, 
         if working_time:
             booking.update(action="assign", technicianId=technician)
         action(admin, booking)
+        if customer_contact:
+            current = recipient.call(path)
+            check(not current["canCorrectContact"], "Customer correction remains writable after scheduling")
+            recipient.call(path + "/contact-correction", 409, {"phone": "0000000002"}, current["revision"])
+            check(admin.call(path)["contactPhone"] == "0000000001", "Rejected correction changed stored contact")
+            print("LIVE_CUSTOMER_CONTACT_CORRECTION=verified", flush=True)
         check(any(row["id"] == technician and row["booked"] for row in admin.call(availability)["items"]),
               "Booked appointment did not affect availability")
         if slot_review:
@@ -560,6 +576,7 @@ def main():
     parser.add_argument("--outbound-delivery-hold", action="store_true")
     parser.add_argument("--customer-export", action="store_true")
     parser.add_argument("--outbound-recovery-hold", action="store_true")
+    parser.add_argument("--customer-contact", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
@@ -662,7 +679,7 @@ def main():
                 verify_outbound_hold(api, admin, tech, recipient)
             path = verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
                                       args.document_queues, args.asset_passport, args.service_journey,
-                                      args.assigned_slot_review, args.work_evidence, args.working_time)
+                                      args.assigned_slot_review, args.work_evidence, args.working_time, args.customer_contact)
             if args.outbound_delivery_hold:
                 verify_outbound_hold(api, admin, tech, recipient)
                 print("LIVE_OUTBOUND_DELIVERY_HELD=verified", flush=True)

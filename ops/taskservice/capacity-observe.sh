@@ -21,8 +21,17 @@ scope_metrics() {
   done
 }
 
+application_revision() {
+  local id=$1 image revision
+  image=$(timeout 8 docker inspect -f '{{.Image}}' "$id")
+  [[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+  revision=$(timeout 8 docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+  [[ $revision =~ ^[a-f0-9]{40}$ ]] || return 1
+  printf '%s' "$revision"
+}
+
 observe() {
-  local group=/taskservice.slice root=/sys/fs/cgroup svc id pid child
+  local group=/taskservice.slice root=/sys/fs/cgroup svc id pid child revision api_revision='' worker_revision=''
   [[ $(systemctl show taskservice.slice -p ControlGroup --value) == "$group" ]]
   awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {printf "HOST %s %s KiB\n",$1,$2}' /proc/meminfo
   for svc in memory io; do
@@ -38,7 +47,13 @@ observe() {
     [[ $child == "$group/"* ]]
     scope_metrics "$svc" "$root$child"
     timeout 8 docker inspect -f "SERVICE=$svc HEALTH={{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}} RESTARTS={{.RestartCount}} OOM_KILLED={{.State.OOMKilled}}" "$id"
+    if [[ $svc == api || $svc == worker ]]; then
+      revision=$(application_revision "$id")
+      printf 'APPLICATION_REVISION service=%s revision=%s\n' "$svc" "$revision"
+      if [[ $svc == api ]]; then api_revision=$revision; else worker_revision=$revision; fi
+    fi
   done
+  [[ -n $api_revision && $api_revision == "$worker_revision" ]]
 
   local db_id db_path image_path
   db_id=$(timeout 8 docker ps -q --filter label=com.docker.compose.project=taskservice --filter label=com.docker.compose.service=db)
@@ -49,6 +64,7 @@ observe() {
   # Never read individual customer records. Count only known isolated acceptance fixtures.
   timeout 12 docker exec -i -e 'PGOPTIONS=-c statement_timeout=5000 -c default_transaction_read_only=on' "$db_id" psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d taskservice <<'SQL'
 SELECT 'DATABASE size_bytes=' || pg_database_size(current_database());
+SELECT 'DATABASE latest_migration=' || max("MigrationId") FROM public."__EFMigrationsHistory";
 SELECT 'FIXTURES qa_inspection_total=' || count(*) || ' active=' || count(*) FILTER (WHERE active)
 FROM ts.tenants WHERE slug ~ '^qa-inspection-[a-f0-9]{10}$';
 SELECT 'FIXTURES qa_inspection_requests=' || count(*) FROM ts.requests r

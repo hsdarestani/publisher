@@ -1,11 +1,28 @@
 """Exercise the isolated capacity metrics reader without accessing a remote host."""
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import unittest
 
 
 class CapacityObservation(unittest.TestCase):
+    def test_application_revision_only_accepts_exact_image_label(self):
+        script = Path(__file__).with_name('capacity-observe.sh')
+        command = '''source "$1"
+timeout() { shift; "$@"; }
+# Override Docker with a deterministic label reader for the test.
+docker() {
+    if [[ $1 == inspect ]]; then printf 'sha256:%064d' 0
+    else printf '%s' "$OBSERVED_REVISION"; fi
+}
+application_revision fixture'''
+        for revision, expected in [('a'*40, 0), ('unlabelled', 1), ('a'*39, 1)]:
+            result = subprocess.run(['bash','-eu','-c',command,'--',str(script)],
+                                    env={**os.environ,'OBSERVED_REVISION':revision},capture_output=True,text=True)
+            self.assertEqual(expected, result.returncode)
+            if expected == 0: self.assertEqual(revision,result.stdout)
+
     def test_numeric_snapshot_without_writes_or_unknown_fields(self):
         script = Path(__file__).with_name('capacity-observe.sh')
         with tempfile.TemporaryDirectory() as directory:

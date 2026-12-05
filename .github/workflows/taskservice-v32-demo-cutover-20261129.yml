@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '36'
-          SOURCE_VALIDATED_SHA: '99331015278be71e654b9c2735b890a7b0478545'
+          SOURCE_PR: '38'
+          SOURCE_VALIDATED_SHA: 'db130acb0a67dbd89d22c2809f02e0f25a4552b6'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -242,6 +242,32 @@ jobs:
                 flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v32-hosted-inspection.py" --document-queues --asset-passport --service-journey --assigned-slot-review --work-evidence --working-time --company-room-policy --mail-recovery --revision '"$REVISION"'
               '
           }
+          verify_canonical_entry() {
+            python3 -I - <<'PYCODE'
+          import json
+          import runpy
+          from urllib.error import HTTPError
+          from urllib.parse import parse_qs, urlencode, urlsplit
+          from urllib.request import build_opener, Request
+
+          smoke = runpy.run_path("ops/taskservice/v32-authenticated-smoke.py")
+          origin = smoke["ORIGIN"]
+          client = build_opener(smoke["StopRedirect"]())
+          headers = {"User-Agent": "curl/8.0.1", "Accept": "application/json"}
+          with client.open(Request(origin + "/api/v1/session", headers=headers), timeout=15) as result:
+              state = json.load(result)
+          assert state.get("canonicalTenantUrl", "missing") is None and state["csrfToken"] and not state["signedIn"]
+          query = urlencode({"returnTo": "/unternehmen/demo/konto"})
+          try:
+              with client.open(Request(origin + "/api/v1/login?" + query, headers=headers), timeout=15):
+                  raise RuntimeError("The canonical sign-in entry did not redirect")
+          except HTTPError as error:
+              target = urlsplit(error.headers["Location"])
+              assert error.code == 302 and not target.netloc and target.path == "/anmelden"
+              assert parse_qs(target.query) == {"returnTo": ["/unternehmen/demo/konto"]}
+          print("LIVE_CANONICAL_AUTH_ENTRY=verified", flush=True)
+          PYCODE
+          }
           # Browser verification waits for the selected responsive hero source.
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
              ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
@@ -250,6 +276,7 @@ jobs:
              ! verify_staff ||
              ! verify_logo ||
              ! verify_contract ||
+             ! verify_canonical_entry ||
              ! verify_document_queues; then
             host_release rollback "$REVISION" "$BACKUP_SCOPE"
             exit 1

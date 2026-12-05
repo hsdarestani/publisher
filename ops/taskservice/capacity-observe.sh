@@ -54,6 +54,7 @@ FROM ts.tenants WHERE slug ~ '^qa-inspection-[a-f0-9]{10}$';
 SELECT 'FIXTURES qa_inspection_requests=' || count(*) FROM ts.requests r
 JOIN ts.tenants t ON t.id = r.tenant_id WHERE t.slug ~ '^qa-inspection-[a-f0-9]{10}$';
 SQL
+  echo 'OBSERVATION=complete'
 }
 
 if [[ ${BASH_SOURCE[0]:-$0} == "$0" ]]; then observe; fi

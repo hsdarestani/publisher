@@ -1,0 +1,44 @@
+name: TaskService read-only capacity observation
+on:
+  pull_request:
+    paths: ['.github/workflows/taskservice-capacity-observation.yml', 'ops/taskservice/capacity-observe.sh', 'ops/taskservice/test_capacity_observe.py']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-capacity-observation.yml', 'ops/taskservice/capacity-observe.sh', 'ops/taskservice/test_capacity_observe.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n ops/taskservice/capacity-observe.sh
+          python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
+  observe:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: taskservice-platform-gate-recovery
+      cancel-in-progress: false
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Collect aggregate host, service and synthetic fixture measurements
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec timeout 75 bash -euc "$script"' < ops/taskservice/capacity-observe.sh

@@ -268,13 +268,44 @@ BEGIN
  FOR relation IN SELECT unnest(ARRAY[
    'ts.requests'::regclass, 'ts.outbox'::regclass,
    to_regclass('ts.inspection_publications'), to_regclass('ts.push_subscriptions'),
-   to_regclass('ts.company_logos'), to_regclass('ts.working_availability')
+   to_regclass('ts.company_logos'), to_regclass('ts.working_availability'),
+   to_regclass('ts.tenant_domain_claims')
  ]) LOOP
    CONTINUE WHEN relation IS NULL;
    IF (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid=relation) IS NOT TRUE THEN
      RAISE EXCEPTION 'Restored tenant isolation missing on %', relation;
    END IF;
  END LOOP;
+END $$;
+DO $$
+DECLARE sample record;
+DECLARE sampled bigint;
+DECLARE mismatched bigint;
+DECLARE total bigint := 0;
+BEGIN
+ FOR sample IN SELECT * FROM (VALUES
+   ('service reports', 'ts.report_files', '
+     SELECT checksum, content FROM ts.report_files ORDER BY tenant_id, request_id, version LIMIT 8'),
+   ('invoice originals', 'ts.invoice_files', '
+     SELECT v.checksum, f.content FROM ts.invoice_files f
+     JOIN ts.invoice_versions v USING (tenant_id, invoice_id, version)
+     ORDER BY f.tenant_id, f.invoice_id, f.version LIMIT 8'),
+   ('request photos', 'ts.request_photo_files', '
+     SELECT p.checksum, f.content FROM ts.request_photo_files f
+     JOIN ts.request_photos p USING (tenant_id, request_id, id)
+     ORDER BY f.tenant_id, f.request_id, f.id LIMIT 8'),
+   ('inspection protocols', 'ts.inspection_protocol_files', '
+     SELECT checksum, content FROM ts.inspection_protocol_files ORDER BY tenant_id, request_id, revision LIMIT 8'),
+   ('customer inspection files', 'ts.inspection_customer_files', '
+     SELECT checksum, content FROM ts.inspection_customer_files ORDER BY tenant_id, request_id, revision LIMIT 8')
+ ) AS sources(kind, relation, query) LOOP
+   CONTINUE WHEN to_regclass(sample.relation) IS NULL;
+   EXECUTE 'SELECT count(*), count(*) FILTER (WHERE checksum IS DISTINCT FROM sha256(content)) FROM (' || sample.query || ') sample'
+     INTO sampled, mismatched;
+   IF mismatched <> 0 THEN RAISE EXCEPTION 'Restored private file checksum mismatch for %', sample.kind; END IF;
+   total := total + sampled;
+ END LOOP;
+ RAISE NOTICE 'PRIVATE_FILE_RESTORE_SAMPLES=%', total;
 END $$;
 SET ROLE taskservice_api;
 DO $$
@@ -289,6 +320,11 @@ BEGIN
    EXECUTE format('SELECT EXISTS (SELECT FROM %s)', relation) INTO exposed;
    IF exposed THEN RAISE EXCEPTION 'Unscoped restored data exposed on %', relation; END IF;
  END LOOP;
+ IF to_regclass('ts.tenant_domain_claims') IS NOT NULL THEN
+   IF EXISTS (SELECT hostname FROM ts.tenant_domain_claims) THEN
+     RAISE EXCEPTION 'Unscoped restored domain claims exposed';
+   END IF;
+ END IF;
 END $$;
 RESET ROLE;
 SET ROLE taskservice_worker;

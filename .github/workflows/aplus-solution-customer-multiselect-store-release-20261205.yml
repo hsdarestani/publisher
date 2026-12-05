@@ -1,0 +1,337 @@
+name: A+ Solution customer multi-select store release 2026-12-05
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/aplus-solution-customer-multiselect-store-release-20261205.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: aplus-solution-current-store-submission
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 155
+    env:
+      APLUS_SOURCE_COMMIT: 74b62e7f7ac828b63713c8a8cb583d4c9360c9c6
+    steps:
+      - name: Verify exact A+ Solution source is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Authenticated API: avoid the unauthenticated 403 GitHub rate limit.
+          status="$(gh api "repos/hsdarestani/aplussolution/compare/$APLUS_SOURCE_COMMIT...main" --jq .status)"
+          test "$status" = ahead -o "$status" = identical
+          test "$(gh api repos/hsdarestani/aplussolution/actions/runs/47554850224 --jq '[.conclusion, .head_sha] | join("/")')" = 'success/45f9ad84f73c51b5ecfcc069d21775db78f3485e'
+          test "$(gh api repos/hsdarestani/aplussolution/commits/$APLUS_SOURCE_COMMIT --jq .commit.tree.sha)" = '47b22f5492385db4207f87193eacdbc7250c65b5'
+          test "$(gh api repos/hsdarestani/aplussolution/commits/45f9ad84f73c51b5ecfcc069d21775db78f3485e --jq .commit.tree.sha)" = '47b22f5492385db4207f87193eacdbc7250c65b5'
+          test "$(gh api repos/hsdarestani/aplussolution/actions/runs/47555481129 --jq '[.conclusion, .head_sha] | join("/")')" = "success/$APLUS_SOURCE_COMMIT"
+          test "$(gh api repos/hsdarestani/aplussolution/actions/runs/47554850157 --jq .conclusion)" = success
+          curl -fsSL --max-time 15 --retry 3 https://app.aplus-solution.de/api/status/ready/ | python -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"'
+          curl -fsSL --max-time 15 --retry 3 "https://app.aplus-solution.de/?customer_release=$APLUS_SOURCE_COMMIT" >/dev/null
+          curl -fsSL --max-time 15 https://publisher.smarbiz.sbs/healthz/ >/dev/null
+
+      - name: Check live store versions and queue signed Android and iOS builds
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          port: ${{ secrets.SSH_PORT }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          envs: APLUS_SOURCE_COMMIT
+          command_timeout: 8m
+          script: |
+            set -eu
+            cd /opt/aplus-publisher
+            docker compose exec -T -e APLUS_SOURCE_COMMIT="$APLUS_SOURCE_COMMIT" web python manage.py shell <<'PY'
+            from urllib.parse import urlsplit
+            import json
+            import os
+            import subprocess
+
+            from django.db import transaction
+            from django.db.models import Max
+
+            from apps.integrations.apple_store import AppleStoreClient
+            from apps.integrations.google_play import GooglePlayClient
+            from apps.publisher.models import Build, Job, MobileApp, Release
+            from apps.publisher.tasks import enqueue_job
+            from apps.signing.models import AndroidSigningCredential, IOSProvisioningProfile
+
+            source = os.environ["APLUS_SOURCE_COMMIT"]
+            api = "https://app.aplus-solution.de/api"
+            app = MobileApp.objects.get(slug="a-plus-solution")
+            assert app.package_name == app.bundle_id == "de.aplussolution.workforce"
+            repo = urlsplit(app.repository_url)
+            assert repo.hostname == "github.com" and repo.path.removesuffix(".git").strip("/").lower() == "hsdarestani/aplussolution"
+            assert app.default_branch == "main" and app.google_account.configured and app.apple_account.configured
+            assert AndroidSigningCredential.objects.filter(app=app).exclude(certificate_sha256="").exists(), "Registered Android upload key missing"
+            assert IOSProvisioningProfile.objects.filter(app=app, distribution_credential__store_account=app.apple_account).exists(), "Existing iOS signing profile missing"
+            review = subprocess.run(
+                ["curl", "-fsS", "--max-time", "30", "-H", "Content-Type: application/json", "--data-binary", "@-", f"{api}/auth/login/"],
+                input=json.dumps({"email": app.review_username, "password": app.get_review_password()}),
+                capture_output=True, text=True, check=True,
+            )
+            login = json.loads(review.stdout)
+            assert login["user"]["role"] == "worker" and login["access"] and login["refresh"]
+            print("PRODUCTION_STORE_REVIEW_LOGIN_VERIFIED", flush=True)
+
+            apple = AppleStoreClient(app.apple_account)
+            app_id = apple.find_app(app.bundle_id)["id"]
+            def version_key(attrs):
+                parts = [int(part) for part in attrs["versionString"].split(".")]
+                return tuple((parts + [0, 0, 0])[:3])
+            def build_code(value):
+                return int(value) if str(value).isdigit() else 0
+
+            current = max([v["attributes"] for v in apple.list_versions(app_id)], key=version_key)
+            state = current.get("appStoreState") or current.get("appVersionState")
+            major, minor, patch = version_key(current)
+            editable = {"PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "DEVELOPER_REJECTED", "METADATA_REJECTED", "REJECTED", "INVALID_BINARY", "WAITING_FOR_REVIEW", "IN_REVIEW"}
+            version = current["versionString"] if state in editable else f"{major}.{minor}.{patch + 1}"
+            apple_max = max((build_code(b["attributes"].get("version")) for b in apple.list_builds(app_id)), default=0)
+            google = GooglePlayClient(app.google_account)
+            edit = google._open_edit(app.package_name)
+            try:
+                prefix = f"/applications/{google._q(app.package_name)}/edits/{edit.edit_id}"
+                tracks = google._edit_request(edit, "GET", prefix + "/tracks").get("tracks", [])
+                bundles = google._edit_request(edit, "GET", prefix + "/bundles").get("bundles", [])
+            finally:
+                google._safe_delete_edit(edit)
+            google_max = max(
+                [build_code(code) for track in tracks for rel in track.get("releases", []) for code in rel.get("versionCodes", [])]
+                + [build_code(bundle.get("versionCode")) for bundle in bundles], default=0,
+            )
+
+            notes = "Neuer Kundenfilter im Dienstplan für die Administration: mehrere Kunden gleichzeitig auswählen, gezielt suchen und die Auswahl beim Wochenwechsel beibehalten. Die Gesamtstunden passen sich dem Filter an."
+            with transaction.atomic():
+                app = MobileApp.objects.select_for_update().get(pk=app.pk)
+                cfg = dict(app.build_config or {})
+                assert cfg.get("android_command") == "bash frontend/scripts/build-publisher-android.sh"
+                assert cfg.get("ios_command") in {"bash frontend/scripts/build-publisher-ios.sh", "bash frontend/scripts/build-publisher-ios-opaque.sh"}
+                cfg["env"] = {**(cfg.get("env") or {}), "VITE_API_URL": api}
+                app.build_config = cfg
+                app.save(update_fields=["build_config", "updated_at"])
+                release = Release.objects.filter(app=app, source_commit=source).first()
+                if not release:
+                    db_max = Release.objects.filter(app=app).aggregate(number=Max("build_number"))["number"] or 0
+                    release = Release.objects.create(
+                        app=app, version_name=version, build_number=max(db_max, apple_max, google_max) + 1,
+                        source_branch="main", source_commit=source, android_track="production",
+                        android_rollout=1, ios_release_type="automatic", auto_submit=False, release_notes=notes, status="building",
+                    )
+                    app.localizations.filter(locale="de-DE").update(release_notes=notes)
+                    app.localizations.filter(locale__in=["en-GB", "en-US"]).update(
+                        release_notes="New customer filter for administrators in the schedule: search and select multiple customers, keep the selection across weeks, and view filtered scheduled hours."
+                    )
+                assert release.source_branch == "main" and release.android_track == "production"
+                for platform, runner in (("android", "linux"), ("ios", "macos")):
+                    build, _ = Build.objects.get_or_create(release=release, platform=platform, defaults={"commit_sha": source})
+                    assert build.commit_sha == source
+                    job_type = f"build_{platform}"
+                    if not Job.objects.filter(build=build, type=job_type).exists():
+                        enqueue_job(job_type, app=app, release=release, build=build, agent=True, platform=runner)
+                print(f"PUBLISHER_RELEASE={release.pk} VERSION={release.version_name} BUILD={release.build_number} APPLE_PREVIOUS_STATE={state}", flush=True)
+                print(f"PUBLISHER_APP_PATH={app.get_absolute_url()}", flush=True)
+            PY
+
+      - name: Wake Android and iOS Publisher build agents
+        uses: actions/github-script@v7
+        with:
+          script: |
+            for (const workflow_id of ['cloud-linux.yml', 'cloud-macos.yml']) {
+              await github.rest.actions.createWorkflowDispatch({owner: context.repo.owner, repo: context.repo.repo, workflow_id, ref: 'main'});
+            }
+
+      - name: Verify signed AAB and IPA before queuing store submissions
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          port: ${{ secrets.SSH_PORT }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          envs: APLUS_SOURCE_COMMIT
+          command_timeout: 74m
+          script: |
+            set -eu
+            cd /opt/aplus-publisher
+            docker compose exec -T -e APLUS_SOURCE_COMMIT="$APLUS_SOURCE_COMMIT" web python manage.py shell <<'PY'
+            from hashlib import sha256
+            from pathlib import PurePosixPath
+            import os
+            import plistlib
+            from time import monotonic, sleep
+            from zipfile import ZipFile
+
+            from cryptography.hazmat.primitives.hashes import SHA256
+            from cryptography.hazmat.primitives.serialization.pkcs7 import load_der_pkcs7_certificates
+            from django.db import close_old_connections, transaction
+
+            from apps.publisher.models import Job, Release
+            from apps.publisher.tasks import enqueue_job
+
+            source = os.environ["APLUS_SOURCE_COMMIT"]
+            release = Release.objects.get(app__slug="a-plus-solution", source_commit=source)
+            app = release.app
+            assert app.package_name == app.bundle_id == "de.aplussolution.workforce"
+            deadline = monotonic() + 4300
+            previous = None
+            while monotonic() < deadline:
+                close_old_connections()
+                builds = {b.platform: b for b in release.builds.all()}
+                state = {platform: (str(build.pk), build.status) for platform, build in builds.items()}
+                if state != previous:
+                    print("NATIVE_BUILDS", state, flush=True)
+                    previous = state
+                for platform, build in builds.items():
+                    if build.status in {"failed", "cancelled"}:
+                        failed = Job.objects.filter(build=build, type=f"build_{platform}").latest("created_at")
+                        raise RuntimeError(f"{platform} build {build.status}: {failed.error[:420]}")
+                if all(builds[platform].status == "succeeded" and builds[platform].artifact for platform in ("android", "ios")):
+                    break
+                sleep(20)
+            else:
+                raise RuntimeError("Timed out waiting for signed A+ Solution native builds")
+
+            api = b"https://app.aplus-solution.de/api"
+            for platform, build in builds.items():
+                assert build.commit_sha == source and build.artifact_size > 0 and build.artifact_checksum
+                with build.artifact.open("rb") as binary:
+                    digest = sha256()
+                    while chunk := binary.read(1048576):
+                        digest.update(chunk)
+                    assert digest.hexdigest() == build.artifact_checksum
+                    binary.seek(0)
+                    with ZipFile(binary) as archive:
+                        assert archive.testzip() is None
+                        names = archive.namelist()
+                        if platform == "android":
+                            manifest = archive.read("base/manifest/AndroidManifest.xml")
+                            assert app.package_name.encode() in manifest and release.version_name.encode() in manifest
+                            signature_names = [n for n in names if n.startswith("META-INF/") and n.endswith((".RSA", ".DSA", ".EC"))]
+                            certs = [cert for n in signature_names for cert in load_der_pkcs7_certificates(archive.read(n))]
+                            expected = app.android_signing.certificate_sha256.replace(":", "").lower()
+                            assert expected in {cert.fingerprint(SHA256()).hex() for cert in certs}, "AAB was not signed with the registered upload key"
+                            js = [n for n in names if n.startswith("base/assets/public/assets/") and n.endswith(".js")]
+                        else:
+                            plist_paths = [n for n in names if n.startswith("Payload/") and n.count("/") == 2 and n.endswith(".app/Info.plist")]
+                            plist_path, = plist_paths
+                            plist = plistlib.loads(archive.read(plist_path))
+                            assert plist["CFBundleIdentifier"] == app.bundle_id
+                            assert plist["CFBundleShortVersionString"] == release.version_name
+                            assert str(plist["CFBundleVersion"]) == str(release.build_number)
+                            root = str(PurePosixPath(plist_path).parent)
+                            assert f"{root}/_CodeSignature/CodeResources" in names
+                            js = [n for n in names if n.startswith(f"{root}/public/assets/") and n.endswith(".js")]
+                        payloads = [archive.read(name) for name in js]
+                        assert any(api in payload and b"isNativePlatform" in payload for payload in payloads)
+                        assert not any(b"staging.app.aplus-solution.de/api" in payload for payload in payloads)
+                        assert any(b"schedule-customer-option-" in payload and b"Kunden ausgew\xc3\xa4hlt" in payload and b"Anwenden" in payload for payload in payloads), "Customer multi-select is missing from native bundle"
+                print(f"NATIVE_VERIFIED {platform} ID={build.pk} SHA256={build.artifact_checksum} API={api.decode()}", flush=True)
+
+            with transaction.atomic():
+                release = Release.objects.select_for_update().get(pk=release.pk)
+                release.auto_submit = True
+                release.save(update_fields=["auto_submit", "updated_at"])
+                for platform, kind in (("android", "submit_google"), ("ios", "upload_apple")):
+                    build = builds[platform]
+                    if not Job.objects.filter(release=release, type=kind, status__in=["queued", "running", "succeeded"]).exists():
+                        job = enqueue_job(kind, app=app, release=release, build=build, agent=platform == "ios", platform="macos" if platform == "ios" else "")
+                        print(f"STORE_JOB {platform} ID={job.pk}", flush=True)
+            PY
+
+      - name: Wake macOS for App Store Connect upload
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({owner: context.repo.owner, repo: context.repo.repo, workflow_id: 'cloud-macos.yml', ref: 'main'});
+
+      - name: Verify both store submissions for the exact build
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          port: ${{ secrets.SSH_PORT }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          envs: APLUS_SOURCE_COMMIT
+          command_timeout: 74m
+          script: |
+            set -eu
+            cd /opt/aplus-publisher
+            docker compose exec -T -e APLUS_SOURCE_COMMIT="$APLUS_SOURCE_COMMIT" web python manage.py shell <<'PY'
+            import os, re, time
+            from django.db import close_old_connections
+            from apps.integrations.apple_store import AppleStoreClient
+            from apps.integrations.google_play import GooglePlayClient
+            from apps.publisher.models import Job, Release, Submission
+
+            release = Release.objects.get(app__slug="a-plus-solution", source_commit=os.environ["APLUS_SOURCE_COMMIT"])
+            kinds = ("build_android", "build_ios", "upload_apple", "submit_apple", "submit_google")
+            deadline = time.monotonic() + 4000
+            ready = {"in_review", "approved", "live"}
+            last_state = None
+            while time.monotonic() < deadline:
+                close_old_connections()
+                jobs = {kind: Job.objects.filter(release=release, type=kind).order_by("-created_at").first() for kind in kinds}
+                stores = dict(Submission.objects.filter(release=release).values_list("platform", "state"))
+                state = ([(kind, job.status, job.progress) for kind, job in jobs.items() if job], stores)
+                if state != last_state:
+                    print("PUBLISHER_STATE", state, flush=True)
+                    last_state = state
+                errors = {}
+                for kind, job in jobs.items():
+                    if job and job.status in {"failed", "cancelled"}:
+                        error = re.sub(r"\s+", " ", str(job.error or ""))[:300]
+                        errors[kind] = f"{job.status}: {error}"
+                ios_done = stores.get("ios") in ready or bool({"upload_apple", "submit_apple"} & errors.keys())
+                android_done = stores.get("android") in ready | {"ready_for_review"} or "submit_google" in errors
+                if ios_done and android_done and (errors or stores.get("android") == "ready_for_review"):
+                    raise RuntimeError(f"Store terminal outcomes: {stores}; errors: {errors}")
+                if all(stores.get(platform) in ready for platform in ("android", "ios")) and all(
+                    jobs[kind] and jobs[kind].status == "succeeded" for kind in ("submit_google", "submit_apple")
+                ):
+                    break
+                time.sleep(20)
+            else:
+                raise RuntimeError("Timed out waiting for both Publisher submission jobs")
+
+            app = release.app
+            apple = AppleStoreClient(app.apple_account)
+            app_id = apple.find_app(app.bundle_id)["id"]
+            version = apple.find_editable_version(app_id, release.version_name)
+            attrs = version["attributes"]
+            apple_state = attrs.get("appStoreState") or attrs.get("appVersionState")
+            attached = apple.request("GET", f"/appStoreVersions/{version['id']}/relationships/build")["data"]["id"]
+            ios = release.builds.get(platform="ios")
+            assert attached == ios.external_build_id, "App Store Connect has a different attached build"
+            assert apple_state in {
+                "WAITING_FOR_REVIEW", "IN_REVIEW", "PENDING_DEVELOPER_RELEASE",
+                "PENDING_APPLE_RELEASE", "PROCESSING_FOR_APP_STORE", "READY_FOR_SALE", "READY_FOR_DISTRIBUTION",
+            }, apple_state
+            google = GooglePlayClient(app.google_account)
+            edit = google._open_edit(app.package_name)
+            try:
+                path = f"/applications/{google._q(app.package_name)}/edits/{edit.edit_id}/tracks/production"
+                production = google._edit_request(edit, "GET", path)
+            finally:
+                google._safe_delete_edit(edit)
+            matching = [rel for rel in production.get("releases", []) if str(release.build_number) in map(str, rel.get("versionCodes", []))]
+            assert matching, "Google Play Production has no matching version code"
+            assert all(rel.get("status") != "draft" for rel in matching), matching
+            print("STORE_SUBMISSIONS_VERIFIED", release.version_name, release.build_number, "APPLE", apple_state, "GOOGLE", [rel.get("status") for rel in matching])
+            print("STORE_RELEASE_IDS", "APPLE_BUILD", ios.external_build_id, "APPLE_SUBMISSION", Submission.objects.get(release=release, platform="ios").external_id, "GOOGLE_VERSION_CODE", release.build_number)
+            PY

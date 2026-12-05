@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '42'
-          SOURCE_VALIDATED_SHA: '432584ae88d9caca065cf8780b11798a4f4de5ca'
+          SOURCE_PR: '43'
+          SOURCE_VALIDATED_SHA: 'c7c5c68b5e13c06a70362a3d830523fa7d798730'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -239,7 +239,7 @@ jobs:
                 trap '\''rm -rf "$dir"'\'' EXIT
                 tar -C "$dir" -xf -
                 cd /opt/taskservice
-                flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v32-hosted-inspection.py" --document-queues --asset-passport --service-journey --assigned-slot-review --work-evidence --working-time --company-room-policy --mail-recovery --domain-registry-hold --outbound-delivery-hold --customer-export --revision '"$REVISION"'
+                flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v32-hosted-inspection.py" --document-queues --asset-passport --service-journey --assigned-slot-review --work-evidence --working-time --company-room-policy --mail-recovery --domain-registry-hold --outbound-delivery-hold --customer-export --outbound-recovery-hold --revision '"$REVISION"'
               '
           }
           verify_canonical_entry() {

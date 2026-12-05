@@ -517,6 +517,19 @@ def verify_outbound_hold(api, admin, tech, recipient):
     recipient.call(path, 403)
 
 
+def verify_outbound_recovery_hold(api, admin, tech, recipient):
+    path = api + "/integrations/outbound/failures"
+    check(admin.call(path) == {"replayEnabled": False, "nextCursor": None, "items": []},
+          "The new synthetic tenant must hold webhook replay and have no terminal deliveries")
+    tech.call(path, 403)
+    recipient.call(path, 403)
+    command = path + "/" + str(uuid4()) + "/commands"
+    attempt = {"action": "retry", "deadAt": datetime.now(timezone.utc).isoformat()}
+    admin.call(command, 409, attempt)
+    tech.call(command, 403, attempt)
+    print("LIVE_OUTBOUND_RECOVERY_HELD=verified", flush=True)
+
+
 def verify_customer_export(api, slug, path, admin, recipient, unrelated):
     endpoint = api + "/privacy/request-export"
     request_id = path.rsplit("/", 1)[-1]
@@ -546,6 +559,7 @@ def main():
     parser.add_argument("--domain-registry-hold", action="store_true")
     parser.add_argument("--outbound-delivery-hold", action="store_true")
     parser.add_argument("--customer-export", action="store_true")
+    parser.add_argument("--outbound-recovery-hold", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
@@ -652,6 +666,8 @@ def main():
             if args.outbound_delivery_hold:
                 verify_outbound_hold(api, admin, tech, recipient)
                 print("LIVE_OUTBOUND_DELIVERY_HELD=verified", flush=True)
+            if args.outbound_recovery_hold:
+                verify_outbound_recovery_hold(api, admin, tech, recipient)
             if args.customer_export:
                 verify_customer_export(api, slug, path, admin, recipient, unrelated)
             if args.assigned_slot_review:

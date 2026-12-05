@@ -517,6 +517,21 @@ def verify_outbound_hold(api, admin, tech, recipient):
     recipient.call(path, 403)
 
 
+def verify_customer_export(api, slug, path, admin, recipient, unrelated):
+    endpoint = api + "/privacy/request-export"
+    request_id = path.rsplit("/", 1)[-1]
+    result = recipient.call(endpoint)
+    check(result["tenant"] == slug and result["version"] == 1, "Unexpected customer export scope or version")
+    matching = [row for row in result["requests"] if row["id"] == request_id]
+    check(len(matching) == 1 and matching[0]["state"] == "completed" and
+          "priority" not in matching[0] and "technicianId" not in matching[0],
+          "Customer export did not contain exactly the expected public request data")
+    check(not unrelated.call(endpoint)["requests"], "Unrelated customer received synthetic request data")
+    admin.call(endpoint, 403)
+    Session().call(endpoint, 403)
+    print("LIVE_CUSTOMER_REQUEST_EXPORT=verified", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default=REVISION)
@@ -530,6 +545,7 @@ def main():
     parser.add_argument("--mail-recovery", action="store_true")
     parser.add_argument("--domain-registry-hold", action="store_true")
     parser.add_argument("--outbound-delivery-hold", action="store_true")
+    parser.add_argument("--customer-export", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
@@ -636,6 +652,8 @@ def main():
             if args.outbound_delivery_hold:
                 verify_outbound_hold(api, admin, tech, recipient)
                 print("LIVE_OUTBOUND_DELIVERY_HELD=verified", flush=True)
+            if args.customer_export:
+                verify_customer_export(api, slug, path, admin, recipient, unrelated)
             if args.assigned_slot_review:
                 verify_company_lifecycle(owner, admin, recipient, company, api, slug, path)
         print("HOSTED_INSPECTION=passed", flush=True)

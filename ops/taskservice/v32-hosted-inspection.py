@@ -509,6 +509,14 @@ def verify_mail_recovery(api, admin, tech, recipient):
     print("LIVE_MAIL_RECOVERY_HOLD_AND_ROLE_POLICY=verified", flush=True)
 
 
+def verify_outbound_hold(api, admin, tech, recipient):
+    path = api + "/integrations/outbound"
+    check(admin.call(path) == {"held": True, "pending": 0, "failed": 0, "lastDelivered": None},
+          "The synthetic demo must hold outgoing webhooks and keep its new tenant queue empty")
+    tech.call(path, 403)
+    recipient.call(path, 403)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default=REVISION)
@@ -521,6 +529,7 @@ def main():
     parser.add_argument("--company-room-policy", action="store_true")
     parser.add_argument("--mail-recovery", action="store_true")
     parser.add_argument("--domain-registry-hold", action="store_true")
+    parser.add_argument("--outbound-delivery-hold", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
@@ -552,6 +561,10 @@ def main():
         owner.call(company + "/commands", 200, {"action": "features", "features": [
             {"key": "assets.register", "state": "enabled"}, {"key": "electrical.inspections", "state": "enabled"},
         ]}, 1)
+        if args.outbound_delivery_hold:
+            revision = owner.call(company + "/features")["revision"]
+            owner.call(company + "/commands", 200, {"action": "feature",
+                       "feature": {"key": "integrations.outbound", "state": "enabled"}}, revision)
         if args.work_evidence:
             public = Session()
             shared_catalog = {row["id"] for row in public.call("/tenants/demo/catalog")}
@@ -615,9 +628,14 @@ def main():
                 verify_company_room(owner, company, api, admin, tech, recipient)
             if args.mail_recovery:
                 verify_mail_recovery(api, admin, tech, recipient)
+            if args.outbound_delivery_hold:
+                verify_outbound_hold(api, admin, tech, recipient)
             path = verify_inspections(api, admin, tech, reviewer, recipient, unrelated, staff, email, slug,
                                       args.document_queues, args.asset_passport, args.service_journey,
                                       args.assigned_slot_review, args.work_evidence, args.working_time)
+            if args.outbound_delivery_hold:
+                verify_outbound_hold(api, admin, tech, recipient)
+                print("LIVE_OUTBOUND_DELIVERY_HELD=verified", flush=True)
             if args.assigned_slot_review:
                 verify_company_lifecycle(owner, admin, recipient, company, api, slug, path)
         print("HOSTED_INSPECTION=passed", flush=True)

@@ -41,4 +41,5 @@ jobs:
         run: |
           set -euo pipefail
           source ops/taskservice/publisher-ssh.sh
-          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec timeout 75 bash -euc "$script"' < ops/taskservice/capacity-observe.sh
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec timeout 75 bash --noprofile --norc -euc "$script"' < ops/taskservice/capacity-observe.sh | tee "$RUNNER_TEMP/taskservice-capacity.txt"
+          grep -qx 'OBSERVATION=complete' "$RUNNER_TEMP/taskservice-capacity.txt"

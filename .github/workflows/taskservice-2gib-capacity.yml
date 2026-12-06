@@ -1,0 +1,51 @@
+name: TaskService 2 GiB capacity adjustment
+on:
+  pull_request:
+    paths: ['.github/workflows/taskservice-2gib-capacity.yml', 'ops/taskservice/resize-slice.sh']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-2gib-capacity.yml', 'ops/taskservice/resize-slice.sh']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n ops/taskservice/resize-slice.sh
+          python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
+  resize:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: taskservice-platform-gate-recovery
+      cancel-in-progress: false
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record, trial and verify the service-group limit through Publisher SSH
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          {
+            echo 'source /dev/fd/8 8<<\CAPACITY_OBSERVE'
+            cat ops/taskservice/capacity-observe.sh
+            echo CAPACITY_OBSERVE
+            cat ops/taskservice/resize-slice.sh
+          } > "$RUNNER_TEMP/resize-slice.sh"
+          bash -n "$RUNNER_TEMP/resize-slice.sh"
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec timeout --kill-after=45s 360 bash --noprofile --norc -euc "$script"' < "$RUNNER_TEMP/resize-slice.sh"

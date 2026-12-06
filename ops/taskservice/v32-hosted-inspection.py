@@ -561,6 +561,45 @@ def verify_customer_export(api, slug, path, admin, recipient, unrelated):
     print("LIVE_CUSTOMER_REQUEST_EXPORT=verified", flush=True)
 
 
+def verify_privacy_cases(api, path, admin, tech, recipient, unrelated):
+    endpoint = path + "/privacy/cases"
+    queue = api + "/privacy/cases"
+    unrelated.call(endpoint, 404)
+    admin.call(endpoint, 403)
+    tech.call(queue, 403)
+    recipient.call(queue, 403)
+    case = recipient.call(endpoint, 201, {"kind": "erasure"})
+    check(case["state"] == "open" and case["requestId"] == path.rsplit("/", 1)[-1], "Unexpected privacy case")
+    recipient.call(endpoint, 409, {"kind": "erasure"})
+    command = queue + "/" + case["id"] + "/commands"
+    tech.call(command, 403, {"action": "review"}, case["revision"])
+    review = admin.call(command, 200, {"action": "review"}, case["revision"])
+    hold = admin.call(command, 200, {"action": "hold", "reference": "QA-HOLD"}, review["revision"])
+    check(hold["state"] == "hold" and hold["decisionReference"] == "QA-HOLD", "Privacy hold was not recorded")
+    own = recipient.call(endpoint)
+    check(len(own) == 1 and own[0]["id"] == case["id"] and own[0]["state"] == "hold" and
+          own[0].get("decisionReference") is None, "Privacy hold was not visible or leaked an internal reference")
+    admin.call(command, 409, {"action": "close", "reference": "QA-CLOSE"}, hold["revision"])
+    resumed = admin.call(command, 200, {"action": "resume", "reference": "QA-RESUME"}, hold["revision"])
+    admin.call(command, 412, {"action": "close", "reference": "QA-CLOSE"}, hold["revision"])
+    closed = admin.call(command, 200, {"action": "close", "reference": "QA-CLOSE"}, resumed["revision"])
+    check(closed["state"] == "closed" and not admin.call(queue)["items"], "Active privacy queue still includes a closed case")
+    check(admin.call(queue + "?closed=true")["items"] == [closed], "Closed privacy case is missing from the archive")
+    check(recipient.call(path)["state"] == "completed", "Privacy review changed the completed business request")
+    print("LIVE_CUSTOMER_PRIVACY_CASE=verified", flush=True)
+
+
+def verify_mapping_hold(api, path, admin, tech, recipient):
+    connections = api + "/integrations/connections"
+    check(admin.call(connections) == [], "A fresh synthetic company should have no configured connection")
+    tech.call(connections, 403)
+    recipient.call(connections, 403)
+    mapping = connections + f"/{uuid4()}/mappings"
+    admin.call(mapping, 404)
+    admin.call(mapping + f"/{uuid4()}/commands", 404, {"action": "bind", "requestId": path.rsplit("/", 1)[-1]}, 0)
+    print("LIVE_INTEGRATION_MAPPING_HELD=verified", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default=REVISION)
@@ -577,6 +616,8 @@ def main():
     parser.add_argument("--customer-export", action="store_true")
     parser.add_argument("--outbound-recovery-hold", action="store_true")
     parser.add_argument("--customer-contact", action="store_true")
+    parser.add_argument("--privacy-cases", action="store_true")
+    parser.add_argument("--mapping-hold", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
@@ -586,6 +627,8 @@ def main():
         parser.error("--work-evidence requires --service-journey")
     if args.working_time and not args.service_journey:
         parser.error("--working-time requires --service-journey")
+    if args.privacy_cases and not args.service_journey:
+        parser.error("--privacy-cases requires --service-journey")
     check(re.fullmatch(r"[a-f0-9]{40}", args.revision), "An exact application revision is required")
     check(os.geteuid() == 0, "Host-local execution required")
     verify_host(args.revision)
@@ -612,6 +655,10 @@ def main():
             revision = owner.call(company + "/features")["revision"]
             owner.call(company + "/commands", 200, {"action": "feature",
                        "feature": {"key": "integrations.outbound", "state": "enabled"}}, revision)
+        if args.mapping_hold:
+            revision = owner.call(company + "/features")["revision"]
+            owner.call(company + "/commands", 200, {"action": "feature",
+                       "feature": {"key": "integrations.inbox", "state": "enabled"}}, revision)
         if args.work_evidence:
             public = Session()
             shared_catalog = {row["id"] for row in public.call("/tenants/demo/catalog")}
@@ -687,6 +734,10 @@ def main():
                 verify_outbound_recovery_hold(api, admin, tech, recipient)
             if args.customer_export:
                 verify_customer_export(api, slug, path, admin, recipient, unrelated)
+            if args.privacy_cases:
+                verify_privacy_cases(api, path, admin, tech, recipient, unrelated)
+            if args.mapping_hold:
+                verify_mapping_hold(api, path, admin, tech, recipient)
             if args.assigned_slot_review:
                 verify_company_lifecycle(owner, admin, recipient, company, api, slug, path)
         print("HOSTED_INSPECTION=passed", flush=True)

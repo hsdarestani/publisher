@@ -20,7 +20,7 @@ jobs:
           bash -n ops/taskservice/publisher-ssh.sh
           bash -n ops/taskservice/host-release.sh
           python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
-          python3 -m py_compile ops/taskservice/live-smoke.py ops/taskservice/ui-recovery-live-smoke.py ops/taskservice/v32-authenticated-smoke.py ops/taskservice/v35-logo-smoke.py
+          python3 -m py_compile ops/taskservice/live-smoke.py ops/taskservice/ui-recovery-live-smoke.py ops/taskservice/v32-authenticated-smoke.py ops/taskservice/v32-hosted-inspection.py ops/taskservice/v35-logo-smoke.py
   verify:
     needs: validate
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '45'
-          SOURCE_VALIDATED_SHA: 'ca1c8896376d268cd3018a3e067aa17a0a7fd0f0'
+          SOURCE_PR: '50'
+          SOURCE_VALIDATED_SHA: '3b03e68aeb4f4fec5ad1cfcbbb4be35870cd2975'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -239,7 +239,7 @@ jobs:
                 trap '\''rm -rf "$dir"'\'' EXIT
                 tar -C "$dir" -xf -
                 cd /opt/taskservice
-                flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v32-hosted-inspection.py" --document-queues --asset-passport --service-journey --assigned-slot-review --work-evidence --working-time --company-room-policy --mail-recovery --domain-registry-hold --outbound-delivery-hold --customer-export --outbound-recovery-hold --customer-contact --revision '"$REVISION"'
+                flock -n /run/lock/taskservice-release.lock python3 -I "$dir/v32-hosted-inspection.py" --document-queues --asset-passport --service-journey --assigned-slot-review --work-evidence --working-time --company-room-policy --mail-recovery --domain-registry-hold --outbound-delivery-hold --customer-export --outbound-recovery-hold --customer-contact --privacy-cases --mapping-hold --revision '"$REVISION"'
               '
           }
           verify_canonical_entry() {
@@ -286,3 +286,26 @@ jobs:
             'https://taskservice.smarbiz.sbs/api/v1/tenants/demo/notification-preferences')
           [[ "$code" == 403 ]]
           echo 'ANONYMOUS_NOTIFICATION_PREFERENCES=denied'
+      - name: Record running images, schema and co-host status after hosted acceptance
+        if: env.PHASE == 'release'
+        env:
+          REVISION: ${{ steps.source.outputs.sha }}
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          output="$RUNNER_TEMP/taskservice-cutover-observation.txt"
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec flock -w 15 /run/lock/taskservice-release.lock timeout 75 bash --noprofile --norc -euc "$script"' < ops/taskservice/capacity-observe.sh | tee "$output"
+          grep -Fxq 'OBSERVATION=complete' "$output"
+          grep -Fxq "APPLICATION_REVISION service=api revision=$REVISION" "$output"
+          grep -Fxq "APPLICATION_REVISION service=worker revision=$REVISION" "$output"
+          grep -Fxq 'DATABASE latest_migration=20261205003400_PrivacyCases' "$output"
+          curl -fsS --max-time 10 -o /dev/null https://taskservice.smarbiz.sbs/health/ready
+          curl -fsS --max-time 10 -o /dev/null https://publisher.smarbiz.sbs/healthz/
+          curl -fsS --max-time 10 -o /dev/null https://reimflow.smarbiz.sbs/
+          curl -fsS --max-time 10 -o /dev/null https://ffm-aktuell.smarbiz.sbs/
+          echo 'HOSTED_RELEASE_ACCEPTANCE=complete'

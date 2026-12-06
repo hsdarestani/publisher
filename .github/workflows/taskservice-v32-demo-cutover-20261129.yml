@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '52'
-          SOURCE_VALIDATED_SHA: '4bfbbc87cbdfcc361ade51c50d30fb2e3cb72f88'
+          SOURCE_PR: '53'
+          SOURCE_VALIDATED_SHA: '514c65a72570c8b373965b9b324d077da0ef8426'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -304,6 +304,30 @@ jobs:
           grep -Fxq "APPLICATION_REVISION service=api revision=$REVISION" "$output"
           grep -Fxq "APPLICATION_REVISION service=worker revision=$REVISION" "$output"
           grep -Fxq 'DATABASE latest_migration=20261205003400_PrivacyCases' "$output"
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec flock -w 15 /run/lock/taskservice-release.lock timeout 45 bash --noprofile --norc -euc "$script"' <<'REMOTE'
+          compose() { timeout --kill-after=2s 10s docker compose -p taskservice -f compose.yaml -f compose-lowmem.experimental.yaml "$@"; }
+          cd /opt/taskservice
+          maximum=$(compose exec -T api printenv ClamAv__MaxSignatureAgeHours)
+          reply=$(compose exec -T scanner sh -ec 'printf "nVERSION\n" | nc -w 3 127.0.0.1 3310')
+          python3 - "$reply" "$maximum" <<'PYCODE'
+          import datetime as dt
+          import re
+          import sys
+
+          match = re.fullmatch(r"ClamAV [\w.()+~-]+/(\d{1,18})/([A-Za-z0-9 :+-]{1,48})", sys.argv[1].strip())
+          if match is None or int(match[1]) <= 0:
+              raise SystemExit("ClamAV signature version unavailable")
+          limit = int(sys.argv[2])
+          built = dt.datetime.strptime(match[2], "%a %b %d %H:%M:%S %Y").replace(tzinfo=dt.timezone.utc)
+          age = (dt.datetime.now(dt.timezone.utc) - built).total_seconds() / 3600
+          if not 1 <= limit <= 168 or not -1 <= age <= limit:
+              raise SystemExit("ClamAV signature age outside configured bounds")
+          print(f"SCANNER_SIGNATURES=verified DATABASE_REVISION={int(match[1])} AGE_HOURS={age:.2f} MAX_AGE_HOURS={limit}")
+          PYCODE
+          compose exec -T -e 'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000' db \
+            psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d taskservice \
+            -c "SELECT 'POSTGRES_SETTING ' || name || '=' || current_setting(name) FROM pg_settings WHERE name IN ('shared_buffers','work_mem','max_connections') ORDER BY name"
+          REMOTE
           curl -fsS --max-time 10 -o /dev/null https://taskservice.smarbiz.sbs/health/ready
           curl -fsS --max-time 10 -o /dev/null https://publisher.smarbiz.sbs/healthz/
           curl -fsS --max-time 10 -o /dev/null https://reimflow.smarbiz.sbs/

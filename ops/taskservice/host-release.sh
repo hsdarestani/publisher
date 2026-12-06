@@ -269,7 +269,7 @@ BEGIN
    'ts.requests'::regclass, 'ts.outbox'::regclass,
    to_regclass('ts.inspection_publications'), to_regclass('ts.push_subscriptions'),
    to_regclass('ts.company_logos'), to_regclass('ts.working_availability'),
-   to_regclass('ts.tenant_domain_claims')
+   to_regclass('ts.tenant_domain_claims'), to_regclass('ts.integration_mappings'), to_regclass('ts.privacy_cases')
  ]) LOOP
    CONTINUE WHEN relation IS NULL;
    IF (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid=relation) IS NOT TRUE THEN
@@ -314,7 +314,8 @@ DECLARE exposed boolean;
 BEGIN
  FOR relation IN SELECT unnest(ARRAY[
    'ts.requests'::regclass, to_regclass('ts.inspection_publications'),
-   to_regclass('ts.push_subscriptions'), to_regclass('ts.company_logos'), to_regclass('ts.working_availability')
+   to_regclass('ts.push_subscriptions'), to_regclass('ts.company_logos'), to_regclass('ts.working_availability'),
+   to_regclass('ts.integration_mappings'), to_regclass('ts.privacy_cases')
  ]) LOOP
    CONTINUE WHEN relation IS NULL;
    EXECUTE format('SELECT EXISTS (SELECT FROM %s)', relation) INTO exposed;
@@ -324,6 +325,9 @@ BEGIN
    IF EXISTS (SELECT hostname FROM ts.tenant_domain_claims) THEN
      RAISE EXCEPTION 'Unscoped restored domain claims exposed';
    END IF;
+ END IF;
+ IF to_regclass('ts.integration_mappings') IS NOT NULL AND to_regclass('ts.privacy_cases') IS NOT NULL THEN
+   RAISE NOTICE 'RESTORED_INTEGRATION_AND_PRIVACY_ISOLATION=verified';
  END IF;
 END $$;
 RESET ROLE;

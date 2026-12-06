@@ -2,6 +2,17 @@
 from playwright.sync_api import expect, sync_playwright
 
 origin = "https://taskservice.smarbiz.sbs"
+
+
+def verify_skip_link(page):
+    location = page.url
+    skip = page.get_by_role("link", name="Zum Inhalt", exact=True)
+    skip.focus()
+    skip.press("Enter")
+    expect(page.get_by_role("main")).to_be_focused()
+    assert page.url == location, "Skip link changed the current workspace location"
+
+
 with sync_playwright() as p:
     browser = p.chromium.launch()
     for width in (390, 1440):
@@ -9,6 +20,7 @@ with sync_playwright() as p:
         response = page.goto(origin, wait_until="domcontentloaded", timeout=20000)
         assert response and response.ok
         expect(page.get_by_role("heading", name="Elektroservice anfragen")).to_be_visible()
+        verify_skip_link(page)
         nav = page.get_by_role("navigation", name="Demo · Arbeitsbereich wählen")
         expect(nav).to_be_visible()
         expect(nav.get_by_role("link")).to_have_count(4)
@@ -50,8 +62,9 @@ with sync_playwright() as p:
         expect(page.locator(".workspace-sidebar")).to_have_count(0)
         nav.get_by_role("link", name="Unternehmenspanel", exact=False).click()
         expect(page.get_by_role("heading", name="Im Arbeitsbereich anmelden")).to_be_visible()
+        verify_skip_link(page)
         expect(page.locator(".workspace-sidebar")).to_have_count(0)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.close()
     browser.close()
-print("UI recovery: hero, four workspace links, access gates, language and theme checks passed.")
+print("UI recovery: hero, four workspace links, access gates, keyboard skip, language and theme checks passed.")

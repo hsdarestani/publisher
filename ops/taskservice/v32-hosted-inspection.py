@@ -603,6 +603,29 @@ def verify_mapping_hold(api, path, admin, tech, recipient):
     print("LIVE_INTEGRATION_MAPPING_HELD=verified", flush=True)
 
 
+def verify_handover_inventory(owner, company, api, slug, path, admin, tech, recipient):
+    endpoint = api + "/handover/inventory"
+    admin.call(endpoint, 404)
+    revision = owner.call(company + "/features")["revision"]
+    owner.call(company + "/commands", 200, {"action": "feature",
+               "feature": {"key": "company.handover", "state": "enabled"}}, revision)
+    tech.call(endpoint, 403)
+    recipient.call(endpoint, 403)
+    owner.call(endpoint, 403)
+    inventory = admin.call(endpoint)
+    check(inventory["version"] == 1 and inventory["company"]["slug"] == slug,
+          "Unexpected company handover inventory scope")
+    request_id = path.rsplit("/", 1)[-1]
+    rows = [row for row in inventory["requests"] if row["id"] == request_id]
+    check(len(rows) == 1 and rows[0]["state"] == "completed" and
+          set(rows[0]) <= {"id", "category", "state", "revision", "createdAt", "publishedReportVersion", "publishedInvoices"},
+          "Handover did not preserve the synthetic request reference or exposed additional data")
+    owner.call(company + "/commands", 200, {"action": "feature",
+               "feature": {"key": "company.handover", "state": "disabled"}}, revision + 1)
+    admin.call(endpoint, 404)
+    print("LIVE_COMPANY_HANDOVER_INVENTORY=verified", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default=REVISION)
@@ -621,6 +644,7 @@ def main():
     parser.add_argument("--customer-contact", action="store_true")
     parser.add_argument("--privacy-cases", action="store_true")
     parser.add_argument("--mapping-hold", action="store_true")
+    parser.add_argument("--handover-inventory", action="store_true")
     args = parser.parse_args()
     if args.service_journey and not args.document_queues:
         parser.error("--service-journey requires --document-queues")
@@ -632,6 +656,8 @@ def main():
         parser.error("--working-time requires --service-journey")
     if args.privacy_cases and not args.service_journey:
         parser.error("--privacy-cases requires --service-journey")
+    if args.handover_inventory and not args.service_journey:
+        parser.error("--handover-inventory requires --service-journey")
     check(re.fullmatch(r"[a-f0-9]{40}", args.revision), "An exact application revision is required")
     check(os.geteuid() == 0, "Host-local execution required")
     verify_host(args.revision)
@@ -741,6 +767,8 @@ def main():
                 verify_privacy_cases(api, path, admin, tech, recipient, unrelated)
             if args.mapping_hold:
                 verify_mapping_hold(api, path, admin, tech, recipient)
+            if args.handover_inventory:
+                verify_handover_inventory(owner, company, api, slug, path, admin, tech, recipient)
             if args.assigned_slot_review:
                 verify_company_lifecycle(owner, admin, recipient, company, api, slug, path)
         print("HOSTED_INSPECTION=passed", flush=True)

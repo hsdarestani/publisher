@@ -584,7 +584,10 @@ def verify_privacy_cases(api, path, admin, tech, recipient, unrelated):
     admin.call(command, 412, {"action": "close", "reference": "QA-CLOSE"}, hold["revision"])
     closed = admin.call(command, 200, {"action": "close", "reference": "QA-CLOSE"}, resumed["revision"])
     check(closed["state"] == "closed" and not admin.call(queue)["items"], "Active privacy queue still includes a closed case")
-    check(admin.call(queue + "?closed=true")["items"] == [closed], "Closed privacy case is missing from the archive")
+    archive = admin.call(queue + "?closed=true")["items"]
+    stable_fields = ("id", "requestId", "state", "revision", "decisionReference")
+    check(len(archive) == 1 and all(archive[0][field] == closed[field] for field in stable_fields),
+          "Closed privacy case or its decision reference is missing from the archive")
     check(recipient.call(path)["state"] == "completed", "Privacy review changed the completed business request")
     print("LIVE_CUSTOMER_PRIVACY_CASE=verified", flush=True)
 

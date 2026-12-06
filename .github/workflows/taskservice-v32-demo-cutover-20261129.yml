@@ -268,7 +268,7 @@ jobs:
           print("LIVE_CANONICAL_AUTH_ENTRY=verified", flush=True)
           PYCODE
           }
-          # Browser verification waits for the selected responsive hero source.
+          # Browser verification waits for the responsive hero. The API fixture verifies the persisted privacy archive.
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
              ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
              ! verify_worker ||

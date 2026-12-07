@@ -44,7 +44,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_PR: '56'
-          SOURCE_VALIDATED_SHA: '0489a92e54554fab221649921a197ffea7c4182f'
+          SOURCE_VALIDATED_SHA: 'd8653788a1201dc139c027ca46b9f174f8970e1e'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |

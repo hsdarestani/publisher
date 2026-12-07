@@ -5,13 +5,20 @@ from playwright.sync_api import expect, sync_playwright
 origin = "https://taskservice.smarbiz.sbs"
 with sync_playwright() as p:
     browser = p.chromium.launch()
-    for width in (390, 1440):
+    for width in (360, 390, 768, 1024, 1440, 1920):
         page = browser.new_page(viewport={"width": width, "height": 900})
         response = page.goto(origin, wait_until="domcontentloaded", timeout=20000)
         assert response and response.ok
         url = urlparse(page.url)
         assert url.scheme == "https" and url.netloc == "taskservice.smarbiz.sbs"
-        parts = url.path.strip("/").split("/")
+        assert url.path == "/"
+        expect(page.get_by_role("heading", level=1)).to_contain_text("Elektroservice.")
+        demo = page.locator(".product-demo-links")
+        expect(demo.get_by_role("link")).to_have_count(4)
+        expect(demo.get_by_role("link", name="Plattform", exact=False)).to_have_attribute("href", "/plattform")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        demo.get_by_role("link", name="Kundenportal", exact=False).click()
+        parts = urlparse(page.url).path.strip("/").split("/")
         assert len(parts) == 2 and parts[0] == "unternehmen"
         api = origin + "/api/v1/tenants/" + parts[1]
         catalog = page.request.get(api + "/catalog")

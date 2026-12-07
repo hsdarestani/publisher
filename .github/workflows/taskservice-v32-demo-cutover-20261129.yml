@@ -43,8 +43,8 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '54'
-          SOURCE_VALIDATED_SHA: '2c4de1367f4b1fb46740af2c28473d9bb3e8396c'
+          SOURCE_PR: '56'
+          SOURCE_VALIDATED_SHA: '0489a92e54554fab221649921a197ffea7c4182f'
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
@@ -130,10 +130,27 @@ jobs:
             headers=$(mktemp)
             worker=$(mktemp)
             curl --fail --silent --show-error --max-time 20 --dump-header "$headers" \
-              'https://taskservice.smarbiz.sbs/sw.js?version=3' --output "$worker" &&
+              'https://taskservice.smarbiz.sbs/sw.js?version=4' --output "$worker" &&
               grep -Eiq '^cache-control:.*no-store' "$headers" &&
               cmp "$worker" taskservice-src/v2/web/public/sw.js
           }
+          verify_public_assets() (
+            set -euo pipefail
+            local directory container relative file
+            directory=$(mktemp -d) || exit 1
+            container=$(docker create "taskservice:v3-$REVISION") || exit 1
+            trap 'docker rm "$container" >/dev/null; rm -rf -- "$directory"' EXIT
+            docker cp "$container:/app/wwwroot/." "$directory" || exit 1
+            curl --fail --silent --show-error --max-time 20 'https://taskservice.smarbiz.sbs/' --output "$directory/live-index.html" || exit 1
+            cmp "$directory/index.html" "$directory/live-index.html" || exit 1
+            test -d "$directory/assets" || exit 1
+            while IFS= read -r -d '' file; do
+              relative=${file#"$directory/"}
+              curl --fail --silent --show-error --max-time 20 "https://taskservice.smarbiz.sbs/$relative" --output "$directory/live-asset" || exit 1
+              cmp "$file" "$directory/live-asset" || exit 1
+            done < <(find "$directory/assets" -type f \( -name '*.js' -o -name '*.css' -o -name '*.webp' \) -print0)
+            echo 'PUBLIC_PRODUCT_ASSETS=verified'
+          )
           verify_push_hold() {
             python3 -I - <<'PYCODE'
           import runpy
@@ -271,6 +288,7 @@ jobs:
           # Browser verification waits for the responsive hero. The API fixture verifies the persisted privacy archive.
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
              ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
+             ! verify_public_assets ||
              ! verify_worker ||
              ! verify_push_hold ||
              ! verify_staff ||
@@ -333,3 +351,11 @@ jobs:
           curl -fsS --max-time 10 -o /dev/null https://reimflow.smarbiz.sbs/
           curl -fsS --max-time 10 -o /dev/null https://ffm-aktuell.smarbiz.sbs/
           echo 'HOSTED_RELEASE_ACCEPTANCE=complete'
+      - name: Save public product and tenant browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: taskservice-live-product-qa
+          path: ${{ runner.temp }}/taskservice-live-browser/*.png
+          if-no-files-found: warn
+          retention-days: 14

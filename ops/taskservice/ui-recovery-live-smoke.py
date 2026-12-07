@@ -1,4 +1,6 @@
-"""Read-only V3.1 public acceptance: no account, request or business data is created."""
+"""Read-only public product and tenant acceptance: no business data is created."""
+import os
+from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 origin = "https://taskservice.smarbiz.sbs"
@@ -15,16 +17,27 @@ def verify_skip_link(page):
 
 with sync_playwright() as p:
     browser = p.chromium.launch()
-    for width in (390, 1440):
+    output = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "taskservice-live-browser"
+    output.mkdir(parents=True, exist_ok=True)
+    for width in (360, 390, 768, 1024, 1440, 1920):
         page = browser.new_page(viewport={"width": width, "height": 900}, color_scheme="light")
         response = page.goto(origin, wait_until="domcontentloaded", timeout=20000)
         assert response and response.ok
+        expect(page.get_by_role("heading", level=1)).to_contain_text("Elektroservice.")
+        verify_skip_link(page)
+        nav = page.locator(".product-demo-links")
+        expect(nav.get_by_role("link")).to_have_count(4)
+        expect(nav.get_by_role("link", name="Plattform", exact=False)).to_have_attribute("href", "/plattform")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.evaluate("""async () => { await Promise.all([...document.images].map(img => {img.loading='eager'; return img.decode();})); }""")
+        page.screenshot(path=output / f"product-{width}.png", full_page=True, animations="disabled")
+        page.get_by_role("button", name="Technik", exact=True).click()
+        expect(page.locator(".product-screen img")).to_have_attribute("src", "/assets/product/technician.webp")
+        nav.get_by_role("link", name="Kundenportal", exact=False).click()
         expect(page.get_by_role("heading", name="Elektroservice anfragen")).to_be_visible()
         verify_skip_link(page)
-        nav = page.get_by_role("navigation", name="Demo · Arbeitsbereich wählen")
-        expect(nav).to_be_visible()
-        expect(nav.get_by_role("link")).to_have_count(4)
-        expect(nav.get_by_role("link", name="Super-Admin", exact=False)).to_have_attribute("href", "/plattform")
+        expect(page.get_by_role("link", name="TaskService · Demo")).to_have_attribute("href", "/#demo")
+        expect(page.get_by_role("navigation", name="Demo · Arbeitsbereich wählen")).to_have_count(0)
         hero = page.locator(".discovery-hero-image img")
         expect(hero).to_have_attribute("src", "/services/electric-hero-800.webp")
         # Wait for the responsive source to be selected before requesting its bytes.
@@ -43,6 +56,7 @@ with sync_playwright() as p:
             return width;
         }""")
         assert image_width >= 800
+        page.screenshot(path=output / f"customer-{width}.png", full_page=True, animations="disabled")
         page.get_by_role("combobox", name="Darstellung").select_option("dark")
         expect(page.locator("html")).to_have_attribute("data-theme", "dark")
         expect(page.locator(".customer-header")).to_have_css("background-color", "rgb(24, 35, 48)")
@@ -57,9 +71,12 @@ with sync_playwright() as p:
         page.get_by_role("combobox", name="Language").select_option("de")
         page.get_by_role("combobox", name="Darstellung").select_option("light")
         expect(page.locator(".customer-header")).to_have_css("background-color", "rgb(255, 255, 255)")
-        nav.get_by_role("link", name="Super-Admin", exact=False).click()
+        page.get_by_role("link", name="TaskService · Demo").click()
+        nav = page.locator(".product-demo-links")
+        nav.get_by_role("link", name="Plattform", exact=False).click()
         expect(page.get_by_role("heading", name="Im Arbeitsbereich anmelden")).to_be_visible()
         expect(page.locator(".workspace-sidebar")).to_have_count(0)
+        nav = page.get_by_role("navigation", name="Demo · Arbeitsbereich wählen")
         nav.get_by_role("link", name="Unternehmenspanel", exact=False).click()
         expect(page.get_by_role("heading", name="Im Arbeitsbereich anmelden")).to_be_visible()
         verify_skip_link(page)

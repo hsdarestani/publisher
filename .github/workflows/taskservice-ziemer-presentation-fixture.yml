@@ -1,0 +1,57 @@
+name: TaskService dedicated ZIEMER presentation fixture
+on:
+  pull_request:
+    paths: ['.github/workflows/taskservice-ziemer-presentation-fixture.yml', 'ops/taskservice/ziemer/**']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-ziemer-presentation-fixture.yml', 'ops/taskservice/ziemer/**']
+permissions:
+  contents: read
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+jobs:
+  verify-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n ops/taskservice/publisher-ssh.sh
+          python3 -m py_compile ops/taskservice/ziemer/prepare_fixture.py
+          python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
+  fixture:
+    needs: verify-source
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare the dedicated synthetic tenant on the authorized host
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          bundle=$(mktemp -d)
+          cp ops/taskservice/v32-{authenticated-smoke,hosted-inspection}.py "$bundle"
+          cp ops/taskservice/ziemer/prepare_fixture.py "$bundle"
+          tar -C "$bundle" -cf - prepare_fixture.py v32-authenticated-smoke.py v32-hosted-inspection.py |
+            "${SSH[@]}" root@"$HOST" '
+              set -eu
+              umask 077
+              dir=$(mktemp -d)
+              trap '\''rm -rf -- "$dir"'\'' EXIT
+              tar --no-same-owner -C "$dir" -xf -
+              cd /opt/taskservice
+              flock -w 15 /run/lock/taskservice-release.lock python3 -I "$dir/prepare_fixture.py"
+            '
+          rm -rf -- "$bundle"

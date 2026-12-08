@@ -1,0 +1,221 @@
+name: TaskService ZIEMER live portal evidence
+on:
+  pull_request:
+    paths: ['.github/workflows/taskservice-ziemer-live-portal-qa-20261208.yml']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-ziemer-live-portal-qa-20261208.yml']
+permissions:
+  contents: read
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n ops/taskservice/publisher-ssh.sh
+          python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
+  capture:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build a disposable Chromium evidence runner off-host
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ziemer-browser"
+          cat > "$RUNNER_TEMP/ziemer-browser/Dockerfile" <<'DOCKERFILE'
+          FROM python:3.12-slim-bookworm
+          RUN apt-get update && apt-get install -y --no-install-recommends chromium-headless-shell fonts-liberation \
+              && rm -rf /var/lib/apt/lists/* \
+              && pip install --no-cache-dir playwright==1.62.0 \
+              && useradd --uid 10001 --create-home qa
+          USER qa
+          ENV XDG_CACHE_HOME=/tmp/qa-cache
+          DOCKERFILE
+          docker build --tag "taskservice-ziemer-browser:$GITHUB_RUN_ID" "$RUNNER_TEMP/ziemer-browser"
+      - name: Capture the four live signed-in portals of one disposable synthetic case
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+          bundle=$(mktemp -d)
+          cp ops/taskservice/v32-{authenticated-smoke,hosted-inspection}.py "$bundle"
+          cat > "$bundle/browser.py" <<'PYTHON'
+          import json
+          import sys
+          from urllib.parse import urlsplit
+          from playwright.sync_api import expect, sync_playwright
+
+          origin = 'https://taskservice.smarbiz.sbs'
+
+          def archive(page, name):
+              assert urlsplit(page.url).netloc == urlsplit(origin).netloc
+              assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+              page.screenshot(path='/evidence/' + name + '.png', animations='disabled')
+              print('LIVE_SCREEN=' + name, flush=True)
+
+          def open_portal(browser, view, width=1440, height=900):
+              context = browser.new_context(viewport={'width': width, 'height': height},
+                                            locale='de-DE', timezone_id='Europe/Berlin',
+                                            color_scheme='light', reduced_motion='reduce')
+              context.add_cookies([{'name': view['cookie_name'], 'value': view['cookie_value'],
+                                    'url': origin + '/', 'secure': True, 'httpOnly': True, 'sameSite': 'Lax'}])
+              page = context.new_page()
+              answer = page.goto(origin + view['route'], wait_until='domcontentloaded', timeout=20000)
+              assert answer and answer.ok
+              expect(page.get_by_role('main').get_by_role('heading', name=view['heading'], exact=True)).to_be_visible(timeout=12000)
+              expect(page.get_by_role('button', name='Abmelden', exact=True)).to_be_visible()
+              return context, page
+
+          payload = json.load(sys.stdin)
+          with sync_playwright() as playwright:
+              browser = playwright.chromium.launch(executable_path='/usr/bin/chromium-headless-shell')
+              for view in payload['views']:
+                  context, page = open_portal(browser, view)
+                  try:
+                      if view['name'] == 'platform':
+                          expect(page.get_by_role('heading', name='Aktuelle Unternehmen', exact=True)).to_be_visible()
+                      else:
+                          case = page.get_by_role('main').locator('a[href*="/anfragen/' + payload['request'] + '"]')
+                          expect(case.filter(has_text=payload['title']).first).to_be_visible(timeout=12000)
+                      archive(page, view['name'])
+                      if view['name'] == 'company':
+                          page.goto(origin + view['route'] + '/anfragen/' + payload['request'], wait_until='domcontentloaded')
+                          page.get_by_role('tab', name='Elektroprüfung', exact=True).click()
+                          expect(page.locator('.inspection-panel').get_by_role('heading', name='Elektroprüfung')).to_be_visible()
+                          expect(page.get_by_text('Maßnahmen geprüft', exact=False).first).to_be_visible()
+                          archive(page, 'inspection-review')
+                  finally:
+                      context.close()
+              platform = dict(payload['views'][0], route='/plattform#companies', heading='Unternehmen')
+              context, page = open_portal(browser, platform, 390, 844)
+              try:
+                  page.get_by_role('searchbox', name='Unternehmen suchen').fill(payload['company'])
+                  page.get_by_role('button', name='Suchen', exact=True).click()
+                  expect(page.get_by_text(payload['company'], exact=True).first).to_be_visible(timeout=12000)
+                  archive(page, 'platform-onboarding')
+              finally:
+                  context.close()
+              browser.close()
+          PYTHON
+          cat > "$bundle/prepare.py" <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          from urllib.request import HTTPCookieProcessor
+
+          title = 'Wiederkehrende Prüfung der Unterverteilung EG · DEMO'
+          def capture(owner, admin, tech, recipient, slug, path):
+              company = 'Elektroservice Rhein-Main · DEMO ' + slug[-10:]
+              base = '/unternehmen/' + slug
+              assert slug.startswith('qa-inspection-')
+              available = int(next(line.split()[1] for line in Path('/proc/meminfo').read_text().splitlines()
+                                   if line.startswith('MemAvailable:'))) * 1024
+              if available < 608 * 1024 ** 2:
+                  raise RuntimeError('Host memory gate for the bounded live browser')
+              views = []
+              for name, session, route, heading in (
+                  ('platform', owner, '/plattform', 'Plattformübersicht'),
+                  ('company', admin, base + '/betrieb', 'Serviceübersicht'),
+                  ('technician', tech, base + '/technik', 'Meine Einsätze'),
+                  ('customer-account', recipient, base + '/konto', 'Meine Anfragen'),
+              ):
+                  cookie_name = '__Host-taskservice-workforce' if session.workforce else '__Host-taskservice'
+                  jar = next(h.cookiejar for h in session.http.handlers if isinstance(h, HTTPCookieProcessor))
+                  cookie = next(c for c in jar if c.name == cookie_name and c.domain == 'taskservice.smarbiz.sbs' and c.secure)
+                  views.append(dict(name=name, route=route, heading=heading, cookie_name=cookie_name, cookie_value=cookie.value))
+              folder = Path(__file__).parent
+              runner = ('docker', 'run', '--rm', '-i', '--pull', 'never', '--read-only', '--init',
+                        '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--pids-limit', '128',
+                        '--memory', '352m', '--memory-swap', '352m', '--cpus', '1',
+                        '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m', '--shm-size', '64m',
+                        '-v', str(folder / 'evidence') + ':/evidence',
+                        '-v', str(folder / 'browser.py') + ':/browser.py:ro',
+                        os.environ['TASKSERVICE_ZIEMER_BROWSER'], 'python', '-I', '/browser.py')
+              result = subprocess.run(runner, input=json.dumps(dict(views=views, company=company, title=title,
+                                      request=path.rsplit('/',1)[1])), text=True, capture_output=True, timeout=160)
+              safe_stages = {'LIVE_SCREEN=' + name for name in ('platform', 'company', 'technician', 'customer-account',
+                                                                'inspection-review', 'platform-onboarding')}
+              for line in result.stdout.splitlines():
+                  if line in safe_stages:
+                      print(line, flush=True)
+              if result.returncode:
+                  # Browser diagnostics can contain session details. Report only fixed stage names.
+                  raise RuntimeError('Live signed-in Chromium verification failed')
+              print('LIVE_SIGNED_IN_BROWSER_VIEWS=verified', flush=True)
+
+          if __name__ == '__main__':
+              folder = Path(__file__).parent
+              original = (folder / 'v32-hosted-inspection.py').read_text()
+              def replace_once(old, new):
+                  global original
+                  assert original.count(old) == 1
+                  original = original.replace(old, new)
+              replace_once('import argparse', 'import argparse\nfrom prepare import capture')
+              replace_once('"Isolated inspection QA " + slug[-10:]', '"Elektroservice Rhein-Main · DEMO " + slug[-10:]')
+              replace_once('request("Synthetic periodic inspection",', 'request(' + repr(title) + ',')
+              replace_once('"description": "Hosted synthetic inspection fixture"', '"description": "Wiederholungsprüfung der Unterverteilung im Technikraum. Fiktiver Vorführvorgang."')
+              replace_once('"name": "Synthetic QA meter", "serial":', '"name": "Installationstester · DEMO", "serial":')
+              replace_once('"Synthetic quantity"', '"Schutzleiterwiderstand · DEMO"')
+              replace_once('"value": 1.25, "unit": "V"', '"value": 1.25, "unit": "Ω"')
+              replace_once('    recipient.call(first, 404)\n    check(recipient.call(latest, binary=True)',
+                           '    recipient.call(first, 404)\n    (Path(__file__).parent / "evidence" / "inspection-customer-copy.pdf").write_bytes(recipient.call(latest, binary=True))\n    check(recipient.call(latest, binary=True)')
+              replace_once('                verify_company_lifecycle(owner, admin, recipient, company, api, slug, path)',
+                           '                verify_company_lifecycle(owner, admin, recipient, company, api, slug, path)\n            capture(owner, admin, tech, recipient, slug, path)')
+              (folder / 'presentation_fixture.py').write_text(original)
+          PYTHON
+          python3 -m py_compile "$bundle/prepare.py" "$bundle/browser.py"
+          python3 "$bundle/prepare.py"
+          chmod 0444 "$bundle/browser.py"
+          image="taskservice-ziemer-browser:$GITHUB_RUN_ID"
+          bytes=$(docker image inspect -f '{{.Size}}' "$image")
+          available=$("${SSH[@]}" root@"$HOST" 'df -PB1 "$(docker info --format "{{.DockerRootDir}}")" | tail -1' | awk '{print $4}')
+          [[ "$bytes" =~ ^[0-9]+$ && "$available" =~ ^[0-9]+$ ]]
+          (( available > bytes * 3 ))
+          docker save "$image" | gzip -1 | "${SSH[@]}" root@"$HOST" 'gzip -dc | docker load >/dev/null'
+          mkdir -p "$RUNNER_TEMP/ziemer-live"
+          tar -C "$bundle" -cf - browser.py prepare.py presentation_fixture.py v32-authenticated-smoke.py |
+            "${SSH[@]}" root@"$HOST" 'bash -ec '\''
+              set -euo pipefail
+              umask 077
+              export TASKSERVICE_ZIEMER_BROWSER="$1"
+              dir=$(mktemp -d)
+              trap "rm -rf -- \"$dir\"; docker image rm \"$TASKSERVICE_ZIEMER_BROWSER\" >&2 || true" EXIT
+              tar --no-same-owner -C "$dir" -xf -
+              mkdir "$dir/evidence"
+              chown 10001:10001 "$dir/evidence"
+              cd /opt/taskservice
+              exec 9>/run/lock/taskservice-release.lock
+              flock -n 9
+              python3 -E "$dir/presentation_fixture.py" --document-queues --asset-passport --service-journey \
+                --assigned-slot-review --work-evidence --working-time --customer-contact \
+                --revision 084ee85aaaf37a9461161793839f70975c40ee9b >&2
+              tar -C "$dir/evidence" -cf - platform.png company.png technician.png customer-account.png \
+                platform-onboarding.png inspection-review.png inspection-customer-copy.pdf
+            '\'' -- '"$image" > "$RUNNER_TEMP/ziemer-live.tar"
+          tar -C "$RUNNER_TEMP/ziemer-live" -xf "$RUNNER_TEMP/ziemer-live.tar"
+      - name: Save synthetic screenshots and the recipient publication evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: taskservice-ziemer-verified-live-portal-evidence
+          path: ${{ runner.temp }}/ziemer-live/
+          if-no-files-found: error
+          retention-days: 7

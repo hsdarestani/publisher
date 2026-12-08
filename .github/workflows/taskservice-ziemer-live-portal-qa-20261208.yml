@@ -85,9 +85,13 @@ jobs:
               return context, page
 
           payload = json.load(sys.stdin)
+          def launch(playwright):
+              return playwright.chromium.launch(executable_path='/usr/bin/chromium-headless-shell',
+                                                args=['--no-zygote', '--single-process', '--disable-gpu'])
+
           with sync_playwright() as playwright:
-              browser = playwright.chromium.launch(executable_path='/usr/bin/chromium-headless-shell')
               for view in payload['views']:
+                  browser = launch(playwright)
                   context, page = open_portal(browser, view)
                   try:
                       if view['name'] == 'platform':
@@ -103,8 +107,9 @@ jobs:
                           expect(page.get_by_text('Maßnahmen geprüft', exact=False).first).to_be_visible()
                           archive(page, 'inspection-review')
                   finally:
-                      context.close()
+                      browser.close()
               platform = dict(payload['views'][0], route='/plattform#companies', heading='Unternehmen')
+              browser = launch(playwright)
               context, page = open_portal(browser, platform, 390, 844)
               try:
                   page.get_by_role('searchbox', name='Unternehmen suchen').fill(payload['company'])
@@ -112,8 +117,7 @@ jobs:
                   expect(page.get_by_text(payload['company'], exact=True).first).to_be_visible(timeout=12000)
                   archive(page, 'platform-onboarding')
               finally:
-                  context.close()
-              browser.close()
+                  browser.close()
           PYTHON
           cat > "$bundle/prepare.py" <<'PYTHON'
           import json
@@ -128,8 +132,10 @@ jobs:
               base = '/unternehmen/' + slug
               assert slug.startswith('qa-inspection-')
               available = int(next(line.split()[1] for line in Path('/proc/meminfo').read_text().splitlines()
-                                   if line.startswith('MemAvailable:'))) * 1024
-              if available < 608 * 1024 ** 2:
+                                   if line.startswith('MemAvailable:'))) // 1024
+              memory = min(320, available - 256)
+              print(f'LIVE_BROWSER_HOST_AVAILABLE_MIB={available} LIVE_BROWSER_LIMIT_MIB={memory}', flush=True)
+              if memory < 216:
                   raise RuntimeError('Host memory gate for the bounded live browser')
               views = []
               for name, session, route, heading in (
@@ -145,7 +151,7 @@ jobs:
               folder = Path(__file__).parent
               runner = ('docker', 'run', '--rm', '-i', '--pull', 'never', '--read-only', '--init',
                         '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--pids-limit', '128',
-                        '--memory', '352m', '--memory-swap', '352m', '--cpus', '1',
+                        '--memory', f'{memory}m', '--memory-swap', f'{memory}m', '--cpus', '1',
                         '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m', '--shm-size', '64m',
                         '-v', str(folder / 'evidence') + ':/evidence',
                         '-v', str(folder / 'browser.py') + ':/browser.py:ro',

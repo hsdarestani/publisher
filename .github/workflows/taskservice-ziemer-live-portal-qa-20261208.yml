@@ -57,14 +57,24 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ziemer-browser"
           cat > "$RUNNER_TEMP/ziemer-browser/Dockerfile" <<'DOCKERFILE'
           FROM python:3.12-slim-bookworm
-          RUN apt-get update && apt-get install -y --no-install-recommends chromium-headless-shell fonts-liberation \
+          ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright XDG_CACHE_HOME=/tmp/qa-cache
+          RUN pip install --no-cache-dir playwright==1.62.0 \
+              && playwright install --with-deps --only-shell chromium \
               && rm -rf /var/lib/apt/lists/* \
-              && pip install --no-cache-dir playwright==1.62.0 \
               && useradd --uid 10001 --create-home qa
           USER qa
-          ENV XDG_CACHE_HOME=/tmp/qa-cache
           DOCKERFILE
           docker build --tag "taskservice-ziemer-browser:$GITHUB_RUN_ID" "$RUNNER_TEMP/ziemer-browser"
+          docker run --rm --read-only --init --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 128 --memory 216m --memory-swap 216m --cpus 1 --shm-size 64m \
+            --tmpfs /tmp:rw,nosuid,nodev,size=128m "taskservice-ziemer-browser:$GITHUB_RUN_ID" \
+            python -I -c 'from playwright.sync_api import sync_playwright; from tempfile import TemporaryDirectory
+          with sync_playwright() as p, TemporaryDirectory() as profile:
+              with p.chromium.launch_persistent_context(profile, args=["--disable-gpu", "--renderer-process-limit=1"], timeout=20000) as c:
+                  page = c.pages[0]
+                  page.goto("https://taskservice.smarbiz.sbs/", wait_until="domcontentloaded", timeout=20000)
+                  page.get_by_role("heading", level=1, name="Elektroservice. Durchgängig organisiert.").wait_for(timeout=12000)
+                  assert page.screenshot(timeout=12000).startswith(b"\x89PNG")'
       - name: Capture the four live signed-in portals of one disposable synthetic case
         env:
           HOST: ${{ secrets.HOST }}
@@ -96,8 +106,9 @@ jobs:
           def open_portal(playwright, profile, view, width=1440, height=900):
               context = playwright.chromium.launch_persistent_context(
                   profile, viewport={'width': width, 'height': height}, locale='de-DE', timezone_id='Europe/Berlin',
-                  color_scheme='light', reduced_motion='reduce', executable_path='/usr/bin/chromium-headless-shell',
-                  args=['--no-zygote', '--single-process', '--disable-gpu'], timeout=20000)
+                  color_scheme='light', reduced_motion='reduce',
+                  args=['--disable-gpu', '--renderer-process-limit=1'], timeout=20000)
+              print('LIVE_BROWSER_CONTEXT=' + view['name'], flush=True)
               context.add_cookies([{'name': view['cookie_name'], 'value': view['cookie_value'],
                                     'url': origin + '/', 'secure': True, 'httpOnly': True, 'sameSite': 'Lax'}])
               page = context.pages[0] if context.pages else context.new_page()
@@ -105,6 +116,7 @@ jobs:
               assert answer and answer.ok
               expect(page.get_by_role('main').get_by_role('heading', level=1, name=view['heading'], exact=True)).to_be_visible(timeout=12000)
               expect(page.get_by_role('button', name='Abmelden', exact=True)).to_be_visible()
+              print('LIVE_BROWSER_SIGNED_IN=' + view['name'], flush=True)
               return context, page
 
           payload = json.loads(sys.stdin.readline())
@@ -152,7 +164,8 @@ jobs:
           def browser_stages(output):
               screens = ('platform', 'company', 'technician', 'customer-account', 'inspection-review', 'platform-onboarding')
               safe_stages = {'LIVE_BROWSER_INPUT=read'} | {prefix + name for name in screens
-                                                           for prefix in ('LIVE_SCREEN=', 'LIVE_BROWSER_BEGIN=')}
+                                                           for prefix in ('LIVE_SCREEN=', 'LIVE_BROWSER_BEGIN=',
+                                                                          'LIVE_BROWSER_CONTEXT=', 'LIVE_BROWSER_SIGNED_IN=')}
               if isinstance(output, bytes):
                   output = output.decode(errors='replace')
               for line in (output or '').splitlines():

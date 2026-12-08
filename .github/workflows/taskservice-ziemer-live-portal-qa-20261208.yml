@@ -30,6 +30,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Remove the interrupted ZIEMER test browser
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" root@"$HOST" 'flock -w 15 /run/lock/taskservice-release.lock bash -se' <<'CLEANUP'
+          set -euo pipefail
+          container=9ef0608b9fca
+          image=taskservice-ziemer-browser:48109048099
+          current=$(docker container inspect -f '{{.Config.Image}}' "$container" 2>/dev/null || true)
+          if [[ "$current" == "$image" ]]; then
+            docker rm -f "$container" >/dev/null
+            docker image rm "$image" >/dev/null
+            echo 'PREVIOUS_ZIEMER_QA_CONTAINER=removed'
+          fi
+          CLEANUP
       - name: Build a disposable Chromium evidence runner off-host
         run: |
           set -euo pipefail
@@ -60,6 +81,7 @@ jobs:
           cat > "$bundle/browser.py" <<'PYTHON'
           import json
           import sys
+          from tempfile import TemporaryDirectory
           from urllib.parse import urlsplit
           from playwright.sync_api import expect, sync_playwright
 
@@ -71,53 +93,53 @@ jobs:
               page.screenshot(path='/evidence/' + name + '.png', animations='disabled')
               print('LIVE_SCREEN=' + name, flush=True)
 
-          def open_portal(browser, view, width=1440, height=900):
-              context = browser.new_context(viewport={'width': width, 'height': height},
-                                            locale='de-DE', timezone_id='Europe/Berlin',
-                                            color_scheme='light', reduced_motion='reduce')
+          def open_portal(playwright, profile, view, width=1440, height=900):
+              context = playwright.chromium.launch_persistent_context(
+                  profile, viewport={'width': width, 'height': height}, locale='de-DE', timezone_id='Europe/Berlin',
+                  color_scheme='light', reduced_motion='reduce', executable_path='/usr/bin/chromium-headless-shell',
+                  args=['--no-zygote', '--single-process', '--disable-gpu'], timeout=20000)
               context.add_cookies([{'name': view['cookie_name'], 'value': view['cookie_value'],
                                     'url': origin + '/', 'secure': True, 'httpOnly': True, 'sameSite': 'Lax'}])
-              page = context.new_page()
+              page = context.pages[0] if context.pages else context.new_page()
               answer = page.goto(origin + view['route'], wait_until='domcontentloaded', timeout=20000)
               assert answer and answer.ok
-              expect(page.get_by_role('main').get_by_role('heading', name=view['heading'], exact=True)).to_be_visible(timeout=12000)
+              expect(page.get_by_role('main').get_by_role('heading', level=1, name=view['heading'], exact=True)).to_be_visible(timeout=12000)
               expect(page.get_by_role('button', name='Abmelden', exact=True)).to_be_visible()
               return context, page
 
-          payload = json.load(sys.stdin)
-          def launch(playwright):
-              return playwright.chromium.launch(executable_path='/usr/bin/chromium-headless-shell',
-                                                args=['--no-zygote', '--single-process', '--disable-gpu'])
-
+          payload = json.loads(sys.stdin.readline())
+          print('LIVE_BROWSER_INPUT=read', flush=True)
           with sync_playwright() as playwright:
               for view in payload['views']:
-                  browser = launch(playwright)
-                  context, page = open_portal(browser, view)
-                  try:
-                      if view['name'] == 'platform':
-                          expect(page.get_by_role('heading', name='Aktuelle Unternehmen', exact=True)).to_be_visible()
-                      else:
-                          case = page.get_by_role('main').locator('a[href*="/anfragen/' + payload['request'] + '"]')
-                          expect(case.filter(has_text=payload['title']).first).to_be_visible(timeout=12000)
-                      archive(page, view['name'])
-                      if view['name'] == 'company':
-                          page.goto(origin + view['route'] + '/anfragen/' + payload['request'], wait_until='domcontentloaded')
-                          page.get_by_role('tab', name='Elektroprüfung', exact=True).click()
-                          expect(page.locator('.inspection-panel').get_by_role('heading', name='Elektroprüfung')).to_be_visible()
-                          expect(page.get_by_text('Maßnahmen geprüft', exact=False).first).to_be_visible()
-                          archive(page, 'inspection-review')
-                  finally:
-                      browser.close()
+                  print('LIVE_BROWSER_BEGIN=' + view['name'], flush=True)
+                  with TemporaryDirectory() as profile:
+                      context, page = open_portal(playwright, profile, view)
+                      try:
+                          if view['name'] == 'platform':
+                              expect(page.get_by_role('heading', name='Aktuelle Unternehmen', exact=True)).to_be_visible()
+                          else:
+                              case = page.get_by_role('main').locator('a[href*="/anfragen/' + payload['request'] + '"]')
+                              expect(case.filter(has_text=payload['title']).first).to_be_visible(timeout=12000)
+                          archive(page, view['name'])
+                          if view['name'] == 'company':
+                              page.goto(origin + view['route'] + '/anfragen/' + payload['request'], wait_until='domcontentloaded')
+                              page.get_by_role('tab', name='Elektroprüfung', exact=True).click()
+                              expect(page.locator('.inspection-panel').get_by_role('heading', name='Elektroprüfung')).to_be_visible()
+                              expect(page.get_by_text('Maßnahmen geprüft', exact=False).first).to_be_visible()
+                              archive(page, 'inspection-review')
+                      finally:
+                          context.close()
               platform = dict(payload['views'][0], route='/plattform#companies', heading='Unternehmen')
-              browser = launch(playwright)
-              context, page = open_portal(browser, platform, 390, 844)
-              try:
-                  page.get_by_role('searchbox', name='Unternehmen suchen').fill(payload['company'])
-                  page.get_by_role('button', name='Suchen', exact=True).click()
-                  expect(page.get_by_text(payload['company'], exact=True).first).to_be_visible(timeout=12000)
-                  archive(page, 'platform-onboarding')
-              finally:
-                  browser.close()
+              print('LIVE_BROWSER_BEGIN=platform-onboarding', flush=True)
+              with TemporaryDirectory() as profile:
+                  context, page = open_portal(playwright, profile, platform, 390, 844)
+                  try:
+                      page.get_by_role('searchbox', name='Unternehmen suchen').fill(payload['company'])
+                      page.get_by_role('button', name='Suchen', exact=True).click()
+                      expect(page.get_by_text(payload['company'], exact=True).first).to_be_visible(timeout=12000)
+                      archive(page, 'platform-onboarding')
+                  finally:
+                      context.close()
           PYTHON
           cat > "$bundle/prepare.py" <<'PYTHON'
           import json
@@ -127,6 +149,16 @@ jobs:
           from urllib.request import HTTPCookieProcessor
 
           title = 'Wiederkehrende Prüfung der Unterverteilung EG · DEMO'
+          def browser_stages(output):
+              screens = ('platform', 'company', 'technician', 'customer-account', 'inspection-review', 'platform-onboarding')
+              safe_stages = {'LIVE_BROWSER_INPUT=read'} | {prefix + name for name in screens
+                                                           for prefix in ('LIVE_SCREEN=', 'LIVE_BROWSER_BEGIN=')}
+              if isinstance(output, bytes):
+                  output = output.decode(errors='replace')
+              for line in (output or '').splitlines():
+                  if line in safe_stages:
+                      print(line, flush=True)
+
           def capture(owner, admin, tech, recipient, slug, path):
               company = 'Elektroservice Rhein-Main · DEMO ' + slug[-10:]
               base = '/unternehmen/' + slug
@@ -149,23 +181,26 @@ jobs:
                   cookie = next(c for c in jar if c.name == cookie_name and c.domain == 'taskservice.smarbiz.sbs' and c.secure)
                   views.append(dict(name=name, route=route, heading=heading, cookie_name=cookie_name, cookie_value=cookie.value))
               folder = Path(__file__).parent
-              runner = ('docker', 'run', '--rm', '-i', '--pull', 'never', '--read-only', '--init',
+              container = os.environ['TASKSERVICE_ZIEMER_CONTAINER']
+              runner = ('docker', 'run', '--rm', '-i', '--name', container, '--pull', 'never', '--read-only', '--init',
                         '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--pids-limit', '128',
                         '--memory', f'{memory}m', '--memory-swap', f'{memory}m', '--cpus', '1',
                         '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m', '--shm-size', '64m',
                         '-v', str(folder / 'evidence') + ':/evidence',
                         '-v', str(folder / 'browser.py') + ':/browser.py:ro',
                         os.environ['TASKSERVICE_ZIEMER_BROWSER'], 'python', '-I', '/browser.py')
-              result = subprocess.run(runner, input=json.dumps(dict(views=views, company=company, title=title,
-                                      request=path.rsplit('/',1)[1])), text=True, capture_output=True, timeout=160)
-              safe_stages = {'LIVE_SCREEN=' + name for name in ('platform', 'company', 'technician', 'customer-account',
-                                                                'inspection-review', 'platform-onboarding')}
-              for line in result.stdout.splitlines():
-                  if line in safe_stages:
-                      print(line, flush=True)
+              body = json.dumps(dict(views=views, company=company, title=title, request=path.rsplit('/',1)[1])) + '\n'
+              try:
+                  result = subprocess.run(runner, input=body, text=True, capture_output=True, timeout=210)
+              except subprocess.TimeoutExpired as error:
+                  browser_stages(error.stdout)
+                  subprocess.run(('docker', 'rm', '-f', container), stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, timeout=15, check=True)
+                  raise RuntimeError('Live Chromium capture exceeded its deadline') from None
+              browser_stages(result.stdout)
               if result.returncode:
                   # Browser diagnostics can contain session details. Report only fixed stage names.
-                  raise RuntimeError('Live signed-in Chromium verification failed')
+                  raise RuntimeError(f'Live signed-in Chromium verification failed (exit {result.returncode})')
               print('LIVE_SIGNED_IN_BROWSER_VIEWS=verified', flush=True)
 
           if __name__ == '__main__':
@@ -203,8 +238,9 @@ jobs:
               set -euo pipefail
               umask 077
               export TASKSERVICE_ZIEMER_BROWSER="$1"
+              export TASKSERVICE_ZIEMER_CONTAINER="taskservice-ziemer-qa-${1##*:}"
               dir=$(mktemp -d)
-              trap "rm -rf -- \"$dir\"; docker image rm \"$TASKSERVICE_ZIEMER_BROWSER\" >&2 || true" EXIT
+              trap "docker rm -f \"$TASKSERVICE_ZIEMER_CONTAINER\" >/dev/null 2>&1 || true; rm -rf -- \"$dir\"; docker image rm \"$TASKSERVICE_ZIEMER_BROWSER\" >&2 || true" EXIT
               tar --no-same-owner -C "$dir" -xf -
               mkdir "$dir/evidence"
               chown 10001:10001 "$dir/evidence"

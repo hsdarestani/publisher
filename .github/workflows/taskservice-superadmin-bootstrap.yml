@@ -42,13 +42,13 @@ jobs:
           set +x
           set -euo pipefail
           source ops/taskservice/publisher-ssh.sh
-          python3 -I - <<'PYTHON' | "${SSH[@]}" root@"$HOST" '
+          if ! python3 -I - <<'PYTHON' | "${SSH[@]}" root@"$HOST" '
             set -eu
             cd /opt/taskservice
             flock -w 15 /run/lock/taskservice-release.lock sh -ec '\''
               docker exec taskservice-api-1 sh -ec "test \"\$Identity__Mode\" = native"
               exec docker compose -p taskservice -f compose.yaml -f compose-lowmem.experimental.yaml \
-                run --rm -T -e DataProtection__KeyDirectory=/var/lib/taskservice/keys \
+                run --rm --no-deps --pull never -T -e DataProtection__KeyDirectory=/var/lib/taskservice/keys \
                 -v taskservice_keys:/var/lib/taskservice/keys migrate native-account
             '\'' >/dev/null 2>&1
           '
@@ -64,4 +64,8 @@ jobs:
               raise SystemExit("Set both bootstrap secrets and check the password length for the chosen operation.")
           json.dump({"action": action, "email": email, "password": password}, sys.stdout)
           PYTHON
+          then
+            echo 'TaskService account operation failed. Confirm the enrollment release is live and the selected operation matches the account.' >&2
+            exit 1
+          fi
           echo 'One-time TaskService account operation completed.'

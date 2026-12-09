@@ -1,0 +1,67 @@
+name: TaskService one-time Super Admin bootstrap
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Create a new account or recover an existing account with its current authenticator
+        type: choice
+        options:
+          - enroll
+          - recover
+        default: enroll
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    if: github.repository == 'hsdarestani/publisher' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the one-time native account operation
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          TASKSERVICE_SUPERADMIN_EMAIL: ${{ secrets.TASKSERVICE_SUPERADMIN_EMAIL }}
+          TASKSERVICE_SUPERADMIN_PASSWORD: ${{ secrets.TASKSERVICE_SUPERADMIN_PASSWORD }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set +x
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          python3 -I - <<'PYTHON' | "${SSH[@]}" root@"$HOST" '
+            set -eu
+            cd /opt/taskservice
+            flock -w 15 /run/lock/taskservice-release.lock sh -ec '\''
+              docker exec taskservice-api-1 sh -ec "test \"\$Identity__Mode\" = native"
+              exec docker compose -p taskservice -f compose.yaml -f compose-lowmem.experimental.yaml \
+                run --rm -T -e DataProtection__KeyDirectory=/var/lib/taskservice/keys \
+                -v taskservice_keys:/var/lib/taskservice/keys migrate native-account
+            '\'' >/dev/null 2>&1
+          '
+          import json
+          import os
+          import sys
+
+          email = os.environ.get("TASKSERVICE_SUPERADMIN_EMAIL", "")
+          password = os.environ.get("TASKSERVICE_SUPERADMIN_PASSWORD", "")
+          action = {"enroll": "bootstrap-platform", "recover": "recover-platform"}.get(os.environ.get("OPERATION"))
+          minimum = 32 if action == "bootstrap-platform" else 12
+          if not action or not 1 <= len(email.strip()) <= 254 or not minimum <= len(password) <= 128:
+              raise SystemExit("Set both bootstrap secrets and check the password length for the chosen operation.")
+          json.dump({"action": action, "email": email, "password": password}, sys.stdout)
+          PYTHON
+          echo 'One-time TaskService account operation completed.'

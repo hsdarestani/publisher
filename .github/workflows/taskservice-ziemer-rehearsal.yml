@@ -1,0 +1,65 @@
+name: TaskService ZIEMER signed-in browser rehearsal
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Exact validated TaskService revision already deployed to the synthetic demo
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+
+jobs:
+  rehearsal:
+    if: github.repository == 'hsdarestani/publisher' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Chromium off the TaskService host
+        run: |
+          python3 -m pip install playwright==1.62.0
+          python3 -m playwright install --with-deps --only-shell chromium
+      - name: Rehearse the four synthetic role views and the customer download
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          TASKSERVICE_REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          [[ "$TASKSERVICE_REVISION" =~ ^[a-f0-9]{40}$ ]]
+          source ops/taskservice/publisher-ssh.sh
+          bundle=$(tar -czf - -C ops/taskservice v32-authenticated-smoke.py v32-hosted-inspection.py \
+            --transform='s|^ziemer/||' ziemer/prepare_fixture.py ziemer/open_rehearsal.py | base64 -w0)
+          remote='
+            set -eu
+            umask 077
+            dir=$(mktemp -d)
+            trap "rm -rf -- \"$dir\"" EXIT
+            printf "%s" "$1" | base64 -d | tar --no-same-owner -C "$dir" -xzf -
+            cd /opt/taskservice
+            flock -w 15 /run/lock/taskservice-release.lock python3 -E "$dir/open_rehearsal.py" "$2"
+          '
+          printf -v command 'bash -ec %q -- %q %q' "$remote" "$bundle" "$TASKSERVICE_REVISION"
+          python3 -I ops/taskservice/ziemer/capture_rehearsal.py "$RUNNER_TEMP/ziemer-verified" \
+            "${SSH[@]}" root@"$HOST" "$command"
+      - name: Save synthetic portal screenshots and the recipient PDF
+        uses: actions/upload-artifact@v4
+        with:
+          name: taskservice-ziemer-verified-live-portal-evidence
+          path: |
+            ${{ runner.temp }}/ziemer-verified/*.png
+            ${{ runner.temp }}/ziemer-verified/inspection-customer-copy.pdf
+          if-no-files-found: error
+          retention-days: 7

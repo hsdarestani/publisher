@@ -48,6 +48,25 @@ class BrowserEvidenceTest(unittest.TestCase):
         self.assertIn("signed_in=false", output.getvalue())
         self.assertNotIn("private", output.getvalue())
 
+    def test_viewport_check_waits_for_frames_and_rejects_persistent_overflow(self):
+        for dimensions, expected in (({"viewport": 390, "document": 390}, True),
+                                     ({"viewport": 390, "document": 491}, False),
+                                     ({"viewport": 491, "document": 491}, False)):
+            calls = []
+            def evaluate(expression):
+                calls.append(expression)
+                return dimensions if "scrollWidth" in expression else None
+            page = SimpleNamespace(evaluate=evaluate)
+            with self.subTest(dimensions=dimensions), redirect_stdout(StringIO()):
+                if expected:
+                    self.assertEqual(browser_evidence.require_viewport_fit(page, "showroom", "light", 390, 844), dimensions)
+                else:
+                    with self.assertRaises(browser_evidence.BrowserEvidenceError):
+                        browser_evidence.require_viewport_fit(page, "showroom", "light", 390, 844)
+            self.assertEqual(calls[0], "document.fonts.ready")
+            self.assertIn("requestAnimationFrame(() => requestAnimationFrame", calls[1])
+            self.assertIn("scrollWidth", calls[2])
+
     def test_failed_browser_check_does_not_log_private_exception(self):
         output = StringIO()
         with redirect_stdout(output), self.assertRaises(browser_evidence.BrowserEvidenceError):

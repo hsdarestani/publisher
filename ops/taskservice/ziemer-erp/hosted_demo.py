@@ -283,8 +283,9 @@ def run(state):
         for name in stage.BUNDLE:
             stage.protected(BUNDLE / name)
         print(f"HOSTED_ERP_HELD_MAIL_BEGIN role={role} purpose={purpose}", file=sys.stderr, flush=True)
-        url = urlsplit(capture(api_id, BUNDLE, state["tenant"], state["slug"], state["company"],
-                               users[role]["email"], purpose))
+        with stage.readable_capture_bundle(BUNDLE) as bundle:
+            url = urlsplit(capture(api_id, bundle, state["tenant"], state["slug"], state["company"],
+                                   users[role]["email"], purpose))
         print(f"HOSTED_ERP_HELD_MAIL=verified role={role} purpose={purpose}", file=sys.stderr, flush=True)
         return url.path.rsplit("/", 1)[-1], url.fragment
 

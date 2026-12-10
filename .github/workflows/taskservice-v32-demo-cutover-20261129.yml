@@ -4,6 +4,8 @@ on:
     paths:
       - '.github/workflows/taskservice-v32-demo-cutover-20261129.yml'
       - 'ops/taskservice/*migration.py'
+      - 'ops/taskservice/host-release.sh'
+      - 'ops/taskservice/test_demo_scope.py'
   workflow_dispatch:
     inputs:
       source_pr:

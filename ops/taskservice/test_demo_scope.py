@@ -61,6 +61,36 @@ curl() { printf '%s' "$DEMO_SESSION"; }
                          ["CAPACITY_BLOCKER=host_memory", "CAPACITY_BLOCKER=taskservice_slice_memory",
                           "CAPACITY_BLOCKER=database_disk"])
 
+    def test_checkpoint_retains_hard_cap_and_reserves_demo_growth(self):
+        mib = 1024**2
+        old_cap = 32 * mib
+        max_demo = 2 * old_cap
+
+        def verify(backup_scope, size, **overrides):
+            extra = max(0, size - old_cap) if backup_scope == "demo_local" else 0
+            remaining = dict(disk=3 * size + 256 * mib + 1, host=256 * mib + extra + 1,
+                             scope=128 * mib + extra + 1, database=64 * mib + extra + 1, tasks=16)
+            remaining.update(overrides)
+            return subprocess.run(
+                ["bash", "-eu", "-c", capacity + 'checkpoint_capacity "$@"', "--", backup_scope, str(size),
+                 *map(str, remaining.values())], text=True, capture_output=True,
+            )
+
+        observed = 33_609_407
+        passed = verify("demo_local", observed, disk=60_250_419_200, host=604_004_352, scope=620_797_952)
+        self.assertEqual(passed.returncode, 0)
+        self.assertIn("extra_reserve=54975", passed.stdout)
+        self.assertEqual(verify("off_host", old_cap).returncode, 0)
+        self.assertEqual(verify("off_host", old_cap + 1).returncode, 1)
+        self.assertEqual(verify("demo_local", max_demo).returncode, 0)
+        self.assertEqual(verify("demo_local", max_demo + 1).returncode, 1)
+
+        extra = observed - old_cap
+        for metric, minimum in [("disk", 3 * observed + 256 * mib), ("host", 256 * mib + extra),
+                                ("scope", 128 * mib + extra), ("database", 64 * mib + extra), ("tasks", 15)]:
+            with self.subTest(metric=metric):
+                self.assertEqual(verify("demo_local", observed, **{metric: minimum}).returncode, 1)
+
     def test_capacity_breakdown_reports_numeric_memory_samples(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

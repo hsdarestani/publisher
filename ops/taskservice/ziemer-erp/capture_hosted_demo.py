@@ -59,10 +59,20 @@ def capture_responsive(page, output, name):
             for width, height in ((1440, 900), (390, 844)):
                 page.set_viewport_size({"width": width, "height": height})
                 page.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
-                if not page.evaluate("document.documentElement.scrollWidth <= innerWidth"):
-                    raise BrowserEvidenceError("Hosted workspace exceeds the viewport")
-                page.screenshot(path=output / f"commercial-{name}-{mode}-{width}x{height}-live.png",
-                                animations="disabled")
+                with browser_step(name, f"responsive_{mode}_{width}x{height}"):
+                    # Fonts can settle after a navigation or viewport change.
+                    page.evaluate("document.fonts.ready")
+                    dimensions = page.evaluate("""() => ({
+                        viewport: innerWidth,
+                        document: document.documentElement.scrollWidth
+                    })""")
+                    print(f"HOSTED_RESPONSIVE view={name} theme={mode} viewport={width}x{height} "
+                          f"inner_width={dimensions['viewport']} scroll_width={dimensions['document']}",
+                          flush=True)
+                    if dimensions["document"] > dimensions["viewport"]:
+                        raise BrowserEvidenceError("Hosted workspace exceeds the viewport")
+                    page.screenshot(path=output / f"commercial-{name}-{mode}-{width}x{height}-live.png",
+                                    animations="disabled")
     finally:
         page.set_viewport_size(viewport)
         appearance.select_option(preference)

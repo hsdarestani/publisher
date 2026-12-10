@@ -34,6 +34,17 @@ def require_navigation(response, actual_url, expected_url):
         raise BrowserEvidenceError("Unexpected portal navigation")
 
 
+def require_browser_session(response, expected_signed_in):
+    # The detail layout does not render a logout button. Prove the browser's
+    # actual session through the canonical session endpoint without logging it.
+    if not response.ok:
+        raise BrowserEvidenceError("Browser session request failed")
+    payload = response.json()
+    if not isinstance(payload, dict) or payload.get("signedIn") is not expected_signed_in:
+        raise BrowserEvidenceError("Unexpected browser authentication state")
+    print(f"HOSTED_ERP_BROWSER_SESSION signed_in={str(expected_signed_in).lower()}", flush=True)
+
+
 def capture(browser, fixture, output):
     from playwright.sync_api import expect
 
@@ -77,10 +88,16 @@ def capture(browser, fixture, output):
 
             page.on("response", report_response)
             with browser_step(name, "navigation"):
-                response = page.goto(ORIGIN + routes[name], wait_until="domcontentloaded", timeout=25000)
-                require_navigation(response, page.url, ORIGIN + routes[name])
-            if role:
-                with browser_step(name, "signed_in"):
+                with page.expect_response(lambda response: response.url == ORIGIN + "/api/v1/session",
+                                          timeout=25000) as session_response:
+                    response = page.goto(ORIGIN + routes[name], wait_until="domcontentloaded", timeout=25000)
+                    require_navigation(response, page.url, ORIGIN + routes[name])
+            with browser_step(name, "session"):
+                require_browser_session(session_response.value, role is not None)
+            # Only the account home and workforce workspace expose a logout
+            # button. Request detail uses CustomerHeader without this control.
+            if name in ("kundenportal", "erp-betrieb"):
+                with browser_step(name, "account_logout_control"):
                     expect(page.get_by_role("button", name="Abmelden", exact=True)).to_be_visible(timeout=20000)
             if name == "kundenportal":
                 expect(page.get_by_role("heading", name="ERP-Dokumente", exact=True)).to_be_visible()
@@ -112,7 +129,10 @@ def capture(browser, fixture, output):
             elif name == "selbstregistrierung":
                 expect(page.get_by_role("heading", name="Zugang als Bestandskunde beantragen", exact=True)).to_be_visible()
             else:
-                expect(page.get_by_text("Als ERP-Kunde verknüpft", exact=True)).to_be_visible()
+                with browser_step(name, "prospect_request_title"):
+                    expect(page.get_by_role("heading", name="Erstanfrage zur Anlagenwartung", exact=True)).to_be_visible(timeout=20000)
+                with browser_step(name, "prospect_conversion"):
+                    expect(page.get_by_text("Als ERP-Kunde verknüpft", exact=True)).to_be_visible(timeout=20000)
             with browser_step(name, "screenshot"):
                 page.screenshot(path=output / f"{name}.png", full_page=True, animations="disabled")
             print(f"HOSTED_ERP_BROWSER_VERIFIED={name}", flush=True)

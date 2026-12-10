@@ -66,7 +66,7 @@ with sync_playwright() as p:
         page.screenshot(path=output / f"customer-{width}.png", full_page=True, animations="disabled")
         page.get_by_role("combobox", name="Darstellung").select_option("dark")
         expect(page.locator("html")).to_have_attribute("data-theme", "dark")
-        expect(page.locator(".customer-header")).to_have_css("background-color", "rgb(24, 35, 48)")
+        expect(page.locator(".customer-header")).to_have_css("background-color", "rgb(19, 30, 49)")
         page.get_by_role("combobox", name="Sprache").select_option("en")
         expect(page.locator("html")).to_have_attribute("lang", "en")
         expect(page.get_by_role("heading", name="Request electrical service")).to_be_visible()

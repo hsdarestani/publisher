@@ -8,6 +8,7 @@ on:
       - 'ops/taskservice/test_demo_scope.py'
       - 'ops/taskservice/ziemer-erp/hosted_demo.py'
       - 'ops/taskservice/ziemer-erp/capture_hosted_demo.py'
+      - 'ops/taskservice/ui-recovery-live-smoke.py'
       - 'ops/taskservice/commercial-release.json'
   push:
     branches: [main]

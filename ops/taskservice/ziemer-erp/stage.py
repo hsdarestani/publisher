@@ -54,6 +54,26 @@ def protected(path, directory=False, exact=False):
             + describe(path, mode))
 
 
+@contextmanager
+def readable_capture_bundle(source):
+    """Expose only the compiled helper to the unprivileged, offline container."""
+    protected(PRIVATE, directory=True, exact=True)
+    protected(source, directory=True)
+    with tempfile.TemporaryDirectory(prefix="capture-run-", dir=PRIVATE) as scratch:
+        bundle = Path(scratch)
+        # The protected SSH runner uses umask 077. A bind-mounted directory
+        # must nevertheless be traversable by the container's app user.
+        bundle.chmod(0o755)
+        for name in BUNDLE:
+            if name == "held_mail.py":
+                continue
+            artifact = source / name
+            protected(artifact)
+            require(artifact.stat().st_size > 0, "Empty compiled held-mail helper")
+            replace(bundle / name, artifact.read_bytes(), 0o644)
+        yield bundle
+
+
 def metadata(path):
     try:
         return path.lstat()

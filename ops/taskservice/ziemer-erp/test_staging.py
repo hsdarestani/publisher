@@ -22,6 +22,30 @@ class StagingTest(unittest.TestCase):
         self.identity = {"signing": stage.encoded(b"s" * 32), "management": stage.encoded(b"m" * 32)}
         self.settings = stage.policy(self.origin, self.identity)
 
+    def test_readable_capture_bundle_keeps_private_parent_and_copies_only_helper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            private = Path(directory)
+            private.chmod(0o700)
+            source = private / "capture"
+            source.mkdir(mode=0o700)
+            source.chmod(0o700)
+            for name in stage.BUNDLE:
+                (source / name).write_bytes(b"synthetic helper")
+            (source / "private.json").write_bytes(b"must not be copied")
+            with patch.object(stage, "PRIVATE", private), patch.object(stage, "protected") as protected:
+                with stage.readable_capture_bundle(source) as bundle:
+                    self.assertEqual(stat.S_IMODE(bundle.stat().st_mode), 0o755)
+                    self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o700)
+                    self.assertEqual({p.name for p in bundle.iterdir()}, set(stage.BUNDLE) - {"held_mail.py"})
+                    for path in bundle.iterdir():
+                        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+                        self.assertEqual(path.read_bytes(), b"synthetic helper")
+                    protected.assert_any_call(private, directory=True, exact=True)
+                    protected.assert_any_call(source, directory=True)
+                    protected.assert_any_call(source / "HeldMail.dll")
+                self.assertFalse(bundle.exists())
+
     def test_scoped_digest_and_idempotent_environment(self):
         original = "Demo__Enabled=true\nMail__DeliveryMode=disabled\n"
         staged = stage.managed_environment(original, self.settings)

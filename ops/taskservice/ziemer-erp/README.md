@@ -5,6 +5,16 @@ Run **TaskService ZIEMER synthetic ERP staging** on Publisher main with
 workflow uses the same pinned SSH host and release lock as cutover. It does
 not restart containers, run migrations, modify proxy routing, or send mail.
 
+For the permissions recovery, also set `repair_permissions=true`. The
+run logs the paths, numeric owners, groups and modes before any repair.
+Under the release lock, the opt-in can change the known legacy archive
+owner of `/opt/taskservice` to root while keeping its group and mode. It
+can also remove excess read bits from regular root-owned Compose API and
+worker environment files that the running services do not bind-mount.
+Other ownership, link or write-permission problems fail the same protection
+gates and are reported by path. The Relay and held-mail probes report
+their results separately in the same run.
+
 ## Approved Relay prerequisite
 
 The preflight expects the approved simulator's provisioned canary in

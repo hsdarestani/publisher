@@ -1,7 +1,11 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
+import stat
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -37,6 +41,52 @@ class StagingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as path, patch.object(stage, "RELAY_CONFIG", Path(path) / "missing"):
             with self.assertRaisesRegex(stage.GateError, "Approved synthetic HTTPS Relay configuration missing"):
                 stage.approved_relay()
+
+    def test_permission_error_identifies_path_and_metadata(self):
+        info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=1001, st_gid=128)
+        with patch.object(stage, "metadata", return_value=info):
+            with self.assertRaisesRegex(stage.GateError, "/opt/taskservice uid=1001 gid=128 mode=0755"):
+                stage.protected(stage.PROJECT, directory=True)
+        self.assertTrue(stage.legacy_project_owner(info))
+        info.st_mode = stat.S_IFLNK | 0o755
+        self.assertFalse(stage.legacy_project_owner(info))
+
+    def test_env_repair_excludes_unexpected_ownership_and_links(self):
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_nlink=1)
+        self.assertTrue(stage.exposed_compose_env(info))
+        info.st_nlink = 2
+        self.assertFalse(stage.exposed_compose_env(info))
+        info.st_nlink = 1
+        info.st_uid = 1001
+        self.assertFalse(stage.exposed_compose_env(info))
+        info.st_uid = 0
+        info.st_mode = stat.S_IFREG | 0o664
+        self.assertFalse(stage.exposed_compose_env(info))
+
+    def test_mode_repair_preserves_file_identity_and_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api.env"
+            path.write_bytes(b"synthetic configuration\n")
+            path.chmod(0o644)
+            before = path.stat()
+            with redirect_stdout(StringIO()):
+                stage.repair_existing(path, lambda info: stat.S_IMODE(info.st_mode) == 0o644)
+            after = path.stat()
+            self.assertEqual((after.st_ino, after.st_uid, after.st_gid), (before.st_ino, before.st_uid, before.st_gid))
+            self.assertEqual(stat.S_IMODE(after.st_mode), 0o600)
+            self.assertEqual(path.read_bytes(), b"synthetic configuration\n")
+
+    def test_probe_failure_leaves_next_check_available(self):
+        failures = []
+        output = StringIO()
+        with redirect_stdout(output):
+            with stage.probe(failures, "RELAY", "verified"):
+                raise stage.GateError("approved Relay configuration missing")
+            with stage.probe(failures, "HELD_MAIL", "verified"):
+                pass
+        self.assertEqual(failures, ["RELAY"])
+        self.assertIn("RELAY=blocked", output.getvalue())
+        self.assertIn("HELD_MAIL=verified", output.getvalue())
 
     @patch.object(stage, "checked", return_value=b"93.184.215.14 STREAM example\n")
     @patch.object(stage, "relay_request")

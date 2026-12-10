@@ -11,6 +11,11 @@ on:
         required: true
         default: false
         type: boolean
+      repair_permissions:
+        description: Repair recognized pilot directory ownership and read exposure on the two TaskService Compose env files
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -64,9 +69,12 @@ jobs:
           KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
           HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          REPAIR_PERMISSIONS: ${{ inputs.repair_permissions }}
         run: |
           set -euo pipefail
           source ops/taskservice/publisher-ssh.sh
+          repair=
+          if [[ "$REPAIR_PERMISSIONS" == true ]]; then repair=--repair-permissions; fi
           tar -cf - -C ops/taskservice/ziemer-erp stage.py held_mail.py \
             -C "$RUNNER_TEMP/held-mail" HeldMail.dll HeldMail.deps.json HeldMail.runtimeconfig.json |
             "${SSH[@]}" root@"$HOST" '
@@ -76,5 +84,5 @@ jobs:
               trap '\''rm -rf -- "$dir"'\'' EXIT
               tar --no-same-owner -C "$dir" -xf -
               cd /opt/taskservice
-              flock -w 15 /run/lock/taskservice-release.lock timeout 180 python3 -I "$dir/stage.py"
-            ' | tee -a "$GITHUB_STEP_SUMMARY"
+              flock -w 15 /run/lock/taskservice-release.lock timeout 180 python3 -I "$dir/stage.py" '"$repair" |
+            tee -a "$GITHUB_STEP_SUMMARY"

@@ -136,6 +136,37 @@ class HeldMailTest(unittest.TestCase):
         self.assertFalse(held_mail.valid_link(self.link, "demo", "invite"))
         self.assertFalse(held_mail.valid_link(self.link.replace("https:", "http:"), self.slug, "invite"))
 
+    @patch.object(held_mail.subprocess, "run")
+    def test_host_failure_reports_only_fixed_label_and_status(self, run):
+        run.return_value = SimpleNamespace(returncode=125, stdout=b"private token", stderr=b"private payload")
+        with self.assertRaisesRegex(held_mail.HostOperationError, r"Held-mail helper capture failed \(status=125\)") as caught:
+            held_mail.checked(("docker", "run"), operation="Held-mail helper capture")
+        self.assertNotIn("private", str(caught.exception))
+
+    @patch.object(held_mail, "runtime")
+    @patch.object(held_mail, "checked", return_value=b"encrypted-candidate\n")
+    def test_capture_distinguishes_no_match_and_helper_error(self, query, runtime):
+        tenant = "8efad6bc-1a5b-45d2-8d46-aabae80312c5"
+        company = "2efad6bc-1a5b-45d2-8d46-aabae80312c5"
+        runtime.side_effect = held_mail.HostOperationError("Held-mail helper capture", 3)
+        with self.assertRaisesRegex(RuntimeError, r"No matching held-mail message \(purpose=invite, candidates=1\)"):
+            held_mail.capture("api", "/capture", tenant, self.slug, company, self.recipient, "invite")
+        runtime.side_effect = held_mail.HostOperationError("Held-mail helper capture", 137)
+        with self.assertRaisesRegex(RuntimeError, r"status=137.*candidates=1"):
+            held_mail.capture("api", "/capture", tenant, self.slug, company, self.recipient, "invite")
+        query.return_value = b""
+        with self.assertRaisesRegex(RuntimeError, "No held-mail entries"):
+            held_mail.capture("api", "/capture", tenant, self.slug, company, self.recipient, "invite")
+        self.assertEqual(runtime.call_count, 2)
+
+    @patch.object(held_mail, "checked")
+    def test_capture_rejects_unscoped_recipient_and_slug(self, query):
+        tenant = "8efad6bc-1a5b-45d2-8d46-aabae80312c5"
+        for slug, recipient in (("demo", self.recipient), (self.slug, "real@example.com")):
+            with self.assertRaisesRegex(ValueError, "Invalid synthetic capture scope"):
+                held_mail.capture("api", "/capture", tenant, slug, tenant, recipient, "invite")
+        query.assert_not_called()
+
     @patch.object(held_mail, "capture")
     def test_mailbox_requires_key_and_exact_recipient(self, capture):
         capture.return_value = self.link

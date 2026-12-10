@@ -68,17 +68,36 @@ def capture(browser, fixture, output):
     print("HOSTED_ERP_BROWSER_AND_SCREENSHOTS=verified", flush=True)
 
 
+class HostAcceptanceError(RuntimeError):
+    pass
+
+
+class HostProtocolError(RuntimeError):
+    pass
+
+
 def main(output, ssh):
     output.mkdir()
     with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as host:
         try:
-            fixture = json.loads(host.stdout.readline())
+            line = host.stdout.readline()
+            if not line:
+                host.stdin.close()
+                status = host.wait(timeout=45)
+                # The remote script already emits scoped diagnostics to stderr.
+                print(f"HOSTED_ERP_REMOTE_EXIT={status}", flush=True)
+                raise HostAcceptanceError("Host did not return acceptance evidence")
+            try:
+                fixture = json.loads(line)
+            except (ValueError, UnicodeError):
+                raise HostProtocolError("Host returned invalid acceptance evidence") from None
             with sync_playwright() as playwright, playwright.chromium.launch(timeout=20000) as browser:
                 capture(browser, fixture, output)
         finally:
-            host.stdin.close()
+            if not host.stdin.closed:
+                host.stdin.close()
         if host.wait(timeout=45):
-            raise RuntimeError("Host acceptance or session revocation failed")
+            raise HostAcceptanceError("Host acceptance or session revocation failed")
 
 
 if __name__ == "__main__":

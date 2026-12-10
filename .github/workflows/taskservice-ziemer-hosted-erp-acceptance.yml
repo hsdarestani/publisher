@@ -4,6 +4,11 @@ on:
     branches: [main]
     paths: ['.github/workflows/taskservice-ziemer-hosted-erp-acceptance.yml']
   workflow_dispatch:
+    inputs:
+      presenter_revision:
+        description: Exact deployed revision for the commercial fixture refresh
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -29,6 +34,7 @@ jobs:
           "$RUNNER_TEMP/ziemer-browser/bin/python" -m playwright install --with-deps --only-shell chromium
       - name: Provision the synthetic demo and capture signed-in acceptance
         env:
+          PRESENTER_REVISION: ${{ inputs.presenter_revision }}
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
           KEY: ${{ secrets.SSH_PRIVATE_KEY }}
@@ -48,13 +54,18 @@ jobs:
             trap "rm -rf -- \"$dir\"" EXIT
             printf "%s" "$1" | base64 -d | tar --no-same-owner -C "$dir" -xzf -
             cd /opt/taskservice
-            flock -w 15 /run/lock/taskservice-release.lock timeout 550 python3 -I "$dir/hosted_demo.py" "$2"
+            flock -w 15 /run/lock/taskservice-release.lock timeout 550 python3 -I "$dir/hosted_demo.py" "${@:2}"
           '
-          printf -v command 'bash -ec %q -- %q %q' "$remote" "$bundle" prepare
-          "${SSH[@]}" root@"$HOST" "$command" > "$tmp/relay-binding.json"
-          python3 -I ops/taskservice/ziemer-erp/deploy_relay.py bind-hosted-demo "$tmp/relay-binding.json"
-          rm -- "$tmp/relay-binding.json"
-          printf -v command 'bash -ec %q -- %q %q' "$remote" "$bundle" accept
+          if [[ -n $PRESENTER_REVISION ]]; then
+            [[ "$PRESENTER_REVISION" =~ ^[a-f0-9]{40}$ ]]
+            printf -v command 'bash -ec %q -- %q %q %q' "$remote" "$bundle" present "$PRESENTER_REVISION"
+          else
+            printf -v command 'bash -ec %q -- %q %q' "$remote" "$bundle" prepare
+            "${SSH[@]}" root@"$HOST" "$command" > "$tmp/relay-binding.json"
+            python3 -I ops/taskservice/ziemer-erp/deploy_relay.py bind-hosted-demo "$tmp/relay-binding.json"
+            rm -- "$tmp/relay-binding.json"
+            printf -v command 'bash -ec %q -- %q %q' "$remote" "$bundle" accept
+          fi
           "$RUNNER_TEMP/ziemer-browser/bin/python" -I ops/taskservice/ziemer-erp/capture_hosted_demo.py "$RUNNER_TEMP/ziemer-live" \
             "${SSH[@]}" root@"$HOST" "$command"
           python3 - "$RUNNER_TEMP/ziemer-live/abnahme.json" <<'PY' >> "$GITHUB_STEP_SUMMARY"

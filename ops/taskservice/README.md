@@ -17,3 +17,20 @@ A manual `demo_local` release or rehearsal is available only when the operator e
 The production-environment capacity adjustment trials `MemoryHigh=1856 MiB` and `MemoryMax=2048 MiB` through the existing Publisher SSH workflow. Container caps and existing swap settings are retained for measurement. The TaskService API readiness probe checks the scanner and configured signature-age policy. The operation also checks ClamAV PING, PostgreSQL, the worker, Publisher, Reimflow, additional public routes and baseline running containers. Six samples report host and slice memory and I/O pressure, available memory, swap and OOM counters before the settings are persisted. Run the existing release preflight and isolated restore for release-specific headroom evidence.
 
 The root-only directory printed as `BASELINE_RECORD` contains the preceding effective unit configuration, both saved property drop-ins, container status and capacity snapshots. A failed trial restores the previous settings if usage permits a safe return to the former hard cap. If the run reports deferred live rollback, use the existing `/run/lock/taskservice-release.lock` and record that run's `memory.high` and `memory.max` before touching the files. Wait until slice usage is below the former cap with at least 32 MiB to spare. Restore the two recorded persistent and runtime drop-ins to `/etc/systemd/system.control/taskservice.slice.d/` and `/run/systemd/system.control/taskservice.slice.d/` respectively, removing only the corresponding drop-ins that were absent in the record. Apply the previous effective values with `systemctl set-property --runtime taskservice.slice MemoryHigh=<old-bytes> MemoryMax=<old-bytes>` before restoring the saved runtime files. Reload systemd and verify both effective cgroup files and application health. A reboot is unnecessary for the trial or its rollback.
+
+## Commercial presentation
+
+The demo cutover workflow also accepts a release request committed to
+`ops/taskservice/commercial-release.json` on Publisher main. The file pins the
+merged TaskService pull request, the exact green PR head and the explicit
+`synthetic_presenter` selection. The protected environment applies the same
+source, capacity, backup, restore, revision and smoke gates as the manual cutover.
+It then binds the existing two dedicated synthetic tenants and opens all six
+demo roles in Chromium using a private test session. Presenter access uses a
+personal platform MFA sign-in and the browser launcher.
+
+If the live rehearsal prospect has been converted, run the protected hosted ERP
+acceptance with the current exact deployed presenter revision. It retains the
+completed case and creates a new review case under a new synthetic account.
+The fixture refresh reconciles the designated scopes only. It leaves other
+tenants and historical requests intact.

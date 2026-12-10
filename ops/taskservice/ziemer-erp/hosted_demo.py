@@ -36,6 +36,7 @@ PDF_TYPE = "application/pdf"
 STATE = stage.PRIVATE / "hosted-demo.json"
 KEY = stage.PRIVATE / "hosted-demo-p256.pem"
 BUNDLE = stage.PRIVATE / "capture"
+STANDALONE_FIXTURE = Path("/opt/taskservice/demo-private/ziemer-v40-presentation.json")
 
 require = stage.require
 checked = stage.checked
@@ -179,25 +180,66 @@ def api_settings(state):
     return settings
 
 
-def configure(state):
+def settings_block(original, name, settings, *, replace_managed=False):
+    begin = "# BEGIN Publisher " + name
+    end = "# END Publisher " + name
+    block = "\n".join([begin, *(f"{key}={value}" for key, value in settings.items()), end])
+    text = original.decode()
+    if begin in text or end in text:
+        require(text.count(begin) == text.count(end) == 1, "Ambiguous managed demo API block")
+        before, _, suffix = text.partition(begin)
+        old, _, after = suffix.partition(end)
+        require(bool(old and after), "Malformed managed demo API block")
+        if not replace_managed:
+            require(begin + old + end == block, "Existing demo API settings need reconciliation")
+            return original
+        existing = {line.partition("=")[0] for line in old.strip().splitlines()}
+        require(existing == set(settings), "Existing presenter settings need reconciliation")
+        outside = before + after
+    else:
+        outside = text
+        before, after = text.rstrip("\n") + "\n\n", "\n"
+    present = {line.partition("=")[0].strip().lower() for line in outside.splitlines()}
+    require(not (present & {key.lower() for key in settings}), "Overlapping hosted demo configuration")
+    return (before + block + after).encode()
+
+
+def presenter_settings(state):
+    standalone = read_private(STANDALONE_FIXTURE)
+    slug = standalone["slug"]
+    require(re.fullmatch(r"qa-inspection-[a-f0-9]{10}", slug) is not None, "Unexpected Standalone fixture")
+    require(re.fullmatch(r"erp-smoke-[a-f0-9]{12}", state["slug"]) is not None, "Unexpected ERP fixture")
+    require(standalone["path"].startswith(f"/tenants/{slug}/requests/"), "Unbound Standalone fixture")
+    emails = {
+        "standalone-admin": standalone["users"]["company"]["email"],
+        "standalone-technician": standalone["users"]["technician"]["email"],
+        "standalone-customer": standalone["users"]["customer-account"]["email"],
+        "erp-admin": state["users"]["admin"]["email"],
+        "erp-customer": state["users"]["owner"]["email"],
+        "erp-prospect": state["users"]["presentationProspect"]["email"],
+    }
+    require(len(set(emails.values())) == len(emails) and all(
+        re.fullmatch(r"[a-z0-9-]+@taskservice-demo[.]invalid", email) for email in emails.values()),
+        "Invalid synthetic presentation account mapping")
+    return {
+        "Demo__Presentation__Enabled": "true",
+        "Demo__Presentation__StandaloneTenant": slug,
+        "Demo__Presentation__ErpTenant": state["slug"],
+        **{f"Demo__Presentation__Accounts__{role.replace('-', '_')}": email for role, email in emails.items()},
+    }
+
+
+def configure(state, presentation=None, revision=None):
     settings = api_settings(state)
     stage.protected(stage.API_ENV, exact=True)
     original = stage.API_ENV.read_bytes()
-    marker = "# BEGIN Publisher ZIEMER hosted acceptance"
-    end = "# END Publisher ZIEMER hosted acceptance"
-    block = [marker, *(f"{key}={value}" for key, value in settings.items()), end]
-    text = original.decode()
-    if marker in text or end in text:
-        require(text.count(marker) == text.count(end) == 1 and "\n".join(block) in text,
-                "Existing demo API settings need reconciliation")
-        updated = original
-    else:
-        present = {line.partition("=")[0].strip().lower() for line in text.splitlines()}
-        require(not (present & {key.lower() for key in settings}), "Overlapping hosted demo configuration")
-        updated = (text.rstrip("\n") + "\n\n" + "\n".join(block) + "\n").encode()
+    updated = settings_block(original, "ZIEMER hosted acceptance", settings)
+    if presentation:
+        updated = settings_block(updated, "TaskService presenter access", presentation, replace_managed=True)
+        settings.update(presentation)
     mode = stage.API_ENV.stat().st_mode & 0o777
     api_id, worker_id = stage.service_id("api"), stage.service_id("worker")
-    stage.verify_demo_services(api_id, worker_id)
+    stage.verify_demo_services(api_id, worker_id, revision)
     services = json.loads(checked((*stage.COMPOSE, "config", "--format", "json")))["services"]
     configured_image = checked(("docker", "image", "inspect", "-f", "{{.Id}}", services["api"]["image"])).strip()
     running_image = checked(("docker", "inspect", "-f", "{{.Image}}", api_id)).strip()
@@ -217,7 +259,7 @@ def configure(state):
         for _ in range(15):
             try:
                 current = stage.service_id("api")
-                stage.verify_demo_services(current, worker_id)
+                stage.verify_demo_services(current, worker_id, revision)
                 checked(("curl", "-fsS", "--max-time", "5", "-o", "/dev/null", ORIGIN + "/health/ready"))
                 return current
             except (RuntimeError, subprocess.SubprocessError, stage.GateError):
@@ -264,8 +306,21 @@ class Portal(hosted.Session):
                     if c.name == name and c.secure and c.domain == "taskservice.smarbiz.sbs")
 
 
-def run(state):
-    configure(state)
+def run(state, revision=None):
+    presentation = revision is not None
+    configure(state, revision=revision)
+    if presentation:
+        probe = Portal()
+        try:
+            require(isinstance(probe.call("/demo"), dict), "The presenter-enabled release is not live")
+        finally:
+            probe.close()
+        if "presentationProspect" not in state["users"]:
+            state["users"]["presentationProspect"] = {
+                "email": f"ziemer-erp-vortrag-{state['slug'][-6:]}@taskservice-demo.invalid",
+                "password": secrets.token_urlsafe(27), "workforce": False
+            }
+            store(state)
     token = access(state)
     tenant_path = ERP + "/tenants/" + state["tenant"]
     portal = "/tenants/" + state["slug"]
@@ -290,9 +345,18 @@ def run(state):
         return url.path.rsplit("/", 1)[-1], url.fragment
 
     def customer(role, number, contact):
-        return {"customerNumber": number, "revision": 1, "name": "Synthetischer ERP-Kunde " + number, "active": True,
-                "contacts": [{"contactReference": contact, "revision": 1, "name": "Demo-Kontakt",
-                              "email": users[role]["email"], "active": True}]}
+        names = {
+            "owner": ("Hansepark Gebäudetechnik GmbH", "Mara Vogt"),
+            "registration": ("Elbwiesen Logistik GmbH", "Leonie Berger"),
+            "prospect": ("Nordbogen Immobilien GmbH", "Sven Neumann"),
+        }
+        business, name = names[role]
+        contacts = [{"contactReference": contact, "revision": 2, "name": name,
+                     "email": users[role]["email"], "active": True}]
+        if role == "owner":
+            contacts.append({"contactReference": "vertretung", "revision": 1, "name": "Julian Keller",
+                             "email": "vertretung-hansepark@taskservice-demo.invalid", "active": True})
+        return {"customerNumber": number, "revision": 2, "name": business, "active": True, "contacts": contacts}
 
     def setting(operator, target, policy):
         current = operator.call(portal + target)
@@ -300,8 +364,14 @@ def run(state):
             operator.send(portal + target, policy, revision=current["revision"])
 
     def submit(title, role, is_prospect=False):
-        stable = str(uuid5(NAMESPACE_URL, ORIGIN + portal + "/" + role))
-        body = {"title": title, "description": "Synthetischer Vorgang zur Prüfung des ERP-Austauschs.",
+        reference = role + "/" + users[role]["email"] if role == "presentationProspect" else role
+        stable = str(uuid5(NAMESPACE_URL, ORIGIN + portal + "/" + reference))
+        descriptions = {
+            "owner": "Am neuen Standort in Hamburg-Billbrook sollen die Lüftungsanlage und ihre Steuerung gewartet werden. Zutritt zum Technikraum ist werktags ab 8 Uhr möglich.",
+            "prospect": "Unser neuer Standort benötigt eine erste Bestandsaufnahme der elektrischen Anlagen. Bitte melden Sie sich mit einem Terminvorschlag.",
+            "presentationProspect": "Für das neue Lager in Bremen-Industriehäfen möchten wir die Unterverteilung und die Sicherheitsbeleuchtung prüfen lassen."
+        }
+        body = {"title": title, "description": descriptions[role],
                 "email": users[role]["email"]}
         if is_prospect:
             service = next(item for item in anonymous.call(portal + "/catalog") if item["id"] == "installation")
@@ -441,25 +511,63 @@ def run(state):
                 and prospect.call(portal + "/erp-documents")["items"] == [], "Converted prospect access was not isolated")
         print("HOSTED_ERP_PROSPECT_CONVERSION=verified", file=sys.stderr, flush=True)
 
+        if presentation:
+            current = state.get("presentationProspectRequest")
+            if current and admin.call(portal + "/requests/" + current)["prospect"]["state"] == "converted":
+                generation = uuid4().hex[:8]
+                state["users"]["presentationProspect"] = {
+                    "email": f"ziemer-erp-vortrag-{generation}@taskservice-demo.invalid",
+                    "password": secrets.token_urlsafe(27), "workforce": False
+                }
+                state.pop("presentationProspectRequest")
+                store(state)
+                current = None
+            if not current:
+                current = submit("Prüfung der Unterverteilung im neuen Lager", "presentationProspect", True)
+                state["presentationProspectRequest"] = current
+                store(state)
+            presentation_user = Portal()
+            stack.callback(presentation_user.close)
+            if not presentation_user.login(users["presentationProspect"]):
+                _, secret = proof("presentationProspect", "prospect")
+                presentation_user.send(portal + "/requests/" + current + "/prospect-claim",
+                                       {"token": secret, "password": users["presentationProspect"]["password"]})
+                require(presentation_user.login(users["presentationProspect"]), "Presentation prospect could not sign in")
+            visible = presentation_user.call(portal + "/requests/" + current)
+            require(visible["prospect"]["state"] != "converted", "The presentation prospect was already converted")
+            configure(state, presenter_settings(state), revision=revision)
+            platform = Portal(True)
+            stack.callback(platform.close)
+            require(platform.login(hosted.smoke.credentials("platform")), "Synthetic platform verification login failed")
+            require(len(platform.call("/platform/demo")["roles"]) == 6, "Expected six scoped demo roles")
+            print("COMMERCIAL_PRESENTATION_CONFIGURATION=verified", file=sys.stderr, flush=True)
+
         result = {key: state[key] for key in ("slug", "company", "installation", "tenant", "request", "prospectRequest")}
         result["checks"] = ["scoped_installation", "customer_sync", "authentication", "request_and_erp_response",
                             "live_pdf_and_customer_isolation", "self_registration", "prospect_conversion"]
         state["verified"] = result
         store(state)
-        print(json.dumps({"result": result, "cookies": {"admin": admin.cookie(), "owner": owner.cookie(),
-                         "registration": registered.cookie(), "prospect": prospect.cookie()}}), flush=True)
+        cookies = {"admin": admin.cookie(), "owner": owner.cookie(), "registration": registered.cookie(), "prospect": prospect.cookie()}
+        if presentation:
+            cookies["platform"] = platform.cookie()
+            result["presentationProspect"] = state["presentationProspectRequest"]
+        print(json.dumps({"result": result, "cookies": cookies}), flush=True)
         sys.stdin.read(1)
 
 
 if __name__ == "__main__":
     try:
         require(os.geteuid() == 0 and Path.cwd() == stage.PROJECT, "Authorized TaskService host required")
-        hosted.verify_host(stage.RELEASE)
+        arguments = sys.argv[1:]
+        revision = arguments[1] if len(arguments) == 2 and arguments[0] == "present" else None
+        if revision is not None:
+            require(re.fullmatch(r"[a-f0-9]{40}", revision) is not None, "A tested presenter revision is required")
+        hosted.verify_host(revision or stage.RELEASE)
         stage.protected(stage.PRIVATE, directory=True, exact=True)
-        if sys.argv[1:] == ["prepare"]:
+        if arguments == ["prepare"]:
             print(json.dumps(prepare()), flush=True)
-        elif sys.argv[1:] == ["accept"]:
-            run(read_private(STATE))
+        elif arguments == ["accept"] or revision is not None:
+            run(read_private(STATE), revision=revision)
         else:
             raise stage.GateError("Unknown demo operation")
     except (stage.GateError, RuntimeError) as error:

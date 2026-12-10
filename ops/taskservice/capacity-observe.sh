@@ -32,7 +32,7 @@ application_revision() {
 
 ssh_and_kernel_observation() {
   local sshd_status effective sockets key_file expected_key user_home daemon_ports cutoff
-  local records window unit key_count key_match rules tool
+  local records window unit key_count key_match rules tool client_address
   expected_key='SHA256:jedFgkWoxHJNfRVQ2cAWEuS5ibqjDSWcgZb9/TXFU74'
   printf 'HOST captured_at=%s boot_started_at=%s\n' "$(date -u +%FT%TZ)"     "$(date -u -d "@$(awk '$1=="btime" {print $2}' /proc/stat)" +%FT%TZ)"
   cutoff=$(date -u -d '24 hours ago' +%FT%TZ)
@@ -40,7 +40,7 @@ ssh_and_kernel_observation() {
     for window in boot last_24_hours retained; do
       local -a span=()
       case $window in boot) span=(-b);; last_24_hours) span=(--since "$cutoff");; esac
-      if records=$(timeout 8 journalctl -k "\${span[@]}" --no-pager -o cat 2>/dev/null); then
+      if records=$(timeout 8 journalctl "${span[@]}" --no-pager -o cat _TRANSPORT=kernel 2>/dev/null); then
         awk -v window="$window" '
           /Out of memory: Killed process/ { host++ }
           /Memory cgroup out of memory: Killed process/ { group++ }
@@ -56,11 +56,13 @@ ssh_and_kernel_observation() {
     printf 'UNIT name=%s state=%s\n' "$unit" "$(systemctl is-active "$unit" 2>/dev/null || true)"
   done
 
+  client_address=$(awk '{print $1}' <<< "${SSH_CONNECTION:-}")
+  [[ $client_address =~ ^[0-9a-fA-F.:]+$ ]] || client_address=127.0.0.1
   sshd_status=$(command -v sshd || true)
-  if [[ -n $sshd_status ]] && effective=$(timeout 6 "$sshd_status" -T       -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null); then
+  if [[ -n $sshd_status ]] && effective=$(timeout 6 "$sshd_status" -T       -C "user=root,host=$client_address,addr=$client_address" 2>/dev/null); then
     daemon_ports=$(awk '$1=="port"{print $2}' <<< "$effective" | paste -sd ',' -)
-    printf 'SSH effective_port_root_local=%s\n' "$daemon_ports"
-    awk '$1=="permitrootlogin" || $1=="pubkeyauthentication" || $1=="passwordauthentication" ||       $1=="authenticationmethods" {print "SSH effective_root_local " $0}' <<< "$effective"
+    printf 'SSH effective_port_publisher_session=%s\n' "$daemon_ports"
+    awk '$1=="permitrootlogin" || $1=="pubkeyauthentication" || $1=="passwordauthentication" ||       $1=="authenticationmethods" {print "SSH effective_publisher_root " $0}' <<< "$effective"
     awk '$1=="allowusers" || $1=="denyusers" || $1=="allowgroups" || $1=="denygroups" {
       printf "SSH restriction=%s entries=%d\n", $1, NF-1
     } $1=="authorizedkeyscommand" {printf "SSH authorized_keys_command=%s\n", ($2=="none" ? "none" : "configured")}' <<< "$effective"
@@ -79,9 +81,9 @@ ssh_and_kernel_observation() {
     key_match=false
     while IFS= read -r key_file; do
       [[ -n $key_file && $key_file != none ]] || continue
-      key_file=\${key_file//%h/$user_home}
-      key_file=\${key_file//%u/root}
-      key_file=\${key_file//%U/0}
+      key_file=${key_file//%h/$user_home}
+      key_file=${key_file//%u/root}
+      key_file=${key_file//%U/0}
       [[ $key_file = /* ]] || key_file="$user_home/$key_file"
       [[ -f $key_file && -r $key_file ]] || continue
       ((key_count+=1))

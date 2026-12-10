@@ -330,10 +330,11 @@ def service_id(service):
     return value
 
 
-def verify_demo_services(api, worker):
+def verify_demo_services(api, worker, revision=None):
     label = '{{index .Config.Labels "org.opencontainers.image.revision"}}'
     revisions = {checked(("docker", "inspect", "-f", label, cid)).decode().strip() for cid in (api, worker)}
-    require(revisions in ({CURRENT}, {RELEASE}), "Unexpected running API or worker revision")
+    allowed = ({revision},) if revision else ({CURRENT}, {RELEASE})
+    require(revisions in allowed, "Unexpected running API or worker revision")
     checked(("docker", "exec", api, "sh", "-ec",
              'test "$Demo__Enabled" = true && test "$Identity__Mode" = native && '
              'test "$PublicBaseUrl" = https://taskservice.smarbiz.sbs && test "$Mail__DeliveryMode" = disabled'))

@@ -175,6 +175,22 @@ memory_breakdown() {
     awk -v scope="$subject" '{printf "CAPACITY_MEMORY scope=%s pressure_%s %s %s %s\n", scope, $1, $2, $3, $4}' "$cg/memory.pressure"
   fi
 }
+checkpoint_capacity() {
+  local scope=$1 bytes=$2 free_db=$3 mem=$4 headroom=$5 db_headroom=$6 free_tasks=$7
+  local original_limit=$((32*1024*1024)) size_limit extra=0
+  size_limit=$original_limit
+  if [[ $scope == demo_local ]]; then
+    # Allow one additional database-sized increment for the serial synthetic restore.
+    # Reserve one extra byte at each memory boundary for every byte above the old cap.
+    size_limit=$((2*original_limit))
+    if ((bytes > original_limit)); then extra=$((bytes-original_limit)); fi
+  fi
+  printf 'CHECKPOINT_BUDGET db_limit=%s extra_reserve=%s db_headroom=%s free_tasks=%s\n' \
+    "$size_limit" "$extra" "$db_headroom" "$free_tasks"
+  (( bytes <= size_limit && free_db > 3*bytes+256*1024*1024 &&
+     mem > 256*1024*1024+extra && headroom > 128*1024*1024+extra &&
+     db_headroom > 64*1024*1024+extra && free_tasks >= 16 ))
+}
 check_capacity() {
   local bytes headroom group limit current mem free_db free_image dbpath
   bytes=$(sql taskservice -c "SELECT pg_database_size(current_database())")
@@ -224,9 +240,8 @@ check_capacity() {
     dbcurrent=$(cat "/sys/fs/cgroup$dbcg/memory.current")
     tasks=$(cat "$cg/pids.current"); task_limit=$(cat "$cg/pids.max")
     [[ $dbmax =~ ^[0-9]+$ && $task_limit =~ ^[0-9]+$ ]] || die 'CHECKPOINT_GATE: limits unavailable'
-    (( bytes <= 32*1024*1024 && free_db > 3*bytes+256*1024*1024 &&
-       mem > 256*1024*1024 && headroom > 128*1024*1024 && dbmax-dbcurrent > 64*1024*1024 &&
-       task_limit-tasks >= 16 )) || die 'CHECKPOINT_GATE: small-database recovery budget unavailable'
+    checkpoint_capacity "$backup_scope" "$bytes" "$free_db" "$mem" "$headroom" "$((dbmax-dbcurrent))" "$((task_limit-tasks))" ||
+      die 'CHECKPOINT_GATE: small-database recovery budget unavailable'
     awk '$1=="full" {split($2,a,"="); ok=(a[2]+0 < 1)} END {exit !ok}' "$cg/memory.pressure" ||
       die 'CHECKPOINT_GATE: sustained memory pressure'
     return

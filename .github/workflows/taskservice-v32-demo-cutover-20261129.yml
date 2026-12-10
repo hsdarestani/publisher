@@ -181,7 +181,7 @@ jobs:
           }
           verify_public_assets() (
             set -euo pipefail
-            local directory container relative file
+            local directory container relative file asset_url
             directory=$(mktemp -d) || exit 1
             container=$(docker create "taskservice:v3-$REVISION") || exit 1
             trap 'docker rm "$container" >/dev/null; rm -rf -- "$directory"' EXIT
@@ -191,7 +191,13 @@ jobs:
             test -d "$directory/assets" || exit 1
             while IFS= read -r -d '' file; do
               relative=${file#"$directory/"}
-              curl --fail --silent --show-error --max-time 20 "https://taskservice.smarbiz.sbs/$relative" --output "$directory/live-asset" || exit 1
+              asset_url="https://taskservice.smarbiz.sbs/$relative"
+              # Fixed paths serve old bundles. Check their deployed copy with a release-specific cache key.
+              case "$relative" in
+                assets/product/company.webp|assets/product/customer.webp|assets/product/platform.webp|assets/product/technician.webp)
+                  asset_url+="?verification-revision=$REVISION" ;;
+              esac
+              curl --fail --silent --show-error --max-time 20 "$asset_url" --output "$directory/live-asset" || exit 1
               cmp "$file" "$directory/live-asset" || exit 1
             done < <(find "$directory/assets" -type f \( -name '*.js' -o -name '*.css' -o -name '*.webp' -o -name '*.woff2' \) -print0)
             echo 'PUBLIC_PRODUCT_ASSETS=verified'

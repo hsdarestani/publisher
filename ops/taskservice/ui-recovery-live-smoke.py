@@ -1,5 +1,6 @@
 """Read-only public product and tenant acceptance: no business data is created."""
 import os
+import re
 from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
@@ -32,7 +33,7 @@ with sync_playwright() as p:
         page.evaluate("""async () => { await Promise.all([...document.images].map(img => {img.loading='eager'; return img.decode();})); }""")
         page.screenshot(path=output / f"product-{width}.png", full_page=True, animations="disabled")
         page.get_by_role("button", name="Technik", exact=True).click()
-        expect(page.locator(".product-screen img")).to_have_attribute("src", "/assets/product/technician.webp")
+        expect(page.locator(".product-screen img")).to_have_attribute("src", re.compile(r"^/assets/(?:product/technician|technician-[\w-]+)\.webp$"))
         nav.get_by_role("link", name="Kundenportal", exact=False).click()
         if dedicated:
             expect(page.get_by_role("heading", name="TaskService live erleben")).to_be_visible()

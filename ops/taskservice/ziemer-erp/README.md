@@ -17,25 +17,32 @@ their results separately in the same run.
 
 ## Approved Relay prerequisite
 
-The preflight expects the approved simulator's provisioned canary in
-`/etc/taskservice/ziemer-relay.json`. This is a regular root-owned host file
-(0400 or 0600). The object must contain `synthetic: true`, `origin` (the
-public HTTPS origin on port 443), `installation`, `tenant` and `document`
-(lowercase UUIDs), `tenantReference` and `secret` (unpadded base64url for 32
-random bytes). The canary is distinct from the eventual hosted installation.
-Use the [existing TaskService simulator][simulator] and [provisional contract][relay].
-It needs one invoice fixture for customer `ZIEMER-CANARY`, contact
-`ziemer-canary` with role `primary`, and the approved IDs and secret. Keep
-the canary key in host-side secret configuration. Never include it in
-dispatch inputs or artifacts.
+To provision a missing Relay, set `confirm_synthetic=true`,
+`provision_relay=true` and `repair_permissions=false`. Approve the existing
+`production` job. Publisher uses `CLOUDFLARE_ACCOUNT_ID` and an account-scoped
+Workers Scripts Write token from `CLOUDFLARE_WORKERS_API_TOKEN` or the existing
+`CLOUDFLARE_API_TOKEN` if it already has that permission. The account must have
+an active `workers.dev` subdomain. Store deployment credentials in GitHub
+Actions secrets. The job uses neither the Workers AI token nor a management
+credential from TaskService.
 
-The workflow verifies DNS in the running API container, normal TLS
-verification, a concealed anonymous route, signed listing, the invoice
-identity, and a signed PDF download. A missing approval file, unavailable
-endpoint, or mismatched canary stops staging before any ERP settings are
-applied. There is no automatic patch to the shared Publisher edge. Use
-the approved TaskService Relay configuration channel if there is no existing
-binding.
+The host generates the installation, tenant and document UUIDs and the
+canary signing key under the release lock. The protected runner relays this
+fixture via a Cloudflare secret binding to the dedicated
+`taskservice-ziemer-synthetic-relay` Worker. The code reuses the pinned
+[TaskService connector][simulator] and [synthetic Relay contract][relay].
+It serves one synthetic invoice for customer `ZIEMER-CANARY` and primary
+contact `ziemer-canary`. Only the Worker, on its existing account
+`workers.dev` subdomain, receives traffic. DNS records, application
+containers and shared proxy settings are untouched.
+
+The workflow verifies public DNS from the API container, standard TLS,
+anonymous rejection, signed metadata, the exact invoice UUID and PDF
+availability. It also checks fixed response lengths without compression
+or chunking. After the preflight succeeds, Publisher installs the verified
+configuration as root-owned `/etc/taskservice/ziemer-relay.json` with mode
+`0600`. Run with `provision_relay=false` to verify an already approved Relay.
+The pre-deployment canary is distinct from the eventual hosted ERP tenant.
 
 ## Host configuration staged before cutover
 

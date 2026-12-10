@@ -22,18 +22,32 @@ ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 RECIPIENT = r"ziemer-erp-[a-z0-9-]{1,48}@taskservice-demo\.invalid"
 
 
-def checked(command, data=None, timeout=16):
-    result = subprocess.run(command, input=data, capture_output=True, timeout=timeout)
+class HostOperationError(RuntimeError):
+    """Report a fixed operation label and exit status, never command output."""
+
+    def __init__(self, operation, status):
+        self.operation = operation
+        self.status = status
+        super().__init__(f"{operation} failed (status={status})")
+
+
+def checked(command, data=None, timeout=16, *, operation="Host operation"):
+    try:
+        result = subprocess.run(command, input=data, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise HostOperationError(operation, "timeout") from None
+    except OSError:
+        raise HostOperationError(operation, "unavailable") from None
     if result.returncode:
-        raise RuntimeError("Host operation failed")
+        raise HostOperationError(operation, result.returncode)
     return result.stdout
 
 
 def runtime(api, bundle, args, data=None):
     mount = "{{range .Mounts}}{{if eq .Destination \"/var/lib/taskservice/keys\"}}{{.Type}}:{{.Name}}{{end}}{{end}}"
-    if checked(("docker", "inspect", "-f", mount, api)).strip() != b"volume:taskservice_keys":
+    if checked(("docker", "inspect", "-f", mount, api), operation="Held-mail key-volume inspection").strip() != b"volume:taskservice_keys":
         raise RuntimeError("Unexpected TaskService key volume")
-    image = checked(("docker", "inspect", "-f", "{{.Image}}", api)).decode().strip()
+    image = checked(("docker", "inspect", "-f", "{{.Image}}", api), operation="Held-mail image inspection").decode().strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise RuntimeError("Unexpected TaskService image ID")
     return checked((
@@ -44,7 +58,7 @@ def runtime(api, bundle, args, data=None):
         "--mount", "type=volume,source=taskservice_keys,target=/keys,readonly",
         "--mount", f"type=bind,source={bundle},target=/capture,readonly",
         "--entrypoint", "dotnet", image, "/capture/HeldMail.dll", *args,
-    ), data, timeout=24)
+    ), data, timeout=24, operation="Held-mail helper verification" if args == ("verify",) else "Held-mail helper capture")
 
 
 def valid_link(url, slug, purpose):
@@ -70,6 +84,9 @@ def valid_link(url, slug, purpose):
 
 def capture(api, bundle, tenant, slug, company, recipient, purpose):
     tenant, company = (str(UUID(value)) for value in (tenant, company))
+    if (not re.fullmatch(r"erp-smoke-[a-f0-9]{12}", slug)
+            or not re.fullmatch(RECIPIENT, recipient) or purpose not in SUBJECTS):
+        raise ValueError("Invalid synthetic capture scope")
     # Limit reads to the active, mapped synthetic tenant and a short held-mail window.
     sql = f"""
         SELECT o.payload FROM ts.outbox o
@@ -83,11 +100,23 @@ def capture(api, bundle, tenant, slug, company, recipient, purpose):
         ORDER BY o.available_at DESC, o.id DESC LIMIT 40
     """
     encrypted = checked((*COMPOSE, "exec", "-T", "db", "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
-                         "-U", "postgres", "-d", "taskservice", "-c", sql)).decode().splitlines()
-    output = runtime(api, bundle, (), json.dumps({
-        "Recipient": recipient, "Subject": SUBJECTS[purpose], "Payloads": encrypted,
-    }).encode() + b"\n")
-    url = json.loads(output)
+                         "-U", "postgres", "-d", "taskservice", "-c", sql),
+                        operation="Held-mail scoped outbox query").decode().splitlines()
+    if not encrypted:
+        raise RuntimeError(f"No held-mail entries in synthetic scope (purpose={purpose})")
+    try:
+        output = runtime(api, bundle, (), json.dumps({
+            "Recipient": recipient, "Subject": SUBJECTS[purpose], "Payloads": encrypted,
+        }).encode() + b"\n")
+    except HostOperationError as error:
+        # Distinguish the existing helper's no-match exit code from host/runtime errors.
+        if error.status == 3:
+            raise RuntimeError(f"No matching held-mail message (purpose={purpose}, candidates={len(encrypted)})") from None
+        raise RuntimeError(f"{error} (purpose={purpose}, candidates={len(encrypted)})") from None
+    try:
+        url = json.loads(output)
+    except (ValueError, UnicodeError):
+        raise RuntimeError("Held-mail helper returned invalid JSON") from None
     if not valid_link(url, slug, purpose):
         raise RuntimeError("Unexpected synthetic link")
     return url

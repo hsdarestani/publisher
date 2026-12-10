@@ -45,6 +45,24 @@ def require_browser_session(response, expected_signed_in):
     print(f"HOSTED_ERP_BROWSER_SESSION signed_in={str(expected_signed_in).lower()}", flush=True)
 
 
+def require_viewport_fit(page, name, mode, width, height):
+    # Chromium can report the previous frame's scroll extent immediately after
+    # a desktop-to-mobile resize. Wait for actual paint/layout stabilization,
+    # then retain the strict no-horizontal-overflow check.
+    page.evaluate("document.fonts.ready")
+    page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    dimensions = page.evaluate("""() => ({
+        viewport: innerWidth,
+        document: document.documentElement.scrollWidth
+    })""")
+    print(f"HOSTED_RESPONSIVE view={name} theme={mode} viewport={width}x{height} "
+          f"inner_width={dimensions['viewport']} scroll_width={dimensions['document']}",
+          flush=True)
+    if dimensions["viewport"] != width or dimensions["document"] > dimensions["viewport"]:
+        raise BrowserEvidenceError("Hosted workspace exceeds the viewport or viewport resize failed")
+    return dimensions
+
+
 def capture_responsive(page, output, name):
     """Record both themes and verify that the signed-in page fits the viewport."""
     from playwright.sync_api import expect
@@ -60,17 +78,7 @@ def capture_responsive(page, output, name):
                 page.set_viewport_size({"width": width, "height": height})
                 page.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
                 with browser_step(name, f"responsive_{mode}_{width}x{height}"):
-                    # Fonts can settle after a navigation or viewport change.
-                    page.evaluate("document.fonts.ready")
-                    dimensions = page.evaluate("""() => ({
-                        viewport: innerWidth,
-                        document: document.documentElement.scrollWidth
-                    })""")
-                    print(f"HOSTED_RESPONSIVE view={name} theme={mode} viewport={width}x{height} "
-                          f"inner_width={dimensions['viewport']} scroll_width={dimensions['document']}",
-                          flush=True)
-                    if dimensions["document"] > dimensions["viewport"]:
-                        raise BrowserEvidenceError("Hosted workspace exceeds the viewport")
+                    require_viewport_fit(page, name, mode, width, height)
                     page.screenshot(path=output / f"commercial-{name}-{mode}-{width}x{height}-live.png",
                                     animations="disabled")
     finally:
@@ -139,7 +147,7 @@ def capture_presenter(browser, fixture, output, routes):
             page.get_by_role("link", name="Demo-Übersicht").click()
             page.get_by_label("Darstellung").select_option("dark")
             page.set_viewport_size({"width": 390, "height": 844})
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            require_viewport_fit(page, "showroom-return", "dark", 390, 844)
             page.screenshot(path=output / "commercial-demo-mobile-dark-live.png", animations="disabled")
         routes["demo"] = "/demo"
 

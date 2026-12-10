@@ -84,5 +84,5 @@ jobs:
               trap '\''rm -rf -- "$dir"'\'' EXIT
               tar --no-same-owner -C "$dir" -xf -
               cd /opt/taskservice
-              flock -w 15 /run/lock/taskservice-release.lock timeout 180 python3 -I "$dir/stage.py"
-            '"$repair" | tee -a "$GITHUB_STEP_SUMMARY"
+              flock -w 15 /run/lock/taskservice-release.lock timeout 180 python3 -I "$dir/stage.py" '"$repair" |
+            tee -a "$GITHUB_STEP_SUMMARY"

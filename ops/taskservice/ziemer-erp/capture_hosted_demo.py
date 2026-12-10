@@ -1,14 +1,39 @@
 """Capture published synthetic ERP routes with short-lived hosted sessions."""
 import json
 from pathlib import Path
+from contextlib import contextmanager
 import re
 import subprocess
 import sys
 from uuid import UUID
+from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
 ORIGIN = "https://taskservice.smarbiz.sbs"
+
+
+class BrowserEvidenceError(RuntimeError):
+    pass
+
+
+@contextmanager
+def browser_step(view, step):
+    try:
+        yield
+    except Exception as error:
+        # Never print raw Playwright errors: they can include session headers.
+        print(f"HOSTED_ERP_BROWSER_CHECK_FAILED view={view} check={step} type={type(error).__name__}", flush=True)
+        raise BrowserEvidenceError("Hosted browser evidence failed") from None
+
+
+def require_navigation(response, actual_url, expected_url):
+    expected, actual = urlsplit(expected_url), urlsplit(actual_url)
+    status = response.status if response else 0
+    same_route = (actual.scheme, actual.netloc, actual.path, actual.query) == (expected.scheme, expected.netloc, expected.path, expected.query)
+    print(f"HOSTED_ERP_BROWSER_NAVIGATION status={status} expected_route={str(same_route).lower()}", flush=True)
+    if not response or not response.ok or not same_route:
+        raise BrowserEvidenceError("Unexpected portal navigation")
 
 
 def capture(browser, fixture, output):
@@ -36,11 +61,27 @@ def capture(browser, fixture, output):
                 context.add_cookies([{**cookie, "url": ORIGIN + "/", "httpOnly": True,
                                       "secure": True, "sameSite": "Lax"}])
             page = context.new_page()
-            page.set_default_timeout(12000)
-            response = page.goto(ORIGIN + routes[name], wait_until="domcontentloaded")
-            assert response and response.ok and page.url.startswith(ORIGIN + base)
+            page.set_default_timeout(20000)
+            # Distinguish application HTTP failures from slow asynchronous rendering.
+            def report_response(response):
+                path = urlsplit(response.url).path
+                if path == "/api/v1/session":
+                    operation = "session"
+                elif path == f"/api/v1/tenants/{slug}/requests/{request}" or path == f"/api/v1/tenants/{slug}/requests/{prospect}":
+                    operation = "request"
+                elif path == f"/api/v1/tenants/{slug}/rooms/customer":
+                    operation = "customer_messages"
+                else:
+                    return
+                print(f"HOSTED_ERP_BROWSER_API view={name} operation={operation} status={response.status}", flush=True)
+
+            page.on("response", report_response)
+            with browser_step(name, "navigation"):
+                response = page.goto(ORIGIN + routes[name], wait_until="domcontentloaded", timeout=25000)
+                require_navigation(response, page.url, ORIGIN + routes[name])
             if role:
-                expect(page.get_by_role("button", name="Abmelden", exact=True)).to_be_visible()
+                with browser_step(name, "signed_in"):
+                    expect(page.get_by_role("button", name="Abmelden", exact=True)).to_be_visible(timeout=20000)
             if name == "kundenportal":
                 expect(page.get_by_role("heading", name="ERP-Dokumente", exact=True)).to_be_visible()
                 expect(page.get_by_text("Synthetische Wartungsrechnung", exact=True)).to_be_visible()
@@ -54,13 +95,27 @@ def capture(browser, fixture, output):
                 expect(page.get_by_role("heading", name="Anfrageeingang", exact=True)).to_be_visible()
                 expect(page.get_by_role("link", name="Wartung am neuen Anlagenstandort", exact=False).first).to_be_visible()
             elif name == "erp-antwort":
-                page.get_by_role("tab", name="Nachrichten", exact=True).click()
-                expect(page.get_by_text("Der ERP-Service hat die Wartungsanfrage übernommen.", exact=True)).to_be_visible()
+                with browser_step(name, "request_title"):
+                    expect(page.get_by_role("heading", name="Wartung am neuen Anlagenstandort", exact=True)).to_be_visible(timeout=20000)
+                with browser_step(name, "messages_tab"):
+                    page.get_by_role("tab", name="Nachrichten", exact=True).click()
+                    expect(page.get_by_role("tab", name="Nachrichten", exact=True)).to_have_attribute("aria-selected", "true", timeout=10000)
+                with browser_step(name, "erp_reply"):
+                    # Conversation delivery also has an eight-second reconnect cycle.
+                    # One bounded refresh via the real UI handles a delayed initial load.
+                    reply = page.get_by_text("Der ERP-Service hat die Wartungsanfrage übernommen.", exact=True)
+                    try:
+                        expect(reply).to_be_visible(timeout=10000)
+                    except AssertionError:
+                        page.get_by_role("button", name="Aktualisieren", exact=True).click(timeout=5000)
+                        expect(reply).to_be_visible(timeout=15000)
             elif name == "selbstregistrierung":
                 expect(page.get_by_role("heading", name="Zugang als Bestandskunde beantragen", exact=True)).to_be_visible()
             else:
                 expect(page.get_by_text("Als ERP-Kunde verknüpft", exact=True)).to_be_visible()
-            page.screenshot(path=output / f"{name}.png", full_page=True, animations="disabled")
+            with browser_step(name, "screenshot"):
+                page.screenshot(path=output / f"{name}.png", full_page=True, animations="disabled")
+            print(f"HOSTED_ERP_BROWSER_VERIFIED={name}", flush=True)
     result["portals"] = {name: ORIGIN + path for name, path in routes.items()}
     result["portals"]["kundenportal-start"] = ORIGIN + base
     result["screenshots"] = sorted(path.name for path in output.glob("*.png"))

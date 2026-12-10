@@ -1,11 +1,19 @@
 name: TaskService synthetic demo cutover
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/taskservice-v32-demo-cutover-20261129.yml']
   pull_request:
-    paths: ['.github/workflows/taskservice-v32-demo-cutover-20261129.yml']
+    paths:
+      - '.github/workflows/taskservice-v32-demo-cutover-20261129.yml'
+      - 'ops/taskservice/*migration.py'
   workflow_dispatch:
+    inputs:
+      source_pr:
+        description: TaskService PR merged into the integration branch
+        type: string
+        required: true
+      tested_sha:
+        description: Exact validated TaskService PR head SHA
+        type: string
+        required: true
 permissions:
   contents: read
   actions: read
@@ -23,7 +31,7 @@ jobs:
           python3 -m py_compile ops/taskservice/live-smoke.py ops/taskservice/ui-recovery-live-smoke.py ops/taskservice/v32-authenticated-smoke.py ops/taskservice/v32-hosted-inspection.py ops/taskservice/v35-logo-smoke.py
   verify:
     needs: validate
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment: production
     concurrency:
@@ -43,15 +51,15 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_PR: '59'
-          SOURCE_VALIDATED_SHA: 'ac7a638910ed1fc4a57d89c2b05d8ee26083186c'
+          SOURCE_PR: ${{ inputs.source_pr }}
+          SOURCE_VALIDATED_SHA: ${{ inputs.tested_sha }}
         run: python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
           set -euo pipefail
           case "$BACKUP_SCOPE" in
             off_host) ;;
-            demo_local) [[ "$GITHUB_REF" == refs/heads/main && "$DEMO_CONFIRMED" == true && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]] ;;
+            demo_local) [[ "$GITHUB_REF" == refs/heads/main && "$DEMO_CONFIRMED" == true && "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ;;
             *) exit 1 ;;
           esac
       - name: Prepare authenticated age tools for a demo checkpoint
@@ -93,6 +101,13 @@ jobs:
           ref: ${{ steps.source.outputs.sha }}
           path: taskservice-src
           persist-credentials: false
+      - name: Resolve schema from the validated checkout
+        if: env.PHASE == 'release'
+        id: schema
+        run: |
+          set -euo pipefail
+          latest=$(python3 ops/taskservice/expected-migration.py taskservice-src/v2/TaskService/Database)
+          printf 'latest=%s\n' "$latest" >> "$GITHUB_OUTPUT"
       - name: Build the validated image off-server
         if: env.PHASE == 'release'
         env:
@@ -111,6 +126,7 @@ jobs:
         if: env.PHASE == 'release'
         env:
           REVISION: ${{ steps.source.outputs.sha }}
+          EXPECTED_MIGRATION: ${{ steps.schema.outputs.latest }}
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
           KEY: ${{ secrets.SSH_PRIVATE_KEY }}
@@ -285,10 +301,23 @@ jobs:
           print("LIVE_CANONICAL_AUTH_ENTRY=verified", flush=True)
           PYCODE
           }
+          verify_schema() {
+            local observation
+            observation=$(mktemp)
+            if ! "${SSH[@]}" root@"$HOST" 'script=$(cat); exec flock -w 15 /run/lock/taskservice-release.lock timeout 75 bash --noprofile --norc -euc "$script"' < ops/taskservice/capacity-observe.sh > "$observation" ||
+               ! grep -Fxq 'OBSERVATION=complete' "$observation" ||
+               ! grep -Fxq "DATABASE latest_migration=$EXPECTED_MIGRATION" "$observation"; then
+              rm -f "$observation"
+              echo 'RELEASE_GATE: running schema differs from the validated source' >&2
+              return 1
+            fi
+            rm -f "$observation"
+          }
           # Browser verification waits for the responsive hero. The API fixture verifies the persisted privacy archive.
           if ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/live-smoke.py ||
              ! "$RUNNER_TEMP/smoke/bin/python" ops/taskservice/ui-recovery-live-smoke.py ||
              ! verify_public_assets ||
+             ! verify_schema ||
              ! verify_worker ||
              ! verify_push_hold ||
              ! verify_staff ||
@@ -308,6 +337,7 @@ jobs:
         if: env.PHASE == 'release'
         env:
           REVISION: ${{ steps.source.outputs.sha }}
+          EXPECTED_MIGRATION: ${{ steps.schema.outputs.latest }}
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
           KEY: ${{ secrets.SSH_PRIVATE_KEY }}
@@ -321,7 +351,7 @@ jobs:
           grep -Fxq 'OBSERVATION=complete' "$output"
           grep -Fxq "APPLICATION_REVISION service=api revision=$REVISION" "$output"
           grep -Fxq "APPLICATION_REVISION service=worker revision=$REVISION" "$output"
-          grep -Fxq 'DATABASE latest_migration=20261205003400_PrivacyCases' "$output"
+          grep -Fxq "DATABASE latest_migration=$EXPECTED_MIGRATION" "$output"
           "${SSH[@]}" root@"$HOST" 'script=$(cat); exec flock -w 15 /run/lock/taskservice-release.lock timeout 45 bash --noprofile --norc -euc "$script"' <<'REMOTE'
           compose() { timeout --kill-after=2s 10s docker compose -p taskservice -f compose.yaml -f compose-lowmem.experimental.yaml "$@"; }
           cd /opt/taskservice

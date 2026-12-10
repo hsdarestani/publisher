@@ -1,0 +1,80 @@
+name: TaskService ZIEMER synthetic ERP staging
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/taskservice-ziemer-erp-staging.yml'
+      - 'ops/taskservice/ziemer-erp/**'
+  workflow_dispatch:
+    inputs:
+      confirm_synthetic:
+        description: Confirm the existing TaskService host contains only synthetic demo data
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n ops/taskservice/publisher-ssh.sh
+          python3 -m unittest discover -s ops/taskservice/ziemer-erp -p 'test_*.py'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.405'
+      - run: dotnet publish ops/taskservice/ziemer-erp/HeldMail.csproj --configuration Release --output "$RUNNER_TEMP/held-mail"
+      - name: Transfer the compiled operations helper to the protected job
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_synthetic
+        uses: actions/upload-artifact@v4
+        with:
+          name: ziemer-erp-held-mail-helper
+          path: |
+            ${{ runner.temp }}/held-mail/HeldMail.dll
+            ${{ runner.temp }}/held-mail/HeldMail.deps.json
+            ${{ runner.temp }}/held-mail/HeldMail.runtimeconfig.json
+          retention-days: 1
+          if-no-files-found: error
+  stage:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_synthetic
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: taskservice-platform-gate-recovery
+      cancel-in-progress: false
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ziemer-erp-held-mail-helper
+          path: ${{ runner.temp }}/held-mail
+      - name: Verify the synthetic host and stage ERP settings under the release lock
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          tar -cf - -C ops/taskservice/ziemer-erp stage.py held_mail.py \
+            -C "$RUNNER_TEMP/held-mail" HeldMail.dll HeldMail.deps.json HeldMail.runtimeconfig.json |
+            "${SSH[@]}" root@"$HOST" '
+              set -eu
+              umask 077
+              dir=$(mktemp -d)
+              trap '\''rm -rf -- "$dir"'\'' EXIT
+              tar --no-same-owner -C "$dir" -xf -
+              cd /opt/taskservice
+              flock -w 15 /run/lock/taskservice-release.lock timeout 180 python3 -I "$dir/stage.py"
+            ' | tee -a "$GITHUB_STEP_SUMMARY"

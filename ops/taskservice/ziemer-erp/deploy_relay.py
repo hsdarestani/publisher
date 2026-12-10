@@ -58,7 +58,7 @@ class Cloudflare:
         return f"https://{SCRIPT}.{domain}.workers.dev"
 
 
-def upload(directory, relay, tags):
+def canary_binding(relay):
     doc = {
         "id": relay["document"], "title": "Synthetic TaskService ERP Invoice",
         "category": "invoice", "issuedOn": "2026-01-01",
@@ -66,6 +66,10 @@ def upload(directory, relay, tags):
     }
     binding = {name: relay[name] for name in ("installation", "tenant", "tenantReference", "secret")}
     binding["documents"] = [doc]
+    return binding
+
+
+def upload(directory, relay, tags):
     metadata = {
         "main_module": MODULES[0],
         "compatibility_date": "2025-01-01",
@@ -76,7 +80,7 @@ def upload(directory, relay, tags):
         "tags": tags,
         "bindings": [
             {"type": "plain_text", "name": "RELAY_ORIGIN", "text": relay["origin"]},
-            {"type": "secret_text", "name": "RELAY_BINDINGS", "text": json.dumps([binding])},
+            {"type": "secret_text", "name": "RELAY_BINDINGS", "text": json.dumps([canary_binding(relay)])},
         ],
     }
     boundary = "publisher-" + secrets.token_hex(16)
@@ -111,11 +115,31 @@ def deploy(cf, directory, relay):
     print("CLOUDFLARE_SYNTHETIC_RELAY=published", flush=True)
 
 
+def bind_hosted_demo(cf, fixture):
+    canary, binding = fixture["canary"], fixture["binding"]
+    if canary["synthetic"] is not True or cf.origin() != canary["origin"]:
+        raise DeploymentError("Existing canary does not match the authorized Worker")
+    tags = cf.request("GET", SCRIPTS + "/script-settings").get("tags", [])
+    if not {OWNER_TAG, "installation-" + canary["installation"]}.issubset(tags):
+        raise DeploymentError("Existing Relay is not the Publisher-managed canary")
+    if (binding["tenant"] == canary["tenant"] or binding["installation"] == canary["installation"]
+            or binding["secret"] == canary["secret"] or binding["tenantReference"] != "001"
+            or len(binding["documents"]) != 1
+            or binding["documents"][0]["customerNumber"] != "00040"):
+        raise DeploymentError("Unexpected hosted synthetic binding")
+    payload = {"name": "RELAY_BINDINGS", "type": "secret_text",
+               "text": json.dumps([canary_binding(canary), binding])}
+    cf.request("PUT", SCRIPTS + "/secrets", json.dumps(payload).encode(), "application/json")
+    print("CLOUDFLARE_SYNTHETIC_DEMO_BINDING=updated", flush=True)
+
+
 if __name__ == "__main__":
     try:
         cloudflare = Cloudflare()
         if sys.argv[1:] == ["origin"]:
             print(cloudflare.origin())
+        elif len(sys.argv) == 3 and sys.argv[1] == "bind-hosted-demo":
+            bind_hosted_demo(cloudflare, json.loads(Path(sys.argv[2]).read_bytes()))
         else:
             directory, candidate = map(Path, sys.argv[1:])
             relay = json.loads(candidate.read_bytes())

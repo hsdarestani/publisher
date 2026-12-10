@@ -1,0 +1,73 @@
+name: TaskService ZIEMER hosted ERP acceptance
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-ziemer-hosted-erp-acceptance.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+
+jobs:
+  acceptance:
+    if: github.repository == 'hsdarestani/publisher' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Chromium off the TaskService host
+        run: |
+          python3 -m pip install playwright==1.62.0
+          python3 -m playwright install --with-deps --only-shell chromium
+      - name: Provision the synthetic demo and capture signed-in acceptance
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_WORKERS_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKERS_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          bundle=$(tar -czf - -C ops/taskservice v32-authenticated-smoke.py v32-hosted-inspection.py \
+            --transform='s|^ziemer-erp/||' ziemer-erp/stage.py ziemer-erp/held_mail.py ziemer-erp/hosted_demo.py | base64 -w0)
+          remote='
+            set -eu
+            umask 077
+            dir=$(mktemp -d)
+            trap "rm -rf -- \"$dir\"" EXIT
+            printf "%s" "$1" | base64 -d | tar --no-same-owner -C "$dir" -xzf -
+            cd /opt/taskservice
+            flock -w 15 /run/lock/taskservice-release.lock timeout 550 python3 -I "$dir/hosted_demo.py" "$2"
+          '
+          printf -v command 'bash -ec %q -- %q %q' "$remote" "$bundle" prepare
+          "${SSH[@]}" root@"$HOST" "$command" > "$tmp/relay-binding.json"
+          python3 -I ops/taskservice/ziemer-erp/deploy_relay.py bind-hosted-demo "$tmp/relay-binding.json"
+          rm -- "$tmp/relay-binding.json"
+          printf -v command 'bash -ec %q -- %q %q' "$remote" "$bundle" accept
+          python3 -I ops/taskservice/ziemer-erp/capture_hosted_demo.py "$RUNNER_TEMP/ziemer-live" \
+            "${SSH[@]}" root@"$HOST" "$command"
+          python3 - "$RUNNER_TEMP/ziemer-live/abnahme.json" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          with open(sys.argv[1]) as evidence:
+              result = json.load(evidence)
+          print("HOSTED_ERP_ACCEPTANCE=verified")
+          for role, url in result["portals"].items():
+              print(f"- [{role}]({url})")
+          PY
+      - name: Save synthetic evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ziemer-session-10-hosted-acceptance
+          path: ${{ runner.temp }}/ziemer-live/
+          if-no-files-found: error
+          retention-days: 7

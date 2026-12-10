@@ -45,6 +45,30 @@ def require_browser_session(response, expected_signed_in):
     print(f"HOSTED_ERP_BROWSER_SESSION signed_in={str(expected_signed_in).lower()}", flush=True)
 
 
+def capture_responsive(page, output, name):
+    """Record both themes and verify that the signed-in page fits the viewport."""
+    from playwright.sync_api import expect
+
+    appearance = page.get_by_label("Darstellung", exact=True)
+    viewport = page.viewport_size
+    preference = appearance.input_value()
+    try:
+        for mode in ("light", "dark"):
+            appearance.select_option(mode)
+            expect(page.locator("html")).to_have_attribute("data-theme", mode)
+            for width, height in ((1440, 900), (390, 844)):
+                page.set_viewport_size({"width": width, "height": height})
+                page.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
+                if not page.evaluate("document.documentElement.scrollWidth <= innerWidth"):
+                    raise BrowserEvidenceError("Hosted workspace exceeds the viewport")
+                page.screenshot(path=output / f"commercial-{name}-{mode}-{width}x{height}-live.png",
+                                animations="disabled")
+    finally:
+        page.set_viewport_size(viewport)
+        appearance.select_option(preference)
+
+
+
 def capture_presenter(browser, fixture, output, routes):
     from playwright.sync_api import expect
 
@@ -59,11 +83,12 @@ def capture_presenter(browser, fixture, output, routes):
         page.goto(ORIGIN + "/demo", wait_until="domcontentloaded")
         expect(page.get_by_role("link", name="Plattformverwaltung öffnen")).to_be_visible()
         page.screenshot(path=output / "commercial-demo-live.png", animations="disabled")
+        capture_responsive(page, output, "showroom")
         demo = (
             ("standalone-admin", "Unternehmensverwaltung", "Serviceübersicht"),
-            ("standalone-technician", "Technik", None),
+            ("standalone-technician", "Technik", "Meine Einsätze"),
             ("standalone-customer", "Kundenportal", "Meine Anfragen"),
-            ("erp-admin", "ERP-Unternehmensverwaltung", None),
+            ("erp-admin", "ERP-Unternehmensverwaltung", "Portalübersicht"),
             ("erp-customer", "ERP-Kundenportal", "Meine Anfragen"),
             ("erp-prospect", "Interessentenzugang", "Meine Anfragen"),
         )
@@ -81,19 +106,26 @@ def capture_presenter(browser, fixture, output, routes):
                     with page.expect_download() as downloaded:
                         page.get_by_role("link", name="PDF herunterladen", exact=True).click()
                     assert Path(downloaded.value.path()).read_bytes().startswith(b"%PDF-")
+                expect(page.locator(".ui-loading")).to_have_count(0)
                 page.screenshot(path=output / f"commercial-{role}-live.png", animations="disabled")
+                capture_responsive(page, output, role)
                 page.get_by_role("button", name="Abmelden", exact=True).click()
                 expect(page.get_by_role("link", name="Plattformverwaltung öffnen")).to_be_visible()
             routes["demo-" + role] = "/demo#rolle-" + role
         with browser_step("platform", "company_directory"):
             page.get_by_role("link", name="Plattformverwaltung öffnen").click()
             expect(page.get_by_role("heading", name="Plattformübersicht")).to_be_visible()
+            expect(page.get_by_text("Aktive Portale", exact=True)).to_be_visible()
             page.screenshot(path=output / "commercial-platform-live.png", animations="disabled")
+            capture_responsive(page, output, "platform")
             page.get_by_role("link", name="Unternehmen", exact=True).click()
-            expect(page.locator(".platform-directory li").first).to_be_visible()
-            page.locator(".platform-directory li a").first.click()
+            rows = page.locator(".platform-directory :is(tbody tr, li)")
+            expect(rows.first).to_be_visible()
+            capture_responsive(page, output, "company-directory")
+            rows.first.get_by_role("link").click()
             expect(page.get_by_role("navigation", name="Unternehmenseinstellungen").get_by_role("link")).to_have_count(12)
             page.screenshot(path=output / "commercial-company-configuration-live.png", animations="disabled")
+            capture_responsive(page, output, "company-configuration")
             page.get_by_role("link", name="Demo-Übersicht").click()
             page.get_by_label("Darstellung").select_option("dark")
             page.set_viewport_size({"width": 390, "height": 844})

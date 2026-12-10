@@ -7,6 +7,7 @@ on:
       - 'ops/taskservice/host-release.sh'
       - 'ops/taskservice/test_demo_scope.py'
       - 'ops/taskservice/ziemer-erp/hosted_demo.py'
+      - 'ops/taskservice/ziemer-erp/capture_hosted_demo.py'
       - 'ops/taskservice/commercial-release.json'
   push:
     branches: [main]
@@ -167,11 +168,13 @@ jobs:
           docker save "taskservice:v3-$REVISION" | gzip -1 | "${SSH[@]}" root@"$HOST" 'gzip -dc | docker load >/dev/null'
           host_release release "$REVISION" "$BACKUP_SCOPE"
           verify_worker() {
-            local headers worker
+            local headers worker worker_path
             headers=$(mktemp)
             worker=$(mktemp)
+            worker_path=$(sed -nE "s|.*register\('(/sw\.js\?version=[0-9]+)'.*|\1|p" taskservice-src/v2/web/src/main.tsx)
+            [[ "$worker_path" =~ ^/sw\.js\?version=[0-9]+$ ]] || return 1
             curl --fail --silent --show-error --max-time 20 --dump-header "$headers" \
-              'https://taskservice.smarbiz.sbs/sw.js?version=4' --output "$worker" &&
+              "https://taskservice.smarbiz.sbs$worker_path" --output "$worker" &&
               grep -Eiq '^cache-control:.*no-store' "$headers" &&
               cmp "$worker" taskservice-src/v2/web/public/sw.js
           }
@@ -189,7 +192,7 @@ jobs:
               relative=${file#"$directory/"}
               curl --fail --silent --show-error --max-time 20 "https://taskservice.smarbiz.sbs/$relative" --output "$directory/live-asset" || exit 1
               cmp "$file" "$directory/live-asset" || exit 1
-            done < <(find "$directory/assets" -type f \( -name '*.js' -o -name '*.css' -o -name '*.webp' \) -print0)
+            done < <(find "$directory/assets" -type f \( -name '*.js' -o -name '*.css' -o -name '*.webp' -o -name '*.woff2' \) -print0)
             echo 'PUBLIC_PRODUCT_ASSETS=verified'
           )
           verify_push_hold() {

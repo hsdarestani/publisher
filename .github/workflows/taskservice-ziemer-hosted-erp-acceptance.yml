@@ -24,8 +24,9 @@ jobs:
           persist-credentials: false
       - name: Install Chromium off the TaskService host
         run: |
-          python3 -m pip install playwright==1.62.0
-          python3 -m playwright install --with-deps --only-shell chromium
+          python3 -m venv "$RUNNER_TEMP/ziemer-browser"
+          "$RUNNER_TEMP/ziemer-browser/bin/python" -m pip install playwright==1.62.0
+          "$RUNNER_TEMP/ziemer-browser/bin/python" -m playwright install --with-deps --only-shell chromium
       - name: Provision the synthetic demo and capture signed-in acceptance
         env:
           HOST: ${{ secrets.HOST }}
@@ -54,7 +55,7 @@ jobs:
           python3 -I ops/taskservice/ziemer-erp/deploy_relay.py bind-hosted-demo "$tmp/relay-binding.json"
           rm -- "$tmp/relay-binding.json"
           printf -v command 'bash -ec %q -- %q %q' "$remote" "$bundle" accept
-          python3 -I ops/taskservice/ziemer-erp/capture_hosted_demo.py "$RUNNER_TEMP/ziemer-live" \
+          "$RUNNER_TEMP/ziemer-browser/bin/python" -I ops/taskservice/ziemer-erp/capture_hosted_demo.py "$RUNNER_TEMP/ziemer-live" \
             "${SSH[@]}" root@"$HOST" "$command"
           python3 - "$RUNNER_TEMP/ziemer-live/abnahme.json" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json, sys

@@ -13,7 +13,30 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import held_mail
+import capture_hosted_demo as browser_evidence
 import stage
+
+
+class BrowserEvidenceTest(unittest.TestCase):
+    def test_navigation_checks_exact_origin_and_route(self):
+        target = browser_evidence.ORIGIN + "/unternehmen/erp-smoke-abcdefabcdef/anfragen/test?ansicht=konto"
+        good = SimpleNamespace(status=200, ok=True)
+        with redirect_stdout(StringIO()):
+            browser_evidence.require_navigation(good, target, target)
+            for actual, response in ((target.replace("ansicht=konto", "ansicht=betrieb"), good),
+                                     (target.replace(browser_evidence.ORIGIN, "https://example.test"), good),
+                                     (target, SimpleNamespace(status=503, ok=False)),
+                                     (target, None)):
+                with self.assertRaises(browser_evidence.BrowserEvidenceError):
+                    browser_evidence.require_navigation(response, actual, target)
+
+    def test_failed_browser_check_does_not_log_private_exception(self):
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(browser_evidence.BrowserEvidenceError):
+            with browser_evidence.browser_step("erp-antwort", "erp_reply"):
+                raise AssertionError("private session data")
+        self.assertIn("view=erp-antwort check=erp_reply type=AssertionError", output.getvalue())
+        self.assertNotIn("private session data", output.getvalue())
 
 
 class StagingTest(unittest.TestCase):

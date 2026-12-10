@@ -111,6 +111,17 @@ class StagingTest(unittest.TestCase):
             stage.verify_relay("api", {"origin": self.origin})
         request.assert_not_called()
 
+    @patch.object(stage, "checked")
+    def test_api_probe_requires_a_fixed_unencoded_response(self, checked):
+        fixture = {"origin": self.origin, "installation": "installation", "tenant": "tenant",
+                   "tenantReference": "canary", "secret": self.identity["signing"]}
+        checked.return_value = b"[]\n200\napplication/json\n2\n\n\n"
+        self.assertEqual(stage.relay_request("api", fixture, "list"), (200, b"application/json", b"[]"))
+        for headers in (b"\n\n\n", b"3\n\n\n", b"2\ngzip\n\n", b"2\n\nchunked\n"):
+            checked.return_value = b"[]\n200\napplication/json\n" + headers
+            with self.subTest(headers=headers), self.assertRaisesRegex(stage.GateError, "exact Content-Length"):
+                stage.relay_request("api", fixture, "list")
+
 
 class HeldMailTest(unittest.TestCase):
     slug = "erp-smoke-abcdefabcdef"

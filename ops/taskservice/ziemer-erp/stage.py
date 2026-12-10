@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from held_mail import COMPOSE, PORTAL, checked, runtime
@@ -26,6 +26,8 @@ HOME = Path("/etc/taskservice")
 PROJECT = Path("/opt/taskservice")
 PRIVATE = HOME / "ziemer-erp"
 RELAY_CONFIG = HOME / "ziemer-relay.json"
+RELAY_CANDIDATE = PRIVATE / "relay-candidate.json"
+MANAGED_RELAY_ORIGIN = r"https://taskservice-ziemer-synthetic-relay\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.workers\.dev"
 API_ENV = Path("secrets/api.env")
 WORKER_ENV = Path("secrets/worker.env")
 KEY_ID = "ziemer-synthetic"
@@ -197,8 +199,13 @@ def managed_environment(existing, settings):
 def approved_relay():
     require(metadata(RELAY_CONFIG) is not None,
             "Approved synthetic HTTPS Relay configuration missing on the host: " + str(RELAY_CONFIG))
-    protected(RELAY_CONFIG, exact=True)
-    relay = json.loads(RELAY_CONFIG.read_text())
+    return read_relay(RELAY_CONFIG)
+
+
+def read_relay(path):
+    protected(path, exact=True)
+    require(stat.S_IMODE(path.stat().st_mode) == 0o600, "Relay configuration must have mode 0600")
+    relay = json.loads(path.read_text())
     require(relay.get("synthetic") is True, "Relay approval is limited to synthetic data")
     origin = relay["origin"]
     require(re.fullmatch(r"https://[a-z0-9][a-z0-9.-]{1,250}", origin) is not None
@@ -209,6 +216,26 @@ def approved_relay():
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,48}", relay["tenantReference"]) is not None,
             "Invalid synthetic Relay canary tenant reference")
     key_bytes(relay["secret"])
+    return relay
+
+
+def prepare_relay(origin):
+    require(os.geteuid() == 0 and Path.cwd() == PROJECT, "Authorized TaskService host required")
+    require(re.fullmatch(MANAGED_RELAY_ORIGIN, origin) is not None, "Unexpected managed Relay origin")
+    protected(HOME, directory=True)
+    verify_demo_services(service_id("api"), service_id("worker"))
+    if metadata(RELAY_CONFIG) is not None:
+        require(approved_relay()["origin"] == origin, "Existing approved Relay targets another origin")
+        return {"alreadyApproved": True}
+    PRIVATE.mkdir(mode=0o700, exist_ok=True)
+    protected(PRIVATE, directory=True, exact=True)
+    if metadata(RELAY_CANDIDATE) is None:
+        relay = {"synthetic": True, "origin": origin, "tenantReference": "ziemer-synthetic-canary",
+                 "secret": secrets.token_urlsafe(32),
+                 **{field: str(uuid4()) for field in ("installation", "tenant", "document")}}
+        replace(RELAY_CANDIDATE, json.dumps(relay).encode())
+    relay = read_relay(RELAY_CANDIDATE)
+    require(relay["origin"] == origin, "Pending Relay targets another origin")
     return relay
 
 
@@ -232,8 +259,13 @@ def relay_request(api, relay, operation, authorized=True):
     response = checked(("docker", "exec", "-i", api, "curl", "--silent", "--show-error", "--noproxy", "*",
                         "--proto", "=https", "--max-time", "8", "--max-filesize", "65536",
                         "--request", "POST", "--header", "Cache-Control: no-store",
-                        "--write-out", "\n%{http_code}\n%{content_type}\n", "--config", "-"), opts.encode())
-    body, status, content_type, _ = response.rsplit(b"\n", 3)
+                        "--write-out", "\n%{http_code}\n%{content_type}\n%header{content-length}\n"
+                        "%header{content-encoding}\n%header{transfer-encoding}\n",
+                        "--config", "-"), opts.encode())
+    body, status, content_type, length, encoding, transfer, _ = response.rsplit(b"\n", 6)
+    if status == b"200":
+        require(length == str(len(body)).encode() and not encoding and not transfer,
+                "Relay response must have an exact Content-Length with no compression or chunking")
     return int(status), content_type, body
 
 
@@ -257,6 +289,18 @@ def verify_relay(api, relay):
             "Signed synthetic Relay PDF proof failed")
 
 
+def verify_new_relay(api, relay):
+    deadline = time.monotonic() + 55
+    while True:
+        try:
+            verify_relay(api, relay)
+            return
+        except (GateError, OSError, RuntimeError, subprocess.SubprocessError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(5)
+
+
 def service_id(service):
     # Find the already-running stack even when its host configuration fails
     # the ownership check. No Compose files are loaded to authorize a repair.
@@ -266,7 +310,7 @@ def service_id(service):
     return value
 
 
-def host_gates(api, worker):
+def verify_demo_services(api, worker):
     label = '{{index .Config.Labels "org.opencontainers.image.revision"}}'
     revisions = {checked(("docker", "inspect", "-f", label, cid)).decode().strip() for cid in (api, worker)}
     require(revisions in ({CURRENT}, {RELEASE}), "Unexpected running API or worker revision")
@@ -274,6 +318,11 @@ def host_gates(api, worker):
              'test "$Demo__Enabled" = true && test "$Identity__Mode" = native && '
              'test "$PublicBaseUrl" = https://taskservice.smarbiz.sbs && test "$Mail__DeliveryMode" = disabled'))
     checked(("docker", "exec", worker, "sh", "-ec", 'test "$Mail__DeliveryMode" = disabled'))
+    return revisions.pop()
+
+
+def host_gates(api, worker):
+    revision = verify_demo_services(api, worker)
     get = ("curl", "-fsS", "--noproxy", "*", "--proto", "=https", "--max-time", "10")
     session = json.loads(checked((*get, PORTAL + "/api/v1/session")))
     expected = {"demo": True, "native": True, "mailEnabled": False, "signedIn": False}
@@ -287,7 +336,7 @@ def host_gates(api, worker):
     free = int((cg / "memory.max").read_text()) - int((cg / "memory.current").read_text())
     available = int(re.search(r"^MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
     require(free >= 192 * 1024**2 and available >= 384 * 1024, "Held-mail verification lacks host or slice capacity")
-    return revisions.pop()
+    return revision
 
 
 def compose_environment(settings):
@@ -308,7 +357,7 @@ def compose_environment(settings):
                 "Unexpected ERP activation settings exist in the Compose configuration")
 
 
-def main(repair=False):
+def main(repair=False, approve_managed_relay=False):
     require(os.geteuid() == 0 and Path.cwd() == PROJECT, "Authorized TaskService host required")
     for location in (PROJECT, HOME, API_ENV.parent, API_ENV, WORKER_ENV, RELAY_CONFIG,
                      PRIVATE, PRIVATE / "identity.json", PRIVATE / "capture"):
@@ -323,10 +372,17 @@ def main(repair=False):
     with probe(failures, "COMPOSE_PERMISSION_AND_ENV", "verified"):
         check_configuration_paths(repair, api, worker)
         compose_environment({})
+    candidate = approve_managed_relay and metadata(RELAY_CONFIG) is None
     with probe(failures, "SYNTHETIC_HTTPS_RELAY", "signed_metadata_and_pdf_verified"):
         protected(HOME, directory=True)
-        relay = approved_relay()
-        verify_relay(api, relay)
+        if candidate:
+            protected(PRIVATE, directory=True, exact=True)
+            relay = read_relay(RELAY_CANDIDATE)
+            require(re.fullmatch(MANAGED_RELAY_ORIGIN, relay["origin"]) is not None, "Unexpected managed Relay origin")
+            verify_new_relay(api, relay)
+        else:
+            relay = approved_relay()
+            verify_relay(api, relay)
     with probe(failures, "PRIVATE_HELD_MAIL", "live_keyring_verified CAPTURE_SCOPE=synthetic_tenant_only"):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as scratch:
             bundle = Path(scratch)
@@ -335,6 +391,11 @@ def main(repair=False):
                 replace(bundle / name, Path(__file__).with_name(name).read_bytes(), 0o644)
             runtime(api, bundle, ("verify",))
     require(not failures, "Required preflight failed: " + ", ".join(failures))
+    if candidate:
+        require(metadata(RELAY_CONFIG) is None, "Existing approved Relay appeared during verification")
+        replace(RELAY_CONFIG, json.dumps(relay).encode())
+        RELAY_CANDIDATE.unlink()
+        print("RELAY_HOST_CONFIGURATION=installed path=/etc/taskservice/ziemer-relay.json mode=0600", flush=True)
 
     PRIVATE.mkdir(mode=0o700, exist_ok=True)
     protected(PRIVATE, directory=True, exact=True)
@@ -383,8 +444,13 @@ def probe(failures, name, success):
 
 if __name__ == "__main__":
     try:
-        require(sys.argv[1:] in ([], ["--repair-permissions"]), "Unsupported staging argument")
-        main(repair=bool(sys.argv[1:]))
+        args = sys.argv[1:]
+        if len(args) == 2 and args[0] == "--prepare-relay":
+            # Only the workflow's permission-restricted runner file receives stdout here.
+            print(json.dumps(prepare_relay(args[1])))
+        else:
+            require(set(args) <= {"--repair-permissions", "--approve-managed-relay"}, "Unsupported staging argument")
+            main(repair="--repair-permissions" in args, approve_managed_relay="--approve-managed-relay" in args)
     except GateError as error:
         print(f"STAGING_BLOCKED: {error}", file=sys.stderr)
         sys.exit(1)

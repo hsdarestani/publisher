@@ -8,8 +8,6 @@ import sys
 from uuid import UUID
 from urllib.parse import urlsplit
 
-from playwright.sync_api import expect, sync_playwright
-
 ORIGIN = "https://taskservice.smarbiz.sbs"
 
 
@@ -37,6 +35,8 @@ def require_navigation(response, actual_url, expected_url):
 
 
 def capture(browser, fixture, output):
+    from playwright.sync_api import expect
+
     result = fixture["result"]
     slug = result["slug"]
     assert re.fullmatch(r"erp-smoke-[a-f0-9]{12}", slug)
@@ -132,6 +132,8 @@ class HostProtocolError(RuntimeError):
 
 
 def main(output, ssh):
+    from playwright.sync_api import sync_playwright
+
     output.mkdir()
     with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as host:
         try:

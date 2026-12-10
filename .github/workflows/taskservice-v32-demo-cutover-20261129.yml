@@ -6,6 +6,11 @@ on:
       - 'ops/taskservice/*migration.py'
       - 'ops/taskservice/host-release.sh'
       - 'ops/taskservice/test_demo_scope.py'
+      - 'ops/taskservice/ziemer-erp/hosted_demo.py'
+      - 'ops/taskservice/commercial-release.json'
+  push:
+    branches: [main]
+    paths: ['ops/taskservice/commercial-release.json']
   workflow_dispatch:
     inputs:
       source_pr:
@@ -31,9 +36,14 @@ jobs:
           bash -n ops/taskservice/host-release.sh
           python3 -m unittest discover -s ops/taskservice -p 'test_*.py'
           python3 -m py_compile ops/taskservice/live-smoke.py ops/taskservice/ui-recovery-live-smoke.py ops/taskservice/v32-authenticated-smoke.py ops/taskservice/v32-hosted-inspection.py ops/taskservice/v35-logo-smoke.py
+          python3 -m py_compile ops/taskservice/ziemer-erp/{hosted_demo,capture_hosted_demo}.py
+          python3 -m unittest discover -s ops/taskservice/ziemer-erp -p 'test_*.py'
+          if [[ -f ops/taskservice/commercial-release.json ]]; then
+            jq -e '(.source_pr | test("^[1-9][0-9]*$")) and (.tested_sha | test("^[a-f0-9]{40}$")) and .synthetic_presenter == true' ops/taskservice/commercial-release.json >/dev/null
+          fi
   verify:
     needs: validate
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.repository == 'hsdarestani/publisher' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push')
     runs-on: ubuntu-latest
     environment: production
     concurrency:
@@ -55,13 +65,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_PR: ${{ inputs.source_pr }}
           SOURCE_VALIDATED_SHA: ${{ inputs.tested_sha }}
-        run: python3 ops/taskservice/resolve-release.py
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            manifest=ops/taskservice/commercial-release.json
+            export SOURCE_PR=$(jq -er '.source_pr' "$manifest")
+            export SOURCE_VALIDATED_SHA=$(jq -er '.tested_sha' "$manifest")
+          fi
+          python3 ops/taskservice/resolve-release.py
       - name: Authorize explicit demo-only backup scope
         run: |
           set -euo pipefail
           case "$BACKUP_SCOPE" in
             off_host) ;;
-            demo_local) [[ "$GITHUB_REF" == refs/heads/main && "$DEMO_CONFIRMED" == true && "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ;;
+            demo_local)
+              [[ "$GITHUB_REF" == refs/heads/main && "$DEMO_CONFIRMED" == true ]]
+              if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+                [[ "$GITHUB_EVENT_NAME" == push ]]
+                jq -e '.synthetic_presenter == true' ops/taskservice/commercial-release.json >/dev/null
+              fi
+              ;;
             *) exit 1 ;;
           esac
       - name: Prepare authenticated age tools for a demo checkpoint
@@ -335,6 +358,41 @@ jobs:
             'https://taskservice.smarbiz.sbs/api/v1/tenants/demo/notification-preferences')
           [[ "$code" == 403 ]]
           echo 'ANONYMOUS_NOTIFICATION_PREFERENCES=denied'
+      - name: Prepare and verify the presenter roles on the deployed revision
+        if: github.event_name == 'push'
+        env:
+          REVISION: ${{ steps.source.outputs.sha }}
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]]
+          source ops/taskservice/publisher-ssh.sh
+          bundle=$(tar -czf - -C ops/taskservice v32-authenticated-smoke.py v32-hosted-inspection.py \
+            --transform='s|^ziemer-erp/||' ziemer-erp/stage.py ziemer-erp/held_mail.py ziemer-erp/hosted_demo.py | base64 -w0)
+          remote='
+            set -eu
+            umask 077
+            dir=$(mktemp -d)
+            trap "rm -rf -- \"$dir\"" EXIT
+            printf "%s" "$1" | base64 -d | tar --no-same-owner -C "$dir" -xzf -
+            cd /opt/taskservice
+            flock -w 15 /run/lock/taskservice-release.lock timeout 550 python3 -I "$dir/hosted_demo.py" present "$2"
+          '
+          printf -v command 'bash -ec %q -- %q %q' "$remote" "$bundle" "$REVISION"
+          "$RUNNER_TEMP/smoke/bin/python" -I ops/taskservice/ziemer-erp/capture_hosted_demo.py "$RUNNER_TEMP/commercial-live" \
+            "${SSH[@]}" root@"$HOST" "$command"
+      - name: Save commercial browser evidence
+        if: github.event_name == 'push' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: taskservice-commercial-live
+          path: ${{ runner.temp }}/commercial-live/
+          if-no-files-found: warn
+          retention-days: 7
       - name: Record running images, schema and co-host status after hosted acceptance
         if: env.PHASE == 'release'
         env:

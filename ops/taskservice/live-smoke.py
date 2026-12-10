@@ -15,9 +15,15 @@ with sync_playwright() as p:
         expect(page.get_by_role("heading", level=1)).to_contain_text("Elektroservice.")
         demo = page.locator(".product-demo-links")
         expect(demo.get_by_role("link")).to_have_count(4)
-        expect(demo.get_by_role("link", name="Plattform", exact=False)).to_have_attribute("href", "/plattform")
+        platform_link = demo.get_by_role("link", name="Plattform", exact=False)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        demo.get_by_role("link", name="Kundenportal", exact=False).click()
+        if platform_link.get_attribute("href") == "/demo#praesentation":
+            demo.get_by_role("link", name="Kundenportal", exact=False).click()
+            expect(page.get_by_role("heading", name="TaskService live erleben")).to_be_visible()
+            page.get_by_role("link", name="Serviceportal ansehen", exact=True).click()
+        else:
+            expect(platform_link).to_have_attribute("href", "/plattform")
+            demo.get_by_role("link", name="Kundenportal", exact=False).click()
         parts = urlparse(page.url).path.strip("/").split("/")
         assert len(parts) == 2 and parts[0] == "unternehmen"
         api = origin + "/api/v1/tenants/" + parts[1]

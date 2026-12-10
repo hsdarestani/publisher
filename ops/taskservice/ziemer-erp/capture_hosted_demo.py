@@ -45,6 +45,63 @@ def require_browser_session(response, expected_signed_in):
     print(f"HOSTED_ERP_BROWSER_SESSION signed_in={str(expected_signed_in).lower()}", flush=True)
 
 
+def capture_presenter(browser, fixture, output, routes):
+    from playwright.sync_api import expect
+
+    cookie = fixture["cookies"]["platform"]
+    assert cookie["name"] == "__Host-taskservice-workforce"
+    with browser.new_context(viewport={"width": 1440, "height": 1000}, locale="de-DE",
+                             timezone_id="Europe/Berlin", reduced_motion="reduce") as context:
+        context.add_cookies([{**cookie, "url": ORIGIN + "/", "httpOnly": True,
+                             "secure": True, "sameSite": "Lax"}])
+        page = context.new_page()
+        page.set_default_timeout(12000)
+        page.goto(ORIGIN + "/demo", wait_until="domcontentloaded")
+        expect(page.get_by_role("link", name="Plattformverwaltung öffnen")).to_be_visible()
+        page.screenshot(path=output / "commercial-demo-live.png", animations="disabled")
+        demo = (
+            ("standalone-admin", "Unternehmensverwaltung", "Serviceübersicht"),
+            ("standalone-technician", "Technik", None),
+            ("standalone-customer", "Kundenportal", "Meine Anfragen"),
+            ("erp-admin", "ERP-Unternehmensverwaltung", None),
+            ("erp-customer", "ERP-Kundenportal", "Meine Anfragen"),
+            ("erp-prospect", "Interessentenzugang", "Meine Anfragen"),
+        )
+        for role, name, heading in demo:
+            with browser_step(role, "presenter_launch"):
+                page.goto(ORIGIN + "/demo#rolle-" + role, wait_until="domcontentloaded")
+                page.get_by_role("button", name=name + " öffnen", exact=True).click()
+                expect(page.get_by_role("button", name="Abmelden", exact=True)).to_be_visible()
+                if heading:
+                    expect(page.get_by_role("heading", name=heading, exact=True)).to_be_visible()
+                if role == "erp-prospect":
+                    expect(page.get_by_role("link", name="Prüfung der Unterverteilung im neuen Lager", exact=False)).to_be_visible()
+                if role == "erp-customer":
+                    expect(page.get_by_role("heading", name="ERP-Dokumente")).to_be_visible()
+                    with page.expect_download() as downloaded:
+                        page.get_by_role("link", name="PDF herunterladen", exact=True).click()
+                    assert Path(downloaded.value.path()).read_bytes().startswith(b"%PDF-")
+                page.screenshot(path=output / f"commercial-{role}-live.png", animations="disabled")
+                page.get_by_role("button", name="Abmelden", exact=True).click()
+                expect(page.get_by_role("link", name="Plattformverwaltung öffnen")).to_be_visible()
+            routes["demo-" + role] = "/demo#rolle-" + role
+        with browser_step("platform", "company_directory"):
+            page.get_by_role("link", name="Plattformverwaltung öffnen").click()
+            expect(page.get_by_role("heading", name="Plattformübersicht")).to_be_visible()
+            page.screenshot(path=output / "commercial-platform-live.png", animations="disabled")
+            page.get_by_role("link", name="Unternehmen", exact=True).click()
+            expect(page.locator(".platform-directory li").first).to_be_visible()
+            page.locator(".platform-directory li a").first.click()
+            expect(page.get_by_role("navigation", name="Unternehmenseinstellungen").get_by_role("link")).to_have_count(12)
+            page.screenshot(path=output / "commercial-company-configuration-live.png", animations="disabled")
+            page.get_by_role("link", name="Demo-Übersicht").click()
+            page.get_by_label("Darstellung").select_option("dark")
+            page.set_viewport_size({"width": 390, "height": 844})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.screenshot(path=output / "commercial-demo-mobile-dark-live.png", animations="disabled")
+        routes["demo"] = "/demo"
+
+
 def capture(browser, fixture, output):
     from playwright.sync_api import expect
 
@@ -136,6 +193,8 @@ def capture(browser, fixture, output):
             with browser_step(name, "screenshot"):
                 page.screenshot(path=output / f"{name}.png", full_page=True, animations="disabled")
             print(f"HOSTED_ERP_BROWSER_VERIFIED={name}", flush=True)
+    if "platform" in fixture["cookies"]:
+        capture_presenter(browser, fixture, output, routes)
     result["portals"] = {name: ORIGIN + path for name, path in routes.items()}
     result["portals"]["kundenportal-start"] = ORIGIN + base
     result["screenshots"] = sorted(path.name for path in output.glob("*.png"))

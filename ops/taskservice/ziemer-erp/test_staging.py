@@ -30,6 +30,24 @@ class BrowserEvidenceTest(unittest.TestCase):
                 with self.assertRaises(browser_evidence.BrowserEvidenceError):
                     browser_evidence.require_navigation(response, actual, target)
 
+    def test_browser_session_requires_actual_signed_in_boolean(self):
+        def response(payload, ok=True):
+            return SimpleNamespace(ok=ok, json=lambda: payload)
+        output = StringIO()
+        with redirect_stdout(output):
+            browser_evidence.require_browser_session(response({"signedIn": True, "email": "private@example.test", "csrfToken": "private-token"}), True)
+            browser_evidence.require_browser_session(response({"signedIn": False}), False)
+            for payload, expected, ok in (({"signedIn": False}, True, True),
+                                          ({"signedIn": True}, False, True),
+                                          ({"signedIn": 1}, True, True),
+                                          ({}, False, True),
+                                          ({"signedIn": True}, True, False)):
+                with self.assertRaises(browser_evidence.BrowserEvidenceError):
+                    browser_evidence.require_browser_session(response(payload, ok), expected)
+        self.assertIn("signed_in=true", output.getvalue())
+        self.assertIn("signed_in=false", output.getvalue())
+        self.assertNotIn("private", output.getvalue())
+
     def test_failed_browser_check_does_not_log_private_exception(self):
         output = StringIO()
         with redirect_stdout(output), self.assertRaises(browser_evidence.BrowserEvidenceError):

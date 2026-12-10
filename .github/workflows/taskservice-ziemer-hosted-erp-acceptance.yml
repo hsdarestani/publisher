@@ -27,6 +27,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Resolve acceptance-only target
+        id: target
+        env:
+          REQUESTED_REVISION: ${{ inputs.presenter_revision }}
+        run: |
+          set -euo pipefail
+          revision="$REQUESTED_REVISION"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            jq -e '.synthetic_presenter == true' ops/taskservice/commercial-release.json >/dev/null
+            revision=$(jq -er '.tested_sha' ops/taskservice/commercial-release.json)
+          fi
+          if [[ -n "$revision" ]]; then
+            [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          fi
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.target.outputs.revision != ''
+        with:
+          repository: hsdarestani/taskservice
+          ref: ${{ steps.target.outputs.revision }}
+          path: taskservice-src
+          persist-credentials: false
       - name: Install Chromium off the TaskService host
         run: |
           python3 -m venv "$RUNNER_TEMP/ziemer-browser"
@@ -34,7 +56,7 @@ jobs:
           "$RUNNER_TEMP/ziemer-browser/bin/python" -m playwright install --with-deps --only-shell chromium
       - name: Provision the synthetic demo and capture signed-in acceptance
         env:
-          PRESENTER_REVISION: ${{ inputs.presenter_revision }}
+          PRESENTER_REVISION: ${{ steps.target.outputs.revision }}
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
           KEY: ${{ secrets.SSH_PRIVATE_KEY }}
@@ -76,7 +98,30 @@ jobs:
           for role, url in result["portals"].items():
               print(f"- [{role}]({url})")
           PY
+      - name: Verify running images, schema and readiness after acceptance
+        if: steps.target.outputs.revision != ''
+        env:
+          REVISION: ${{ steps.target.outputs.revision }}
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          [[ "$(git -C taskservice-src rev-parse HEAD)" == "$REVISION" ]]
+          expected=$(python3 ops/taskservice/expected-migration.py taskservice-src/v2/TaskService/Database)
+          source ops/taskservice/publisher-ssh.sh
+          output="$RUNNER_TEMP/taskservice-acceptance-observation.txt"
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec flock -w 15 /run/lock/taskservice-release.lock timeout 75 bash --noprofile --norc -euc "$script"' < ops/taskservice/capacity-observe.sh | tee "$output"
+          grep -Fxq 'OBSERVATION=complete' "$output"
+          grep -Fxq "APPLICATION_REVISION service=api revision=$REVISION" "$output"
+          grep -Fxq "APPLICATION_REVISION service=worker revision=$REVISION" "$output"
+          grep -Fxq "DATABASE latest_migration=$expected" "$output"
+          curl -fsS --max-time 10 -o /dev/null https://taskservice.smarbiz.sbs/health/ready
+          echo 'HOSTED_RELEASE_ACCEPTANCE=complete'
       - name: Save synthetic evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ziemer-session-10-hosted-acceptance

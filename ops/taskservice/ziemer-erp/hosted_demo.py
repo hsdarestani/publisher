@@ -277,8 +277,15 @@ def run(state):
         return api(tenant_path + path, body, token, expected)
 
     def proof(role, purpose):
+        # The staging workflow installed the compiled helper in this persistent,
+        # root-owned directory. Verify it rather than rebuilding the application.
+        stage.protected(BUNDLE, directory=True)
+        for name in stage.BUNDLE:
+            stage.protected(BUNDLE / name)
+        print(f"HOSTED_ERP_HELD_MAIL_BEGIN role={role} purpose={purpose}", file=sys.stderr, flush=True)
         url = urlsplit(capture(api_id, BUNDLE, state["tenant"], state["slug"], state["company"],
                                users[role]["email"], purpose))
+        print(f"HOSTED_ERP_HELD_MAIL=verified role={role} purpose={purpose}", file=sys.stderr, flush=True)
         return url.path.rsplit("/", 1)[-1], url.fragment
 
     def customer(role, number, contact):

@@ -1,5 +1,6 @@
 """Prepare the root-owned ERP configuration for the synthetic hosted cutover."""
 import base64
+from contextlib import contextmanager
 import hashlib
 import hmac
 from ipaddress import ip_address
@@ -22,6 +23,7 @@ from held_mail import COMPOSE, PORTAL, checked, runtime
 CURRENT = "78288889d733cd9b6e2f5ac84e2283a20e5dbf44"
 RELEASE = "b1dccde24fe1a2e42937167e1717fa6000e8f002"
 HOME = Path("/etc/taskservice")
+PROJECT = Path("/opt/taskservice")
 PRIVATE = HOME / "ziemer-erp"
 RELAY_CONFIG = HOME / "ziemer-relay.json"
 API_ENV = Path("secrets/api.env")
@@ -42,10 +44,79 @@ def require(condition, summary):
 
 
 def protected(path, directory=False, exact=False):
-    mode = path.lstat()
+    mode = metadata(path)
     kind = stat.S_ISDIR if directory else stat.S_ISREG
-    require(kind(mode.st_mode) and mode.st_uid == 0 and not mode.st_mode & (0o077 if exact else 0o022),
-            "Root-owned TaskService configuration permissions could not be verified")
+    require(mode is not None and kind(mode.st_mode) and mode.st_uid == 0
+            and not mode.st_mode & (0o077 if exact else 0o022),
+            "Root-owned TaskService configuration permissions could not be verified: "
+            + describe(path, mode))
+
+
+def metadata(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def describe(path, info):
+    if info is None:
+        return f"path={path.absolute()} status=missing"
+    return (f"path={path.absolute()} uid={info.st_uid} gid={info.st_gid} "
+            f"mode={stat.S_IMODE(info.st_mode):04o} type={stat.filemode(info.st_mode)[0]}")
+
+
+def legacy_project_owner(info):
+    # The original pilot extracted the Ubuntu Actions runner's archive as root,
+    # including its top-level "." entry. Change only that known directory inode.
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid == 1001
+            and stat.S_IMODE(info.st_mode) == 0o755)
+
+
+def exposed_compose_env(info):
+    # Compose reads these on the host as root. The containers receive their
+    # environment values, so removing group/other read bits needs no restart.
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) in (0o640, 0o644))
+
+
+def repair_existing(path, eligible, *, directory=False):
+    observed = metadata(path)
+    if observed is None or not eligible(observed):
+        return
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if directory:
+        flags |= os.O_DIRECTORY
+    fd = os.open(path, flags)
+    try:
+        actual = os.fstat(fd)
+        require(os.path.samestat(observed, actual) and eligible(actual),
+                "Configuration changed during permission repair: " + describe(path, actual))
+        if directory:
+            os.fchown(fd, 0, -1)
+        else:
+            os.fchmod(fd, stat.S_IMODE(actual.st_mode) & 0o700)
+        print("CONFIG_PERMISSION_REPAIRED " + describe(path, os.fstat(fd)), flush=True)
+    finally:
+        os.close(fd)
+
+
+def check_configuration_paths(repair, api, worker):
+    if repair:
+        repair_existing(PROJECT, legacy_project_owner, directory=True)
+    for location in (PROJECT, HOME, API_ENV.parent):
+        protected(location, directory=True)
+    for location in (API_ENV, WORKER_ENV):
+        if repair:
+            info = metadata(location)
+            if info is not None and exposed_compose_env(info):
+                fmt = '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}'
+                sources = checked(("docker", "inspect", "-f", fmt, api, worker)).decode().splitlines()
+                path = location.absolute()
+                require(not any(path.is_relative_to(Path(source)) for source in sources if source),
+                        "A running TaskService service binds this env path: " + describe(location, info))
+                repair_existing(location, exposed_compose_env)
+        protected(location, exact=True)
 
 
 def replace(path, contents, mode=0o600):
@@ -124,7 +195,8 @@ def managed_environment(existing, settings):
 
 
 def approved_relay():
-    require(RELAY_CONFIG.exists(), "Approved synthetic HTTPS Relay configuration missing on the host")
+    require(metadata(RELAY_CONFIG) is not None,
+            "Approved synthetic HTTPS Relay configuration missing on the host: " + str(RELAY_CONFIG))
     protected(RELAY_CONFIG, exact=True)
     relay = json.loads(RELAY_CONFIG.read_text())
     require(relay.get("synthetic") is True, "Relay approval is limited to synthetic data")
@@ -186,7 +258,10 @@ def verify_relay(api, relay):
 
 
 def service_id(service):
-    value = checked((*COMPOSE, "ps", "-q", service)).decode().strip()
+    # Find the already-running stack even when its host configuration fails
+    # the ownership check. No Compose files are loaded to authorize a repair.
+    value = checked(("docker", "ps", "-q", "--filter", "label=com.docker.compose.project=taskservice",
+                     "--filter", f"label=com.docker.compose.service={service}")).decode().strip()
     require(re.fullmatch(r"[0-9a-f]{12,64}", value) is not None, "TaskService service unavailable")
     return value
 
@@ -233,20 +308,33 @@ def compose_environment(settings):
                 "Unexpected ERP activation settings exist in the Compose configuration")
 
 
-def main():
-    require(os.geteuid() == 0 and Path.cwd() == Path("/opt/taskservice"), "Authorized TaskService host required")
-    for location in (Path.cwd(), HOME, API_ENV.parent):
-        protected(location, directory=True)
-    for location in (API_ENV, WORKER_ENV):
-        protected(location, exact=True)
+def main(repair=False):
+    require(os.geteuid() == 0 and Path.cwd() == PROJECT, "Authorized TaskService host required")
+    for location in (PROJECT, HOME, API_ENV.parent, API_ENV, WORKER_ENV, RELAY_CONFIG,
+                     PRIVATE, PRIVATE / "identity.json", PRIVATE / "capture"):
+        print("CONFIG_PERMISSION " + describe(location, metadata(location)), flush=True)
     api, worker = (service_id(service) for service in ("api", "worker"))
     revision = host_gates(api, worker)
-    compose_environment({})
     print(f"HOSTED_API_WORKER={revision} DEMO_MAIL=held COHOST=healthy", flush=True)
 
-    relay = approved_relay()
-    verify_relay(api, relay)
-    print("SYNTHETIC_HTTPS_RELAY=signed_metadata_and_pdf_verified", flush=True)
+    # Probe both prerequisites in one dispatch. A failed Relay probe still
+    # yields held-mail evidence, with no persistent helper or ERP config writes.
+    failures = []
+    with probe(failures, "COMPOSE_PERMISSION_AND_ENV", "verified"):
+        check_configuration_paths(repair, api, worker)
+        compose_environment({})
+    with probe(failures, "SYNTHETIC_HTTPS_RELAY", "signed_metadata_and_pdf_verified"):
+        protected(HOME, directory=True)
+        relay = approved_relay()
+        verify_relay(api, relay)
+    with probe(failures, "PRIVATE_HELD_MAIL", "live_keyring_verified CAPTURE_SCOPE=synthetic_tenant_only"):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as scratch:
+            bundle = Path(scratch)
+            bundle.chmod(0o755)
+            for name in BUNDLE:
+                replace(bundle / name, Path(__file__).with_name(name).read_bytes(), 0o644)
+            runtime(api, bundle, ("verify",))
+    require(not failures, "Required preflight failed: " + ", ".join(failures))
 
     PRIVATE.mkdir(mode=0o700, exist_ok=True)
     protected(PRIVATE, directory=True, exact=True)
@@ -257,8 +345,6 @@ def main():
         if (capture / name).is_symlink():
             raise GateError("Unexpected capture helper symbolic link")
         replace(capture / name, Path(__file__).with_name(name).read_bytes(), 0o644)
-    runtime(api, capture, ("verify",))
-    print("PRIVATE_HELD_MAIL=live_keyring_verified CAPTURE_SCOPE=synthetic_tenant_only", flush=True)
 
     identity_path = PRIVATE / "identity.json"
     if identity_path.exists() or identity_path.is_symlink():
@@ -281,9 +367,24 @@ def main():
     print("ERP_INSTALLATION_TENANT_AND_MAIL_JOURNEY=post_deployment", flush=True)
 
 
+@contextmanager
+def probe(failures, name, success):
+    try:
+        yield
+    except GateError as error:
+        failures.append(name)
+        print(f"{name}=blocked REASON={error}", flush=True)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError, AttributeError) as error:
+        failures.append(name)
+        print(f"{name}=blocked REASON={type(error).__name__}", flush=True)
+    else:
+        print(f"{name}={success}", flush=True)
+
+
 if __name__ == "__main__":
     try:
-        main()
+        require(sys.argv[1:] in ([], ["--repair-permissions"]), "Unsupported staging argument")
+        main(repair=bool(sys.argv[1:]))
     except GateError as error:
         print(f"STAGING_BLOCKED: {error}", file=sys.stderr)
         sys.exit(1)

@@ -30,6 +30,95 @@ application_revision() {
   printf '%s' "$revision"
 }
 
+ssh_and_kernel_observation() {
+  local sshd_status effective sockets key_file expected_key user_home daemon_ports cutoff
+  local records window unit key_count key_match rules tool
+  expected_key='SHA256:jedFgkWoxHJNfRVQ2cAWEuS5ibqjDSWcgZb9/TXFU74'
+  printf 'HOST captured_at=%s boot_started_at=%s\n' "$(date -u +%FT%TZ)"     "$(date -u -d "@$(awk '$1=="btime" {print $2}' /proc/stat)" +%FT%TZ)"
+  cutoff=$(date -u -d '24 hours ago' +%FT%TZ)
+  if command -v journalctl >/dev/null; then
+    for window in boot last_24_hours retained; do
+      local -a span=()
+      case $window in boot) span=(-b);; last_24_hours) span=(--since "$cutoff");; esac
+      if records=$(timeout 8 journalctl -k "\${span[@]}" --no-pager -o cat 2>/dev/null); then
+        awk -v window="$window" '
+          /Out of memory: Killed process/ { host++ }
+          /Memory cgroup out of memory: Killed process/ { group++ }
+          /Memory cgroup out of memory: Killed process/ && /taskservice[.]slice/ { taskservice++ }
+          END { printf "OOM window=%s kernel_kills=%d cgroup_kills=%d taskservice_mentions=%d\n", window, host, group, taskservice }
+        ' <<< "$records"
+      else
+        printf 'OOM window=%s journal=unavailable\n' "$window"
+      fi
+    done
+  fi
+  for unit in ssh.service sshd.service ssh.socket fail2ban.service ufw.service nftables.service; do
+    printf 'UNIT name=%s state=%s\n' "$unit" "$(systemctl is-active "$unit" 2>/dev/null || true)"
+  done
+
+  sshd_status=$(command -v sshd || true)
+  if [[ -n $sshd_status ]] && effective=$(timeout 6 "$sshd_status" -T       -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null); then
+    daemon_ports=$(awk '$1=="port"{print $2}' <<< "$effective" | paste -sd ',' -)
+    printf 'SSH effective_port_root_local=%s\n' "$daemon_ports"
+    awk '$1=="permitrootlogin" || $1=="pubkeyauthentication" || $1=="passwordauthentication" ||       $1=="authenticationmethods" {print "SSH effective_root_local " $0}' <<< "$effective"
+    awk '$1=="allowusers" || $1=="denyusers" || $1=="allowgroups" || $1=="denygroups" {
+      printf "SSH restriction=%s entries=%d\n", $1, NF-1
+    } $1=="authorizedkeyscommand" {printf "SSH authorized_keys_command=%s\n", ($2=="none" ? "none" : "configured")}' <<< "$effective"
+    if command -v ss >/dev/null && sockets=$(timeout 6 ss -H -ltnp 2>/dev/null); then
+      awk -v ports="$daemon_ports" 'BEGIN {split(ports, list, ","); for (n in list) visible[list[n]]=1}
+        { port=$4; sub(/^.*:/, "", port); address=$4; sub(/:[^:]+$/, "", address)
+          if (visible[port] || /sshd/) {
+            binding=(address=="0.0.0.0" || address=="*" || address=="[::]") ? "wildcard" :
+              ((address ~ /^127[.]/ || address=="[::1]") ? "loopback" : "specific")
+            printf "SSH listener_port=%s binding=%s\n", port, binding
+          }
+        }' <<< "$sockets"
+    fi
+    user_home=$(getent passwd root | cut -d: -f6)
+    key_count=0
+    key_match=false
+    while IFS= read -r key_file; do
+      [[ -n $key_file && $key_file != none ]] || continue
+      key_file=\${key_file//%h/$user_home}
+      key_file=\${key_file//%u/root}
+      key_file=\${key_file//%U/0}
+      [[ $key_file = /* ]] || key_file="$user_home/$key_file"
+      [[ -f $key_file && -r $key_file ]] || continue
+      ((key_count+=1))
+      if ssh-keygen -E sha256 -lf "$key_file" 2>/dev/null | awk -v key="$expected_key" '$2==key {found=1} END{exit !found}'; then
+        key_match=true
+      fi
+    done < <(awk '$1=="authorizedkeysfile"{for(i=2;i<=NF;i++)print $i}' <<< "$effective")
+    printf 'SSH checked_root_key_files=%s requested_fingerprint_found=%s\n' "$key_count" "$key_match"
+  else
+    printf 'SSH effective_settings=unavailable\n'
+  fi
+
+  if command -v ufw >/dev/null && rules=$(timeout 6 ufw status 2>/dev/null); then
+    awk 'NR==1 {print "FIREWALL ufw " $0}
+      /(^|[[:space:]])(22(\/tcp)?|OpenSSH)([[:space:]]|$)/ {ssh++}
+      END {printf "FIREWALL ufw port_22_or_openssh_rules=%d\n", ssh}' <<< "$rules"
+  fi
+  if command -v nft >/dev/null && rules=$(timeout 6 nft list ruleset 2>/dev/null); then
+    awk '/hook input/ {chains++; if (/policy drop/) drop++ }
+      /tcp dport/ {tcp++}
+      /tcp dport.*(^|[^0-9])22([^0-9]|$)/ {port22++; if (/[[:space:]]saddr[[:space:]]/) sources++}
+      END {printf "FIREWALL nft input_chains=%d drop_policy=%d tcp_port_rules=%d explicit_port_22=%d with_source_match=%d\n", chains,drop,tcp,port22,sources}' <<< "$rules"
+  fi
+  for tool in iptables ip6tables; do
+    if command -v "$tool" >/dev/null && rules=$(timeout 6 "$tool" -w 2 -S 2>/dev/null); then
+      awk -v tool="$tool" '$1=="-P" && $2=="INPUT" {print "FIREWALL " tool " input_policy=" $3}
+        /--dport[s]? 22([[:space:],:]|$)/ {port22++; if (/ -s /) sources++}
+        END {printf "FIREWALL %s explicit_port_22=%d with_source_match=%d\n", tool,port22,sources}' <<< "$rules"
+    fi
+  done
+  if command -v fail2ban-client >/dev/null && records=$(timeout 6 fail2ban-client status sshd 2>/dev/null); then
+    awk '/Currently (failed|banned):|Total (failed|banned):/ {sub(/^[^A-Za-z]+/, ""); print "FAIL2BAN sshd " $0}' <<< "$records"
+  else
+    printf 'FAIL2BAN sshd_jail=unavailable\n'
+  fi
+}
+
 observe() {
   local group=/taskservice.slice root=/sys/fs/cgroup svc id pid child revision api_revision='' worker_revision=''
   [[ $(systemctl show taskservice.slice -p ControlGroup --value) == "$group" ]]
@@ -70,6 +159,7 @@ FROM ts.tenants WHERE slug ~ '^qa-inspection-[a-f0-9]{10}$';
 SELECT 'FIXTURES qa_inspection_requests=' || count(*) FROM ts.requests r
 JOIN ts.tenants t ON t.id = r.tenant_id WHERE t.slug ~ '^qa-inspection-[a-f0-9]{10}$';
 SQL
+  if [[ -d /run/systemd/system ]]; then ssh_and_kernel_observation; fi
   echo 'OBSERVATION=complete'
 }
 

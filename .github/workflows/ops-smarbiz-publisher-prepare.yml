@@ -1,0 +1,53 @@
+name: Prepare Publisher backup encryption on the verified host
+on:
+  push:
+    branches: [ops/smarbiz-publisher-bedifferent-wave]
+    paths: [.github/workflows/ops-smarbiz-publisher-prepare.yml]
+permissions:
+  contents: read
+jobs:
+  activate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stage verified age binaries and generate one-time Publisher recipient
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          bundle="$RUNNER_TEMP/smarbiz-age.tar.gz"
+          curl -fsSL --proto '=https' --max-time 120 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz -o "$bundle"
+          printf '%s  %s\n' '63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd' "$bundle" | sha256sum -c
+          tar -xzf "$bundle" -C "$RUNNER_TEMP" age/age age/age-keygen
+          tar -C "$RUNNER_TEMP/age" -cf - age age-keygen | "${SSH[@]}" root@"$HOST" 'set -eu
+            umask 077
+            stage=/opt/smarbiz-publisher-backup
+            test ! -L "$stage"
+            install -d -m 0700 "$stage"
+            test "$(stat -c "%u:%a" "$stage")" = 0:700
+            work=$(mktemp -d "$stage/.age-stage.XXXXXXXX")
+            trap "rm -rf \"$work\"" EXIT
+            tar -xf - -C "$work" age age-keygen
+            test "$("$work/age" --version)" = v1.4.0
+            for bin in age age-keygen; do
+              install -m 0700 "$work/$bin" "$stage/.$bin.new"
+              mv -T "$stage/.$bin.new" "$stage/$bin"
+            done
+            key="$stage/.telegram-provision.agekey"
+            if [ ! -e "$stage/telegram.json" ]; then
+              test ! -L "$key"
+              if [ ! -e "$key" ]; then "$stage/age-keygen" -o "$key" 2>/dev/null; fi
+              test "$(stat -c "%u:%a" "$key")" = 0:600
+              recipient=$("$stage/age-keygen" -y "$key")
+              case "$recipient" in age1pq1*) ;; *) exit 1 ;; esac
+              printf "PUBLISHER_PROVISION_PUBLIC=%s\n" "$recipient"
+            fi
+            echo PUBLISHER_VERIFIED_AGE_STAGED
+          '

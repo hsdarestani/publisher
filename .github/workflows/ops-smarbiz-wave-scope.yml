@@ -31,7 +31,7 @@ jobs:
           fi
           unset TELEGRAM_BOT_TOKEN PUBLISHER_GITHUB_TOKEN
           source ops/taskservice/publisher-ssh.sh
-          "${SSH[@]}" root@"$HOST" 'bash -se' <<'REMOTE'
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec bash -euc "$script" </dev/null' <<'REMOTE'
           set -eu
           cd /opt/aplus-publisher
           for role in db web worker beat redis; do
@@ -48,9 +48,11 @@ jobs:
             docker compose exec -T "$role" python -c 'from urllib.parse import urlsplit; import os; u=urlsplit(os.environ["DATABASE_URL"]); assert u.hostname=="db" and u.path=="/publisher"; assert urlsplit(os.environ["REDIS_URL"]).hostname=="redis"' >/dev/null 2>&1
           done
           echo PUBLISHER_APPLICATION_AND_WORKERS_USE_OWN_POSTGRES_AND_REDIS
+          docker exec "$db" sh -ec 'exec psql --no-password -XAt --username="$POSTGRES_USER" --dbname=postgres -c "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('\''information_schema'\'','\''pg_catalog'\'')"' | sed 's/^/PUBLISHER_MAINTENANCE_DB_USER_TABLES=/'
           docker exec "$redis" redis-cli INFO keyspace | awk -F: '/^db[0-9]+:/ {print "PUBLISHER_REDIS_LOGICAL_DATABASE=" $1}'
           docker exec "$redis" redis-cli INFO persistence | awk -F: '/^(aof_enabled|rdb_bgsave_in_progress|aof_rewrite_in_progress):/ {gsub(/\r/, ""); print "PUBLISHER_REDIS_" $1 "=" $2}'
           docker exec "$redis" redis-cli INFO memory | awk -F: '/^used_memory:/ {gsub(/\r/, ""); print "PUBLISHER_REDIS_USED_BYTES=" $2}'
+          awk '/^MemAvailable:/ {print "PUBLISHER_AVAILABLE_RAM_KIB=" $2}' /proc/meminfo
           df -Pk / | awk 'END {print "PUBLISHER_ROOT_FREE_KIB=" $4}'
           if test -e /opt/smarbiz-backup || test -e /var/lib/smarbiz-backup || systemctl is-active --quiet smarbiz-local-capture.timer; then
             echo PUBLISHER_EXISTING_BACKUP_INSTALL_PRESENT

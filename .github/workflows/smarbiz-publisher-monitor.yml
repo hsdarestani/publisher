@@ -1,0 +1,38 @@
+name: Monitor Publisher encrypted database backups
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/smarbiz-publisher-monitor.yml]
+  schedule:
+    - cron: '43 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: smarbiz-publisher-receipt-monitor
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check both Publisher Telegram receipts independently of the capture timer
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" root@"$HOST" 'bash -se' <<'REMOTE'
+          systemctl is-active --quiet smarbiz-publisher-capture.timer
+          systemctl is-enabled --quiet smarbiz-publisher-capture.timer
+          systemctl show -p OnSuccess --value smarbiz-publisher-capture.service | tr ' ' '\n' | grep -Fxq smarbiz-publisher-delivery.service
+          systemctl show -p OnFailure --value smarbiz-publisher-capture.service | tr ' ' '\n' | grep -Fxq smarbiz-publisher-alert.service
+          systemctl show -p OnFailure --value smarbiz-publisher-delivery.service | tr ' ' '\n' | grep -Fxq smarbiz-publisher-alert.service
+          exec /usr/bin/python3 /opt/smarbiz-publisher-backup/telegram_ops.py status Publisher publisher-production publisher-redis
+          REMOTE

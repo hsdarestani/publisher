@@ -1,0 +1,311 @@
+name: A+ Esthetic 1.0.69 (76) - signed builds and store submission
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/aesthetic-calendar-interval-b76-store-submit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: a-esthetic-v4-build61-store-submit-20261124
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      source: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Verify merged mobile source and both native regression suites
+        id: source
+        env:
+          SOURCE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+          base='https://api.github.com/repos/hsdarestani/'
+          headers={'Accept':'application/vnd.github+json','User-Agent':'aesthetic-integrated-release'}
+          if os.getenv('SOURCE_TOKEN'): headers['Authorization']='Bearer '+os.environ['SOURCE_TOKEN']
+          def get(repo,path):
+              import http.client,socket
+              for attempt in range(6):
+                  try:
+                      try:
+                          with urllib.request.urlopen(urllib.request.Request(base+repo+path,headers=headers),timeout=25) as r:return json.load(r)
+                      except urllib.error.HTTPError as e:
+                          if e.code in (401,403,404) and 'Authorization' in headers:
+                              h={k:v for k,v in headers.items() if k!='Authorization'}
+                              with urllib.request.urlopen(urllib.request.Request(base+repo+path,headers=h),timeout=25) as r:return json.load(r)
+                          raise
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (429,500,502,503,504) or attempt==5:raise
+                  except (urllib.error.URLError,http.client.RemoteDisconnected,TimeoutError,ConnectionError,socket.timeout):
+                      if attempt==5:raise
+                  print('GITHUB_READ_RETRY',attempt+1,flush=True)
+                  time.sleep(min(30,2**(attempt+1)))
+          import re
+          pr=get('a_esthetic','/pulls/100')
+          assert pr['merged'] and pr['base']['ref']=='release/esthetic-calendar-interval-b76'
+          source=pr['merge_commit_sha']
+          head=pr['head']['sha']
+          assert all(re.fullmatch(r'[0-9a-f]{40}',x) for x in [head,source])
+          assert get('a_esthetic','/branches/release%2Festhetic-calendar-interval-b76')['commit']['sha']==source
+          workflow='aesthetic-calendar-interval-b76-qa.yml'
+          runs=get('a_esthetic',f'/actions/workflows/{workflow}/runs?head_sha={head}&event=push&per_page=10')['workflow_runs']
+          runs=[r for r in runs if r['head_sha']==head and r['path']==f'.github/workflows/{workflow}']
+          assert runs,'No regression run on exact B76 PR head'
+          run=runs[0]
+          jobs=get('a_esthetic',f"/actions/runs/{run['id']}/jobs?filter=latest")['jobs']
+          passed={j['name'] for j in jobs if j['conclusion']=='success'}
+          assert passed >= {'verify','ios','web'},'Require current-head application, iOS and web regressions'
+          android_run=run
+          if 'android' not in passed:
+              # The final follow-up changes only the iOS XCTest file. The
+              # successful Android job tested byte-identical product and Android
+              # fixture/harness inputs. Never carry forward a current failure.
+              previous='285082aa7382210d3598397acbf7640a84906447'
+              assert head=='5ef7f18e03662eb700de7b41af0f732079068b3f'
+              assert not any(j['name']=='android' and j['conclusion'] in {'failure','cancelled','timed_out'} for j in jobs)
+              android_run=get('a_esthetic','/actions/runs/48982634594')
+              assert android_run['head_sha']==previous and android_run['path']==run['path']
+              old_jobs=get('a_esthetic',f"/actions/runs/{android_run['id']}/jobs?filter=latest")['jobs']
+              assert any(j['name']=='android' and j['conclusion']=='success' for j in old_jobs)
+              diff=get('a_esthetic',f'/compare/{previous}...{head}')
+              assert diff['status']=='ahead' and diff['ahead_by']==1
+              assert {f['filename'] for f in diff['files']}=={'native/staff/ios/NativeCalendarSwipeUITest.swift'}
+              assert all(f['status']=='modified' for f in diff['files'])
+          print('VERIFIED_PLATFORM_INPUTS',run['id'],'ANDROID_RUN',android_run['id'])
+          commits=[get('a_esthetic','/git/commits/'+sha) for sha in [head,source]]
+          assert commits[0]['tree']['sha']==commits[1]['tree']['sha']
+          with open(os.environ['GITHUB_OUTPUT'],'a') as output:print('commit='+source,file=output)
+          print('EXACT_B76_FULL_QA_OK',source,'RUN',run['id'])
+          PY
+  queue:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 240
+    steps:
+      - name: Queue signed production-source builds via established Publisher SSH key
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          command_timeout: 6m
+          script: |
+            set -euo pipefail
+            cd /opt/aplus-publisher
+            docker compose exec -T web python manage.py shell <<'PY'
+            from django.db import transaction
+            from django.db.models import Max
+            from apps.publisher.models import MobileApp, Release, Build, Job
+            from apps.publisher.tasks import enqueue_job
+            from apps.integrations.apple_store import AppleStoreClient
+            from apps.integrations.google_play import GooglePlayClient
+            source='${{ needs.verify.outputs.source }}'
+            branch='release/esthetic-calendar-interval-b76'
+            app=MobileApp.objects.get(slug='a-esthetic')
+            assert app.bundle_id==app.package_name=='de.aplusesthetic.app'
+            assert app.apple_account and app.apple_account.configured
+            assert app.google_account and app.google_account.configured
+            assert hasattr(app,'android_signing')
+            assert app.repository_url.rstrip('/').endswith('hsdarestani/a_esthetic')
+            assert app.review_username and app.get_review_password()
+            assert 'scripts/build-ios.sh' in app.build_config.get('ios_command','')
+            assert 'scripts/build-android.sh' in app.build_config.get('android_command','')
+            assert app.build_config.get('ios_artifact')=='artifacts/a-esthetic.ipa'
+            assert app.build_config.get('android_artifact')=='artifacts/a-esthetic-release.aab'
+            def number(x):return int(x) if str(x).isdigit() else 0
+            apple=AppleStoreClient(app.apple_account)
+            aid=apple.find_app(app.bundle_id)['id']
+            av=apple.list_versions(aid)
+            apple_max=max((number(x['attributes'].get('version')) for x in apple.list_builds(aid)),default=0)
+            google=GooglePlayClient(app.google_account)
+            edit=google._open_edit(app.package_name)
+            try:
+                prefix=f'/applications/{google._q(app.package_name)}/edits/{edit.edit_id}'
+                tracks=google._edit_request(edit,'GET',prefix+'/tracks').get('tracks',[])
+                bundles=google._edit_request(edit,'GET',prefix+'/bundles').get('bundles',[])
+            finally:
+                google._safe_delete_edit(edit)
+            google_max=max([number(c) for t in tracks for r in t.get('releases',[]) for c in r.get('versionCodes',[])]+[number(b.get('versionCode')) for b in bundles],default=0)
+            notes='Mehrtägige Kalendereinträge zeigen jetzt das vollständige Start- und Enddatum sowie Fortsetzungen. Die Kalenderbedienung bleibt unverändert.'
+            with transaction.atomic():
+                app=MobileApp.objects.select_for_update().get(pk=app.pk)
+                release=Release.objects.filter(app=app,source_commit=source).order_by('-created_at').first()
+                if release is None:
+                    patches=[int(v.split('.')[-1]) for v in Release.objects.filter(app=app).values_list('version_name',flat=True) if v and v.startswith('1.0.') and v.split('.')[-1].isdigit()]
+                    patches += [int(v['attributes']['versionString'].split('.')[-1]) for v in av if v['attributes'].get('versionString','').startswith('1.0.') and v['attributes']['versionString'].split('.')[-1].isdigit()]
+                    dbmax=Release.objects.filter(app=app).aggregate(n=Max('build_number'))['n'] or 0
+                    print('OBSERVED_BUILD_MAX',dbmax,apple_max,google_max,flush=True)
+                    assert max(dbmax,apple_max,google_max)<76,'Build 76 is not available; do not reuse or silently change the requested build'
+                    assert max(patches or [0])<69,'Version 1.0.69 is not newer than the existing release'
+                    release=Release.objects.create(app=app,source_branch=branch,source_commit=source,version_name='1.0.69',build_number=76,android_track='production',android_rollout=1,ios_release_type='manual',auto_submit=False,status='building',release_notes=notes)
+                assert release.source_branch==branch and release.source_commit==source
+                assert release.version_name=='1.0.69' and release.build_number==76
+                assert not Release.objects.filter(app=app,build_number__gt=76).exists()
+                assert release.auto_submit is False and release.android_track=='production' and float(release.android_rollout)==1 and release.ios_release_type=='manual'
+                for platform,runner in [('android','linux'),('ios','macos')]:
+                    build,_=Build.objects.get_or_create(release=release,platform=platform,defaults={'status':'queued','commit_sha':source})
+                    assert not build.commit_sha or build.commit_sha==source
+                    assert build.status not in ('failed','cancelled'), f'Inspect existing {platform} build failure before retrying'
+                    if build.status not in ('succeeded','running','claimed') and not Job.objects.filter(build=build,type=f'build_{platform}',status__in=['queued','running','succeeded']).exists():
+                        build.status='queued'; build.commit_sha=source; build.save(update_fields=['status','commit_sha','updated_at'])
+                        enqueue_job(f'build_{platform}',app=app,release=release,build=build,agent=True,platform=runner)
+                    print('SIGNED_BUILD',platform,build.pk,build.status,'JOB',rjob.pk if (rjob:=Job.objects.filter(build=build,type=f'build_{platform}').order_by('-pk').first()) else None)
+                print('RELEASE_QUEUED',release.pk,release.version_name,release.build_number,release.source_commit,'AUTO_SUBMIT',release.auto_submit,flush=True)
+            PY
+      - name: Verify signed artifacts, deliver exact B76, and safely resolve the B75 review slot
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          command_timeout: 125m
+          script: |
+            set -euo pipefail
+            cd /opt/aplus-publisher
+            docker compose exec -T web python manage.py shell <<'PY'
+            import time
+            from django.db import transaction
+            from apps.publisher.models import MobileApp,Release,Job,Submission
+            from apps.publisher.tasks import enqueue_job
+            from apps.integrations.apple_store import AppleStoreClient
+            from apps.integrations.google_play import GooglePlayClient
+            app=MobileApp.objects.get(slug='a-esthetic')
+            assert app.bundle_id==app.package_name=='de.aplusesthetic.app'
+            r=Release.objects.get(app=app,version_name='1.0.69',build_number=76,source_commit='${{ needs.verify.outputs.source }}')
+            assert r.auto_submit is False
+            assert not Release.objects.filter(app=app,build_number__gt=76).exists()
+            prior=Release.objects.get(app=app,version_name='1.0.68',build_number=75,source_commit='7419e860e083a2e4babdbe3e7d77b8440996e1ca')
+            for i in range(240):
+                states=list(r.builds.values_list('platform','status'))
+                if i%6==0:print('BUILDS',states,flush=True)
+                if any(state in {'failed','cancelled'} for _,state in states):raise RuntimeError('Signed build failed')
+                if len(states)==2 and all(state=='succeeded' for _,state in states):break
+                time.sleep(20)
+            else:raise RuntimeError('Signed build deadline reached')
+            for b in r.builds.all():
+                assert b.commit_sha==r.source_commit and b.artifact and b.artifact_size>0
+                assert r.jobs.filter(type='build_'+b.platform,status='succeeded',build=b).exists()
+                print('B76_SIGNED',b.platform,b.pk,b.artifact_size,b.commit_sha,flush=True)
+            ios=r.builds.get(platform='ios',status='succeeded')
+            android=r.builds.get(platform='android',status='succeeded')
+            apple=AppleStoreClient(app.apple_account)
+            aid=apple.find_app(app.bundle_id)['id']
+            rev={'WAITING_FOR_REVIEW','IN_REVIEW'}
+            done=rev|{'PENDING_DEVELOPER_RELEASE','READY_FOR_DISTRIBUTION','READY_FOR_SALE','PENDING_APPLE_RELEASE'}
+            editable={'DEVELOPER_REJECTED','PREPARE_FOR_SUBMISSION','READY_FOR_REVIEW','METADATA_REJECTED','REJECTED'}
+            vs=lambda v:v['attributes'].get('appStoreState') or v['attributes'].get('appVersionState')
+            def attached(v):return apple.request('GET',f"/appStoreVersions/{v['id']}/build").get('data')
+            def found_build():
+                builds=apple.list_builds(aid,76)
+                assert not any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds)
+                valid=[b for b in builds if b['attributes'].get('processingState')=='VALID']
+                assert len(valid)<=1,'Ambiguous B76'
+                if valid:
+                    bid=valid[0]['id']
+                    assert apple.request('GET',f'/builds/{bid}/preReleaseVersion')['data']['attributes']['version']=='1.0.69'
+                    return bid
+            def ensure_job(kind,build,agent=False):
+                with transaction.atomic():
+                    Release.objects.select_for_update().get(pk=r.pk)
+                    j=r.jobs.filter(type=kind,status__in=['queued','running','succeeded']).order_by('-pk').first()
+                    if j is None:
+                        # Do not retry an uncertain upload or failed submission automatically.
+                        assert not r.jobs.filter(type=kind,status__in=['failed','cancelled']).exists(),f'Inspect prior {kind} failure'
+                        j=enqueue_job(kind,app=app,release=r,build=build,agent=agent,**({'platform':'macos'} if agent else {}))
+                    return j
+            def await_job(j,limit):
+                for i in range(limit):
+                    j.refresh_from_db()
+                    if j.status in {'succeeded','failed','cancelled'}:break
+                    if i%12==0:print('PUBLISHER_JOB',j.pk,j.type,j.status,flush=True)
+                    time.sleep(5)
+                print('PUBLISHER_JOB_RESULT',j.pk,j.type,j.status,flush=True)
+                assert j.status=='succeeded',f'{j.type} did not succeed; inspect before retry'
+            # Upload only the new IPA while retaining the existing review.
+            build_id=found_build()
+            if not build_id:
+                if not ios.external_build_id:
+                    j=ensure_job('upload_apple',ios,agent=True)
+                    await_job(j,240)
+                deadline=time.monotonic()+1200
+                while not (build_id:=found_build()):
+                    if time.monotonic()>deadline:raise RuntimeError('B76 not processed; do not repeat upload')
+                    time.sleep(20)
+            with transaction.atomic():
+                locked=type(ios).objects.select_for_update().get(pk=ios.pk)
+                assert locked.external_build_id in (None,'',build_id),'Conflicting Apple build ID'
+                if not locked.external_build_id:
+                    locked.external_build_id=build_id
+                    locked.save(update_fields=['external_build_id','updated_at'])
+            ios.refresh_from_db()
+            print('APPLE_B76_VALID',build_id,flush=True)
+            # Google uses the existing production track and review submission.
+            await_job(ensure_job('submit_google',android),240)
+            google=GooglePlayClient(app.google_account)
+            edit=google._open_edit(app.package_name)
+            try:
+                prefix=f'/applications/{google._q(app.package_name)}/edits/{edit.edit_id}'
+                tracks=google._edit_request(edit,'GET',prefix+'/tracks').get('tracks',[])
+                live=[v.get('status') for t in tracks if t.get('track')=='production' for v in t.get('releases',[]) if '76' in list(map(str,v.get('versionCodes',[])))]
+            finally:google._safe_delete_edit(edit)
+            sub=r.submissions.filter(platform='android').first()
+            assert live and sub and sub.state in {'in_review','approved','live'},'Google B76 not confirmed'
+            print('GOOGLE_B76_CONFIRMED',sub.state,live,flush=True)
+            # Only after B76 is valid and Google submission confirmed: inspect
+            # exact prior Apple review; never cancel an unrelated submission.
+            versions=apple.list_versions(aid)
+            targets=[v for v in versions if v['attributes'].get('versionString')=='1.0.69']
+            assert len(targets)<=1
+            if not(targets and vs(targets[0]) in done):
+                active=[v for v in versions if vs(v) in rev]
+                assert len(active)<=1,'Ambiguous Apple review slot'
+                if active:
+                    old=active[0]
+                    assert old['attributes']['versionString']=='1.0.68','Unrelated active Apple review'
+                    ob=attached(old)
+                    assert ob and str(ob['attributes'].get('version'))=='75'
+                    assert ob['id']==prior.builds.get(platform='ios').external_build_id
+                    matches=[]
+                    for state in rev:
+                        for submission in apple.list_review_submissions(aid,state):
+                            item,items=apple._review_submission_matches(submission,old['id'])
+                            if item:
+                                assert len(items)==1,'Prior review contains unrelated items'
+                                matches.append(submission)
+                    assert len(matches)<=1,'Ambiguous prior review'
+                    if matches:
+                        apple.cancel_review_submission(matches[0]['id'])
+                    else:
+                        legacy=apple.request('GET',f"/appStoreVersions/{old['id']}/relationships/appStoreVersionSubmission").get('data')
+                        assert isinstance(legacy,dict) and legacy.get('type')=='appStoreVersionSubmissions' and legacy.get('id'),'No exact legacy review relationship'
+                        apple.request('DELETE',f"/appStoreVersionSubmissions/{legacy['id']}")
+                    for i in range(60):
+                        current=next((v for v in apple.list_versions(aid) if v['id']==old['id']),None)
+                        if current and vs(current) in editable:break
+                        time.sleep(5)
+                    else:raise RuntimeError('Prior review did not leave queue; inspect before proceeding')
+                    prior.submissions.filter(platform='ios',state='in_review').update(state='withdrawn')
+                    print('B75_EXACT_REVIEW_WITHDRAWN_AFTER_B76_VERIFICATION',flush=True)
+                # No new or unrelated version may be overwritten by ensure_version.
+                versions=apple.list_versions(aid)
+                assert all(v['attributes'].get('versionString') in {'1.0.68','1.0.69'} for v in versions if vs(v) in editable)
+                assert not any(v['attributes'].get('versionString')=='1.0.68' and vs(v) in {'PENDING_DEVELOPER_RELEASE','PENDING_APPLE_RELEASE'} for v in versions),'B75 now approved/pending release; retain and inspect'
+                await_job(ensure_job('submit_apple',ios),180)
+            targets=[v for v in apple.list_versions(aid) if v['attributes'].get('versionString')=='1.0.69']
+            assert len(targets)==1 and vs(targets[0]) in done
+            assert attached(targets[0])['id']==build_id,'Incorrect Apple build attached'
+            print('APPLE_B76_CONFIRMED',vs(targets[0]),flush=True)
+            print('B76_BOTH_STORES_CONFIRMED',r.pk,flush=True)
+            PY

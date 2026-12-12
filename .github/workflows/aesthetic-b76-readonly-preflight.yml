@@ -1,0 +1,60 @@
+name: A+ Esthetic B76 read-only store preflight
+on:
+  push:
+    branches: [ops/aesthetic-b76-readonly-preflight]
+    paths: ['.github/workflows/aesthetic-b76-readonly-preflight.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          command_timeout: 6m
+          script: |
+            set -euo pipefail
+            cd /opt/aplus-publisher
+            docker compose exec -T web python manage.py shell <<'PY'
+            from django.db.models import Max
+            from apps.publisher.models import MobileApp,Release
+            from apps.integrations.apple_store import AppleStoreClient
+            from apps.integrations.google_play import GooglePlayClient
+            app=MobileApp.objects.get(slug='a-esthetic')
+            assert app.bundle_id==app.package_name=='de.aplusesthetic.app'
+            r=Release.objects.get(app=app,version_name='1.0.68',build_number=75)
+            assert r.source_commit=='7419e860e083a2e4babdbe3e7d77b8440996e1ca'
+            print('B75_INTERNAL',list(r.builds.values_list('platform','pk','status')),list(r.submissions.values_list('platform','state')),flush=True)
+            dbmax=Release.objects.filter(app=app).aggregate(n=Max('build_number'))['n'] or 0
+            apple=AppleStoreClient(app.apple_account)
+            aid=apple.find_app(app.bundle_id)['id']
+            versions=apple.list_versions(aid)
+            vs=lambda v:v['attributes'].get('appStoreState') or v['attributes'].get('appVersionState')
+            print('APPLE_VERSIONS',[(v['attributes'].get('versionString'),vs(v)) for v in versions[:8]],flush=True)
+            for v in versions:
+                if v['attributes'].get('versionString')=='1.0.68':
+                    b=apple.request('GET',f"/appStoreVersions/{v['id']}/build").get('data')
+                    print('APPLE_B75_ATTACHED',b['attributes'].get('version') if b else None,vs(v),flush=True)
+            num=lambda x:int(x) if str(x).isdigit() else 0
+            apple_max=max((num(b['attributes'].get('version')) for b in apple.list_builds(aid)),default=0)
+            google=GooglePlayClient(app.google_account)
+            edit=google._open_edit(app.package_name)
+            try:
+                prefix=f'/applications/{google._q(app.package_name)}/edits/{edit.edit_id}'
+                tracks=google._edit_request(edit,'GET',prefix+'/tracks').get('tracks',[])
+                bundles=google._edit_request(edit,'GET',prefix+'/bundles').get('bundles',[])
+            finally:google._safe_delete_edit(edit)
+            google_max=max([num(c) for t in tracks for rel in t.get('releases',[]) for c in rel.get('versionCodes',[])]+[num(x.get('versionCode')) for x in bundles],default=0)
+            print('GOOGLE_PRODUCTION',[(x.get('status'),x.get('versionCodes')) for t in tracks if t.get('track')=='production' for x in t.get('releases',[])],flush=True)
+            print('BUILD_COUNTERS',dbmax,apple_max,google_max,flush=True)
+            print('B76_AVAILABLE',max(dbmax,apple_max,google_max)<76 and not any(v['attributes'].get('versionString')=='1.0.69' for v in versions) and not Release.objects.filter(app=app,version_name='1.0.69').exists(),flush=True)
+            PY

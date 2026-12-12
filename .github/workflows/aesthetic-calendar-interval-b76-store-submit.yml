@@ -59,25 +59,24 @@ jobs:
           run=runs[0]
           jobs=get('a_esthetic',f"/actions/runs/{run['id']}/jobs?filter=latest")['jobs']
           passed={j['name'] for j in jobs if j['conclusion']=='success'}
-          assert passed >= {'verify','android','web'},'Require current-head application, Android and web regressions'
-          ios_run=run
-          if 'ios' not in passed:
-              # Previous iOS candidate has identical application, Swift, bridge,
-              # generated fixtures and workflow inputs. The final follow-up
-              # changes only two Android-only Python QA utilities. No iOS
-              # test failure on the final candidate may be carried forward.
-              previous='c7f40197b7989d62e8127c043391e1967c02952e'
-              assert head=='285082aa7382210d3598397acbf7640a84906447'
-              assert not any(j['name']=='ios' and j['conclusion'] in {'failure','cancelled','timed_out'} for j in jobs)
-              ios_run=get('a_esthetic','/actions/runs/48981673804')
-              assert ios_run['head_sha']==previous and ios_run['path']==run['path']
-              old_jobs=get('a_esthetic',f"/actions/runs/{ios_run['id']}/jobs?filter=latest")['jobs']
-              assert any(j['name']=='ios' and j['conclusion']=='success' for j in old_jobs)
+          assert passed >= {'verify','ios','web'},'Require current-head application, iOS and web regressions'
+          android_run=run
+          if 'android' not in passed:
+              # The final follow-up changes only the iOS XCTest file. The
+              # successful Android job tested byte-identical product and Android
+              # fixture/harness inputs. Never carry forward a current failure.
+              previous='285082aa7382210d3598397acbf7640a84906447'
+              assert head=='5ef7f18e03662eb700de7b41af0f732079068b3f'
+              assert not any(j['name']=='android' and j['conclusion'] in {'failure','cancelled','timed_out'} for j in jobs)
+              android_run=get('a_esthetic','/actions/runs/48982634594')
+              assert android_run['head_sha']==previous and android_run['path']==run['path']
+              old_jobs=get('a_esthetic',f"/actions/runs/{android_run['id']}/jobs?filter=latest")['jobs']
+              assert any(j['name']=='android' and j['conclusion']=='success' for j in old_jobs)
               diff=get('a_esthetic',f'/compare/{previous}...{head}')
               assert diff['status']=='ahead' and diff['ahead_by']==1
-              assert {f['filename'] for f in diff['files']}=={'scripts/test_native_calendar_touch_android.py','scripts/test_native_calendar_swipe.py'}
+              assert {f['filename'] for f in diff['files']}=={'native/staff/ios/NativeCalendarSwipeUITest.swift'}
               assert all(f['status']=='modified' for f in diff['files'])
-          print('VERIFIED_PLATFORM_INPUTS',run['id'],'IOS_RUN',ios_run['id'])
+          print('VERIFIED_PLATFORM_INPUTS',run['id'],'ANDROID_RUN',android_run['id'])
           commits=[get('a_esthetic','/git/commits/'+sha) for sha in [head,source]]
           assert commits[0]['tree']['sha']==commits[1]['tree']['sha']
           with open(os.environ['GITHUB_OUTPUT'],'a') as output:print('commit='+source,file=output)

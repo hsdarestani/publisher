@@ -51,16 +51,18 @@ jobs:
           source=pr['merge_commit_sha']
           assert re.fullmatch(r'[0-9a-f]{40}',source)
           assert get('a_esthetic','/branches/release%2Festhetic-calendar-touch-b75')['commit']['sha']==source
-          run=get('a_esthetic','/actions/runs/48967966270')
-          assert run['head_sha']==pr['head']['sha']
-          assert run['path']=='.github/workflows/aesthetic-calendar-touch-qa.yml'
-          assert run['status']=='completed' and run['conclusion']=='success'
-          jobs=get('a_esthetic','/actions/runs/48967966270/jobs')['jobs']
+          head=pr['head']['sha']
+          assert re.fullmatch(r'[0-9a-f]{40}',head)
+          workflow='aesthetic-calendar-touch-qa.yml'
+          runs=get('a_esthetic',f'/actions/workflows/{workflow}/runs?head_sha={head}&status=success&event=push&per_page=10')['workflow_runs']
+          run=next((r for r in runs if r['head_sha']==head and r['path']==f'.github/workflows/{workflow}' and r['status']=='completed' and r['conclusion']=='success'),None)
+          assert run,'No successful native calendar QA run for the merged PR head'
+          jobs=get('a_esthetic',f"/actions/runs/{run['id']}/jobs")['jobs']
           assert {j['name'] for j in jobs if j['conclusion']=='success'} >= {'verify','ios','android'}
           commits=[get('a_esthetic','/git/commits/'+sha) for sha in (run['head_sha'],source)]
           assert commits[0]['tree']['sha']==commits[1]['tree']['sha'],'Verified source tree differs from merged release'
           with open(os.environ['GITHUB_OUTPUT'],'a') as output:print('commit='+source,file=output)
-          print('EXACT_B75_QA_OK',source)
+          print('EXACT_B75_QA_OK',source,'RUN',run['id'])
           PY
   queue:
     needs: verify
@@ -138,7 +140,7 @@ jobs:
                     if build.status not in ('succeeded','running','claimed') and not Job.objects.filter(build=build,type=f'build_{platform}',status__in=['queued','running','succeeded']).exists():
                         build.status='queued'; build.commit_sha=source; build.save(update_fields=['status','commit_sha','updated_at'])
                         enqueue_job(f'build_{platform}',app=app,release=release,build=build,agent=True,platform=runner)
-                    print('SIGNED_BUILD',platform,build.pk,build.status)
+                    print('SIGNED_BUILD',platform,build.pk,build.status,'JOB',rjob.pk if (rjob:=Job.objects.filter(build=build,type=f'build_{platform}').order_by('-pk').first()) else None)
                 print('RELEASE_QUEUED',release.pk,release.version_name,release.build_number,release.source_commit,'AUTO_SUBMIT',release.auto_submit,flush=True)
             PY
       - name: Wait for signed builds and finish exact store review if needed
@@ -166,7 +168,7 @@ jobs:
             assert app.bundle_id==app.package_name=='de.aplusesthetic.app'
             assert not Release.objects.filter(app=app,build_number__gt=75).exists()
             def state():
-                print('BUILDS',list(r.builds.values_list('platform','status')), 'JOBS',list(r.jobs.values_list('type','status')), 'SUBMISSIONS',list(r.submissions.values_list('platform','state')),flush=True)
+                print('BUILDS',list(r.builds.values_list('platform','status')), 'JOBS',list(r.jobs.values_list('pk','type','status')), 'SUBMISSIONS',list(r.submissions.values_list('platform','state')),flush=True)
             for i in range(240):
                 if i%6==0:state()
                 if r.builds.filter(status='failed').exists():raise RuntimeError('Signed build failed')

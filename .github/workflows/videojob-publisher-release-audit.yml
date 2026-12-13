@@ -58,8 +58,7 @@ jobs:
           docker compose exec -T web python manage.py shell <<'PY'
           import json
           from apps.integrations.apple_store import AppleStoreClient
-          from apps.integrations.google_play import GooglePlayClient
-          from apps.publisher.models import MobileApp
+                    from apps.publisher.models import MobileApp
 
           app = MobileApp.objects.get(pk=6, slug="videojob", package_name="de.aplussolution.videojob",
                                       bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
@@ -71,7 +70,13 @@ jobs:
               "id": app.pk,
               "official_api_mode_configured": all((config.get("env") or {}).get(k) == v for k,v in expected.items()),
               "release_commands_configured": all(config.get(f"{p}_command") == f"bash ops/publisher-release.sh {p}" for p in ("android", "ios")),
-              "releases": list(app.releases.values("version_name", "build_number", "status", "source_commit")[:10]),
+              "releases": [{
+                  "id": release.pk, "version": release.version_name, "number": release.build_number,
+                  "status": release.status, "source": release.source_commit,
+                  "builds": [{"platform": b.platform, "status": b.status, "artifact": bool(b.artifact), "size": b.artifact_size, "external_id": bool(b.external_build_id)} for b in release.builds.all()],
+                  "jobs": list(release.jobs.values("id", "type", "status")[:10]),
+                  "submissions": list(release.submissions.values("platform", "state")[:10]),
+              } for release in app.releases.all()[:5]],
           }
           print("VIDEOJOB_PUBLISHER", json.dumps(report))
           try:
@@ -83,18 +88,5 @@ jobs:
                   "builds": [{"version": b["attributes"]["version"], "state": b["attributes"]["processingState"]} for b in builds]}))
           except Exception as exc:
               print("VIDEOJOB_APPLE_CHECK", type(exc).__name__)
-          try:
-              play = GooglePlayClient(app.google_account)
-              edit = play._open_edit(app.package_name)
-              try:
-                  prefix = f"/applications/{app.package_name}/edits/{edit.edit_id}"
-                  bundles = play._edit_request(edit, "GET", prefix + "/bundles").get("bundles", [])
-                  tracks = play._edit_request(edit, "GET", prefix + "/tracks").get("tracks", [])
-                  print("VIDEOJOB_GOOGLE", json.dumps({"bundle_codes": [int(b["versionCode"]) for b in bundles],
-                      "tracks": [{"track": t["track"], "releases": [{"codes": r.get("versionCodes", []), "status": r.get("status")} for r in t.get("releases", [])]} for t in tracks]}))
-              finally:
-                  play._delete_edit(edit)
-          except Exception as exc:
-              print("VIDEOJOB_GOOGLE_CHECK", type(exc).__name__)
           PY
           REMOTE

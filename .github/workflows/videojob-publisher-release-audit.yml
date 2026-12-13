@@ -58,7 +58,7 @@ jobs:
           docker compose exec -T web python manage.py shell <<'PY'
           import json
           from apps.integrations.apple_store import AppleStoreClient
-                    from apps.publisher.models import MobileApp
+          from apps.publisher.models import MobileApp
 
           app = MobileApp.objects.get(pk=6, slug="videojob", package_name="de.aplussolution.videojob",
                                       bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",

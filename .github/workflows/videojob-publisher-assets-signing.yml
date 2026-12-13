@@ -1,0 +1,119 @@
+name: Prepare VideoJob assets and signing
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-publisher-assets-signing.yml]
+permissions: {contents: read}
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: production
+    steps:
+      - name: Store the release graphics and prepare app-specific signing
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import hashlib
+          import json
+          from pathlib import PurePosixPath
+          import requests
+          from django.core.files.base import ContentFile
+          from django.db import transaction
+          from django.utils.timezone import now
+          from apps.publisher.models import AppAsset, MobileApp
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.signing.services import ensure_android_signing, ensure_ios_app_store_profile
+
+          app = MobileApp.objects.get(pk=6, slug="videojob", package_name="de.aplussolution.videojob",
+                                     bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
+                                     google_app_id="4973566133089573823",
+                                     repository_url="https://github.com/hsdarestani/videojob")
+          assets = [["ios","de-DE","icon","mobile/assets/icon.png",1024,1024,"776ed3eee6becdd070dbe8193d41058def6b071812c8f52b62930bac7f65e0f9"],["android","de-DE","icon","docs/store/google-play-icon.png",512,512,"bf69fb63b216696c8aed9041ea8961a878ebd635ace4b8124a11c225a97fd725"],["android","en-GB","icon","docs/store/google-play-icon.png",512,512,"bf69fb63b216696c8aed9041ea8961a878ebd635ace4b8124a11c225a97fd725"],["android","de-DE","feature_graphic","docs/store/google-play-feature-de-DE.png",1024,500,"a3436349afc21f39a5ce710b3b45a9268fb1d96be45219c1a285bd8c7d72af9d"],["android","en-GB","feature_graphic","docs/store/google-play-feature-en-GB.png",1024,500,"c8cf56d19fd47fddb46ea29246872e1d508c3025d8ecc327cf471f795d624695"]]
+          verified = []
+          for platform, locale, kind, path, width, height, digest in assets:
+              response = requests.get(
+                  "https://raw.githubusercontent.com/hsdarestani/videojob/2105e9fda32e9b3c77788e7ed98ebbbfa512c8e6/" + path,
+                  timeout=15, allow_redirects=False)
+              data = response.content
+              if response.status_code != 200 or hashlib.sha256(data).hexdigest() != digest:
+                  raise RuntimeError("Pinned graphic verification failed")
+              verified.append((platform, locale, kind, path, width, height, digest, data))
+          with transaction.atomic():
+              MobileApp.objects.select_for_update().get(pk=app.pk)
+              for platform, locale, kind, path, width, height, digest, data in verified:
+                  key = {"app":app, "locale":locale, "platform":platform, "kind":kind,
+                         "sort_order":0, "device_type":""}
+                  existing = AppAsset.objects.filter(**key).first()
+                  if existing and existing.checksum != digest:
+                      raise RuntimeError("Existing VideoJob asset requires manual comparison")
+                  if existing is None:
+                      asset = AppAsset(**key, width=width, height=height, checksum=digest)
+                      asset.file.save(PurePosixPath(path).name, ContentFile(data), save=True)
+          result = {"app_id": app.pk, "assets_verified": len(verified)}
+          result["android_key_prepared"] = False
+          if app.google_account_id:
+              try:
+                  ensure_android_signing(app)
+                  result["android_key_prepared"] = True
+              except Exception as exc:
+                  result["android_signing_blocker"] = type(exc).__name__
+
+          result["apple_profile_current"] = False
+          account = app.apple_account
+          distribution = getattr(account, "ios_distribution_signing", None)
+          try:
+              if account and account.apple_team_id and distribution and distribution.expires_at and distribution.expires_at > now():
+                  remote = AppleStoreClient(account).request("GET", f"/apps/{app.apple_app_id}")["data"]
+                  if remote["id"] == app.apple_app_id and remote["attributes"]["bundleId"] == app.bundle_id:
+                      profile = ensure_ios_app_store_profile(app)
+                      result["apple_profile_current"] = bool(profile.expires_at and profile.expires_at > now())
+              else:
+                  result["apple_signing_blocker"] = "Valid managed team distribution credential or team identifier unavailable"
+          except Exception as exc:
+              result["apple_signing_blocker"] = type(exc).__name__
+          print("VIDEOJOB_RELEASE_PREP", json.dumps(result))
+          PY
+          REMOTE

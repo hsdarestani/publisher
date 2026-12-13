@@ -8,6 +8,7 @@ import secrets
 import sys
 from urllib.error import HTTPError, URLError
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
+from uuid import NAMESPACE_URL, uuid5
 
 SCRIPT = "taskservice-ziemer-synthetic-relay"
 OWNER_TAG = "publisher-taskservice-ziemer"
@@ -122,10 +123,16 @@ def bind_hosted_demo(cf, fixture):
     tags = cf.request("GET", SCRIPTS + "/script-settings").get("tags", [])
     if not {OWNER_TAG, "installation-" + canary["installation"]}.issubset(tags):
         raise DeploymentError("Existing Relay is not the Publisher-managed canary")
+    documents = binding["documents"]
+    external = {
+        "id": str(uuid5(NAMESPACE_URL, "https://taskservice.smarbiz.sbs/erp-smoke-c971072d1fae/external-demo/invoice")),
+        "title": "Wartungsrechnung · ZIEMER-Demo", "category": "invoice", "issuedOn": "2026-12-10",
+        "customerNumber": "ZIEMER-EXTERNAL-DEMO", "contacts": [{"reference": "external-demo", "role": "primary"}],
+    }
     if (binding["tenant"] == canary["tenant"] or binding["installation"] == canary["installation"]
             or binding["secret"] == canary["secret"] or binding["tenantReference"] != "001"
-            or len(binding["documents"]) != 1
-            or binding["documents"][0]["customerNumber"] != "00040"):
+            or len(documents) not in (1, 2) or documents[0]["customerNumber"] != "00040"
+            or len(documents) == 2 and documents[1] != external):
         raise DeploymentError("Unexpected hosted synthetic binding")
     payload = {"name": "RELAY_BINDINGS", "type": "secret_text",
                "text": json.dumps([canary_binding(canary), binding])}

@@ -65,6 +65,7 @@ jobs:
           cd /opt/aplus-publisher
           docker compose exec -T web python manage.py shell <<'PY'
           import json
+          import re
           from apps.integrations.apple_store import AppleStoreClient
           from apps.integrations.google_play import GooglePlayClient
           from apps.publisher.models import MobileApp, Release
@@ -123,10 +124,21 @@ jobs:
                   root = f"/applications/{app.package_name}/edits/{edit.edit_id}"
                   versions = client._edit_request(edit, "GET", root + "/tracks/production").get("releases", [])
                   assert len(versions) == 1 and versions[0]["versionCodes"] == ["4"] and versions[0]["status"] == "draft"
+                  print("VIDEOJOB_PLAY_LISTING_STAGE", "read_details")
                   details = client._edit_request(edit, "GET", root + "/details")
                   if not details.get("contactWebsite"):
-                      result = client._edit_request(edit, "PATCH", root + "/details", json_body={"contactWebsite": support_url})
+                      print("VIDEOJOB_PLAY_LISTING_STAGE", "patch_details")
+                      try:
+                          result = client._edit_request(edit, "PATCH", root + "/details", json_body={"contactWebsite": support_url})
+                      except Exception as exc:
+                          probes = getattr(exc, "diagnostics", {}).get("endpoint_probes", [])
+                          if not probes or any(p.get("status") not in {404, 405, 501} for p in probes):
+                              raise
+                          # The alternate official method requires the complete existing resource.
+                          result = client._edit_request(edit, "PUT", root + "/details",
+                                                        json_body={**details, "contactWebsite": support_url})
                       assert result.get("contactWebsite") == support_url
+                      print("VIDEOJOB_PLAY_LISTING_STAGE", "validate_and_commit")
                       client._validate_edit(edit)
                       client._commit_edit(edit)
                       committed = True
@@ -143,7 +155,15 @@ jobs:
               try:
                   configure()
               except Exception as exc:
-                  print("VIDEOJOB_LISTING_BLOCKED", platform, type(exc).__name__)
+                  responses = []
+                  for row in getattr(exc, "diagnostics", {}).get("endpoint_probes", []):
+                      try:
+                          message = json.loads(row.get("body", ""))["error"].get("message", "")
+                          detail = re.sub(r"https?://\S+|\S+@\S+|[\w-]{25,}", "[redacted]", message)[:320]
+                      except (KeyError, TypeError, ValueError):
+                          detail = ""
+                      responses.append({"status": row.get("status"), "detail": detail})
+                  print("VIDEOJOB_LISTING_BLOCKED", platform, type(exc).__name__, json.dumps(responses))
                   problems.append(platform)
           if problems:
               raise SystemExit("Some listing updates did not complete.")

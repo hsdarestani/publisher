@@ -126,18 +126,22 @@ jobs:
                   assert len(versions) == 1 and versions[0]["versionCodes"] == ["4"] and versions[0]["status"] == "draft"
                   print("VIDEOJOB_PLAY_LISTING_STAGE", "read_details")
                   details = client._edit_request(edit, "GET", root + "/details")
-                  if not details.get("contactWebsite"):
+                  updates = {k: v for k, v in {
+                      "contactWebsite": support_url,
+                      "contactEmail": "info@aplus-solution.de",
+                  }.items() if not details.get(k)}
+                  if updates:
                       print("VIDEOJOB_PLAY_LISTING_STAGE", "patch_details")
                       try:
-                          result = client._edit_request(edit, "PATCH", root + "/details", json_body={"contactWebsite": support_url})
+                          result = client._edit_request(edit, "PATCH", root + "/details", json_body=updates)
                       except Exception as exc:
                           probes = getattr(exc, "diagnostics", {}).get("endpoint_probes", [])
                           if not probes or any(p.get("status") not in {404, 405, 501} for p in probes):
                               raise
                           # The alternate official method requires the complete existing resource.
                           result = client._edit_request(edit, "PUT", root + "/details",
-                                                        json_body={**details, "contactWebsite": support_url})
-                      assert result.get("contactWebsite") == support_url
+                                                        json_body={**details, **updates})
+                      assert all(result.get(key) == value for key, value in updates.items())
                       print("VIDEOJOB_PLAY_LISTING_STAGE", "validate_and_commit")
                       client._validate_edit(edit)
                       client._commit_edit(edit)
@@ -146,6 +150,7 @@ jobs:
                   print("VIDEOJOB_PLAY_STORE", json.dumps({
                       "state": versions[0]["status"], "build": 4,
                       "videojob_support": details.get("contactWebsite") == support_url,
+                      "contact_email_configured": bool(details.get("contactEmail")),
                   }))
               finally:
                   if not committed:

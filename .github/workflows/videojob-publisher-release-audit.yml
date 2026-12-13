@@ -1,4 +1,5 @@
 name: VideoJob Publisher and store readiness
+# Verify available build numbers before the UX release.
 on:
   push:
     branches: [ops/videojob-internal-20261213]

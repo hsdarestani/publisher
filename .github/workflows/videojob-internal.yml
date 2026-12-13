@@ -21,6 +21,9 @@ jobs:
             files: mobile/VideoJob-simulator.zip
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
+    env:
+      EXPO_NO_TELEMETRY: "1"
+      EXPO_PUBLIC_API_URL: https://videojob.smarbiz.sbs
     steps:
       - uses: actions/checkout@v4
         with:

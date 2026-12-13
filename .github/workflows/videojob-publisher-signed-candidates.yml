@@ -16,7 +16,7 @@ jobs:
         run: |
           set -eu
           for i in {1..60}; do
-            state=$(gh api 'repos/hsdarestani/videojob/actions/runs?event=push&head_sha=d5b749c1a26ce8d85be74c1d4008aaadfe351a83' --jq '.workflow_runs[] | select(.name=="VideoJob verification") | .conclusion' | head -1)
+            state=$(gh api 'repos/hsdarestani/videojob/actions/runs?event=push&head_sha=602909e4f0794f199ab1f06a9ab3afc4fe7783a3' --jq '.workflow_runs[] | select(.name=="VideoJob verification") | .conclusion' | head -1)
             if [ "$state" = success ]; then exit 0; fi
             if [ "$state" = failure ] || [ "$state" = cancelled ]; then exit 1; fi
             sleep 10
@@ -79,7 +79,7 @@ jobs:
                                       bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
                                       google_app_id="4973566133089573823",
                                       repository_url="https://github.com/hsdarestani/videojob")
-          version, number, revision = "1.0", 2, "d5b749c1a26ce8d85be74c1d4008aaadfe351a83"
+          version, number, revision = "1.0", 3, "602909e4f0794f199ab1f06a9ab3afc4fe7783a3"
           apple = AppleStoreClient(app.apple_account)
           versions = apple.request("GET", f"/apps/{app.apple_app_id}/appStoreVersions")["data"]
           assert any(v["attributes"].get("versionString") == version

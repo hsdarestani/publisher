@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Provision both accounts or independently revoke one account
+        description: Provision accounts, rotate both passwords, or revoke one account
         type: choice
-        options: [provision, revoke-business, revoke-customer]
+        options: [provision, rotate-passwords, revoke-business, revoke-customer]
         default: provision
       recipient_certificate:
-        description: Base64 DER RSA recipient certificate (public only, required for provisioning)
+        description: Base64 DER RSA recipient certificate (public only, required for credential delivery)
         type: string
         required: false
 
@@ -38,13 +38,17 @@ jobs:
           python3 -m py_compile ops/taskservice/ziemer-erp/{external_demo,hosted_demo,deploy_relay}.py
           case "$OPERATION" in
             revoke-business|revoke-customer) [[ -z "$CERTIFICATE" ]] ;;
-            provision)
+            provision|rotate-passwords)
               [[ ${#CERTIFICATE} -le 5000 && "$CERTIFICATE" =~ ^[A-Za-z0-9+/]+=*$ ]]
               cert="$RUNNER_TEMP/ziemer-recipient.pem"
               printf '%s' "$CERTIFICATE" | base64 -d | openssl x509 -inform DER -out "$cert"
               openssl x509 -in "$cert" -checkend 0 -noout
               openssl x509 -in "$cert" -noout -text | grep -q 'Public Key Algorithm: rsaEncryption'
               openssl x509 -in "$cert" -noout -text | grep -Eq 'Public-Key: \((3072|4096) bit\)'
+              if [[ "$OPERATION" = rotate-passwords ]]; then
+                actual=$(openssl x509 -in "$cert" -noout -sha256 -fingerprint)
+                [[ "${actual#*=}" = B1:D8:BC:55:56:A4:6C:CD:D8:1F:F7:65:87:9A:64:BC:D7:9E:AB:90:58:F0:71:C5:67:61:02:13:73:3A:19:9A ]]
+              fi
               echo "Credential recipient certificate fingerprint:" >> "$GITHUB_STEP_SUMMARY"
               openssl x509 -in "$cert" -noout -sha256 -fingerprint >> "$GITHUB_STEP_SUMMARY"
               ;;
@@ -92,7 +96,7 @@ jobs:
             trap "rm -rf -- \"$dir\"" EXIT
             printf "%s" "$1" | base64 -d | tar --no-same-owner -C "$dir" -xzf -
             cd /opt/taskservice
-            if [[ "$2" = provision ]]; then
+            if [[ "$2" = provision || "$2" = rotate-passwords ]]; then
               printf "%s" "$3" | base64 -d | openssl x509 -inform DER -out "$dir/recipient.pem"
               set -- "$2" "$dir/recipient.pem"
             else
@@ -109,7 +113,9 @@ jobs:
             call_host relay > "$tmp/relay-binding.json"
             python3 -I ops/taskservice/ziemer-erp/deploy_relay.py bind-hosted-demo "$tmp/relay-binding.json"
             rm -- "$tmp/relay-binding.json"
-            call_host provision > "$RUNNER_TEMP/ziemer-credentials.cms"
+          fi
+          if [[ "$OPERATION" = provision || "$OPERATION" = rotate-passwords ]]; then
+            call_host "$OPERATION" > "$RUNNER_TEMP/ziemer-credentials.cms"
             test -s "$RUNNER_TEMP/ziemer-credentials.cms"
             echo "Both dedicated password logins and tenant isolation verified. The credential package is encrypted to the approved recipient certificate." >> "$GITHUB_STEP_SUMMARY"
           else
@@ -117,7 +123,7 @@ jobs:
             echo "The selected identity's issued password and existing sessions were revoked." >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Deliver recipient-encrypted credentials
-        if: inputs.operation == 'provision'
+        if: inputs.operation == 'provision' || inputs.operation == 'rotate-passwords'
         uses: actions/upload-artifact@v4
         with:
           name: ziemer-recipient-encrypted-credentials

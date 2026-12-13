@@ -10,6 +10,8 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request
 from uuid import NAMESPACE_URL, uuid5
 
+# Isolated Python deliberately omits the entry point's directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hosted_demo as hosted
 from held_mail import HostOperationError
 

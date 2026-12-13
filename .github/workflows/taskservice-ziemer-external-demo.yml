@@ -51,8 +51,16 @@ jobs:
             *) exit 2 ;;
           esac
 
-  operate:
+  approve:
     needs: validate
+    runs-on: ubuntu-latest
+    environment: taskservice-ziemer-demo-review
+    steps:
+      - name: Record scoped approval
+        run: echo "ZIEMER demo operation approved."
+
+  operate:
+    needs: approve
     if: github.repository == 'hsdarestani/publisher' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production

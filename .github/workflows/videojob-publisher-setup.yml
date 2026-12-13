@@ -1,0 +1,149 @@
+name: Register VideoJob in Publisher
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-publisher-setup.yml]
+permissions: {contents: read}
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: production
+    steps:
+      - name: Register only the verified VideoJob application
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          from django.db import transaction
+          from django.db.models import Q
+          from google.auth.transport.requests import AuthorizedSession
+          from apps.publisher.models import AppLocalization, MobileApp, StoreAccount
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.google_play import GooglePlayClient, PUBLISH_SCOPE
+
+          identifier = "de.aplussolution.videojob"
+          apple_id = "6846818536"
+          play_id = "4973566133089573823"
+          config = {
+              "android_command": "bash ops/publisher-release.sh android",
+              "android_artifact": "mobile/dist/VideoJob.aab",
+              "ios_command": "bash ops/publisher-release.sh ios",
+              "ios_artifact": "mobile/dist/VideoJob.ipa",
+          }
+
+          def verified(account):
+              try:
+                  if account.provider == "apple":
+                      remote = AppleStoreClient(account).request("GET", f"/apps/{apple_id}")["data"]
+                      fields = remote["attributes"]
+                      return remote["id"] == apple_id and fields["bundleId"] == identifier and fields["sku"] == "VIDEOJOB-IOS"
+                  client = GooglePlayClient(account)
+                  with AuthorizedSession(client.credentials([PUBLISH_SCOPE])) as session:
+                      response = session.get(
+                          f"https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{identifier}/reviews",
+                          params={"maxResults": 1}, timeout=15, allow_redirects=False)
+                      return response.status_code == 200 and isinstance(response.json().get("reviews", []), list)
+              except Exception:
+                  return False
+
+          links = {}
+          for provider in ("apple", "google"):
+              matches = [account for account in StoreAccount.objects.filter(provider=provider, enabled=True)
+                         if verified(account)]
+              if len(matches) == 1:
+                  links[provider + "_account"] = matches[0]
+
+          localizations = {
+              "de-DE": {
+                  "subtitle": "Jobs entdecken per Video",
+                  "short_description": "Entdecke Jobs in kurzen Videos, bewirb dich und chatte mit Arbeitgebern.",
+                  "full_description": "Lerne offene Stellen in kurzen Videos kennen. Entdecke Jobs, speichere interessante Angebote und bewirb dich direkt in der App. Wenn gegenseitiges Interesse besteht, kannst du mit dem Arbeitgeber schreiben. Unternehmen stellen offene Positionen im Video vor und verwalten Bewerbungen an einem Ort.",
+                  "keywords": "jobs,stellenangebote,arbeit,bewerbung,karriere,recruiting,jobvideos",
+              },
+              "en-GB": {
+                  "subtitle": "Discover jobs through video",
+                  "short_description": "Discover jobs in short videos, apply and chat directly with employers.",
+                  "full_description": "Get to know open roles through short videos. Discover jobs, save listings you want to revisit, and apply in the app. When there is mutual interest, you can message the employer. Companies can present vacancies through video and manage their applications in one place.",
+                  "keywords": "jobs,job search,career,apply,recruitment,hiring,job videos",
+              },
+          }
+
+          with transaction.atomic():
+              conflicts = list(MobileApp.objects.select_for_update().filter(
+                  Q(slug="videojob") | Q(package_name=identifier) | Q(bundle_id=identifier)
+                  | Q(apple_app_id=apple_id) | Q(google_app_id=play_id)
+              )[:3])
+              if conflicts:
+                  if len(conflicts) != 1 or (conflicts[0].slug, conflicts[0].package_name,
+                      conflicts[0].bundle_id, conflicts[0].apple_app_id, conflicts[0].google_app_id
+                  ) != ("videojob", identifier, identifier, apple_id, play_id):
+                      raise RuntimeError("Conflicting VideoJob record requires review")
+                  app, created = conflicts[0], False
+              else:
+                  app, created = MobileApp.objects.get_or_create(slug="videojob", defaults={
+                      "name": "VideoJob", "client_name": "A+ Solution GmbH",
+                      "platform": "both", "framework": "react_native", "status": "setup",
+                      "package_name": identifier, "bundle_id": identifier,
+                      "apple_app_id": apple_id, "google_app_id": play_id,
+                      "repository_url": "https://github.com/hsdarestani/videojob",
+                      "default_branch": "feat/recruitment-platform",
+                      "category": "Business", "requires_login": True,
+                      "build_config": config, **links,
+                  })
+                  if not created:
+                      raise RuntimeError("Concurrent VideoJob registration requires verification")
+              for locale, listing in localizations.items():
+                  AppLocalization.objects.get_or_create(app=app, locale=locale, defaults={
+                      "title": "VideoJob", **listing,
+                  })
+          print("VIDEOJOB_SETUP", json.dumps({
+              "id": app.pk, "created": created, "status": app.status,
+              "apple_account_linked": bool(app.apple_account_id),
+              "play_account_linked": bool(app.google_account_id),
+              "de_en_drafts": app.localizations.filter(locale__in=localizations).count(),
+          }))
+          PY
+          REMOTE

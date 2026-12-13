@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 50
     env:
       EXPO_NO_TELEMETRY: "1"
-      EXPO_PUBLIC_API_URL: https://videojob.smarbiz.sbs
+      EXPO_PUBLIC_API_URL: https://videojob.smarbiz.sbs/api/
     steps:
       - uses: actions/checkout@v4
         with:

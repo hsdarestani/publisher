@@ -1,0 +1,167 @@
+name: Prepare VideoJob store draft legal links
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-legal-store-drafts.yml]
+permissions: {contents: read}
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    environment: production
+    steps:
+      - name: Confirm the legal draft routes are deployed
+        run: |
+          set -eu
+          for i in {1..48}; do
+            all_ready=1
+            for page in terms privacy impressum; do
+              if ! html="$(curl --fail --silent --show-error --max-time 8 "https://videojob.smarbiz.sbs/$page" 2>/dev/null)" ||
+                 ! grep -q "Entwurf zur Freigabe" <<<"$html"; then
+                all_ready=0
+                break
+              fi
+            done
+            if test "$all_ready" = 1; then exit 0; fi
+            sleep 10
+          done
+          exit 1
+      - name: Set the verified legal URL on existing drafts
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.google_play import GooglePlayClient
+          from apps.publisher.models import MobileApp
+          from django.db import transaction
+
+          app = MobileApp.objects.get(pk=6, slug="videojob", package_name="de.aplussolution.videojob",
+                                      bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
+                                      google_app_id="4973566133089573823",
+                                      repository_url="https://github.com/hsdarestani/videojob")
+          privacy = "https://videojob.smarbiz.sbs/privacy"
+          locales = list(app.localizations.filter(locale__in=["de-DE", "en-GB"]))
+          assert {loc.locale for loc in locales} == {"de-DE", "en-GB"}
+          with transaction.atomic():
+              app = MobileApp.objects.select_for_update().get(pk=app.pk)
+              if app.privacy_policy_url != privacy:
+                  app.privacy_policy_url = privacy
+                  app.save(update_fields=["privacy_policy_url", "updated_at"])
+          print("VIDEOJOB_PRIVACY_DRAFT", json.dumps({"publisher": app.pk, "privacy_url": privacy}))
+
+          def update_apple():
+              apple = AppleStoreClient(app.apple_account)
+              versions = apple.request("GET", f"/apps/{app.apple_app_id}/appStoreVersions")["data"]
+              drafts = [v for v in versions if v["attributes"].get("versionString") == "1.0"
+                        and (v["attributes"].get("appVersionState") or v["attributes"].get("appStoreState")) == "PREPARE_FOR_SUBMISSION"]
+              assert len(drafts) == 1
+              version = drafts[0]["id"]
+              listing = apple.request("GET", f"/appStoreVersions/{version}/appStoreVersionLocalizations")["data"]
+              existing = {row["attributes"]["locale"]: row for row in listing}
+              for loc in locales:
+                  row = existing.get(loc.locale)
+                  attrs = {"description": loc.full_description, "keywords": loc.keywords}
+                  if row:
+                      values = {k: v for k,v in attrs.items() if not row["attributes"].get(k) and v}
+                      if values:
+                          apple.request("PATCH", f'/appStoreVersionLocalizations/{row["id"]}', data=json.dumps(
+                              {"data": {"type": "appStoreVersionLocalizations", "id": row["id"], "attributes": values}},
+                          ))
+                  else:
+                      apple.request("POST", "/appStoreVersionLocalizations", data=json.dumps({"data": {
+                          "type": "appStoreVersionLocalizations",
+                          "attributes": {"locale": loc.locale, **attrs},
+                          "relationships": {"appStoreVersion": {"data": {"type": "appStoreVersions", "id": version}}},
+                      }}))
+              infos = apple.request("GET", f"/apps/{app.apple_app_id}/appInfos")["data"]
+              candidates = [i for i in infos if (i["attributes"].get("appStoreState") or i["attributes"].get("state")) == "PREPARE_FOR_SUBMISSION"]
+              if not candidates and len(infos) == 1:
+                  candidates = infos
+              assert len(candidates) == 1
+              localizations = apple.request("GET", f'/appInfos/{candidates[0]["id"]}/appInfoLocalizations')["data"]
+              configured = []
+              for item in localizations:
+                  attrs = item["attributes"]
+                  if attrs["locale"] in {"de-DE", "en-GB"}:
+                      if not attrs.get("privacyPolicyUrl"):
+                          apple.request("PATCH", f'/appInfoLocalizations/{item["id"]}', data=json.dumps(
+                              {"data": {"type": "appInfoLocalizations", "id": item["id"], "attributes": {"privacyPolicyUrl": privacy}}},
+                          ))
+                      if not attrs.get("privacyPolicyUrl") or attrs["privacyPolicyUrl"] == privacy:
+                          configured.append(attrs["locale"])
+              print("VIDEOJOB_APPLE_DRAFT", json.dumps({"version": "1.0", "privacy_locales_configured": configured}))
+
+          def update_google():
+              play = GooglePlayClient(app.google_account)
+              edit = play._open_edit(app.package_name)
+              committed = False
+              try:
+                  root = f"/applications/{app.package_name}/edits/{edit.edit_id}"
+                  existing = {row["language"] for row in play._edit_request(edit, "GET", root + "/listings").get("listings", [])}
+                  for loc in locales:
+                      if loc.locale in existing:
+                          continue
+                      play._edit_request(edit, "PUT", root + "/listings/" + loc.locale, json_body={
+                          "title": loc.title, "shortDescription": loc.short_description, "fullDescription": loc.full_description,
+                      })
+                  if any(loc.locale not in existing for loc in locales):
+                      play._validate_edit(edit)
+                      edit.diagnostics["changes_not_sent_for_review"] = True
+                      play._commit_edit(edit)
+                      committed = True
+                  print("VIDEOJOB_GOOGLE_DRAFT", json.dumps({"locales": [loc.locale for loc in locales], "review_requested": False}))
+              finally:
+                  if not committed:
+                      play._safe_delete_edit(edit)
+
+          for platform, update in (("apple", update_apple), ("google", update_google)):
+              try:
+                  update()
+              except Exception as exc:
+                  # Do not log provider response bodies or account credentials.
+                  print("VIDEOJOB_STORE_DRAFT_CHECK", platform, type(exc).__name__)
+          PY
+          REMOTE

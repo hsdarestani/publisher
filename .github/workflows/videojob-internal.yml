@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hsdarestani/videojob
-          ref: d010278194337fedd7f93157a923684bdd86a4b8
+          ref: 13b132855fc47c4f90a08e4cbc1831978be55a1d
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:

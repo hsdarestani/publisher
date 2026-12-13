@@ -1,7 +1,7 @@
 # ZIEMER external demo accounts
 
 The manual **TaskService ZIEMER external demo accounts** Publisher workflow targets
-the existing `Muster Service · ERP-Demo` tenant. The protected production job uses
+the existing `Muster Service · ERP-Demo` tenant. The dedicated ZIEMER review environment must approve the run before the production job uses
 the established Publisher host identity and release lock. It requires the running
 API and worker revision that was reviewed for this operation. Recheck that pin
 against the application before accepting a new release revision.
@@ -22,7 +22,7 @@ openssl x509 -in ziemer-recipient.pem -noout -sha256 -fingerprint
 
 On Publisher main, dispatch the workflow with `operation=provision` and paste
 only the single-line public certificate into `recipient_certificate`. Compare the
-validate job fingerprint to the local fingerprint before approving production.
+validate job fingerprint to the local fingerprint before approving the dedicated ZIEMER review environment.
 
 The job checks a new business login and a new customer login with passwords only.
 It also checks customer isolation against a rehearsal request, administrative
@@ -51,7 +51,7 @@ certificate when repeating delivery.
 
 The credential package states the UTC deadline. At or before that date,
 dispatch `revoke-business` and `revoke-customer` separately and approve each
-production job. Leave the certificate input empty. The native account recovery
+review job. Leave the certificate input empty. The native account recovery
 command replaces the selected password with an undisclosed random value and
 invalidates every session for that identity. Revocation checks that the issued
 password is rejected and, when active, that the other identity can still sign in.

@@ -58,6 +58,7 @@ jobs:
           cd /opt/aplus-publisher
           docker compose exec -T web python manage.py shell <<'PY'
           import json
+          import re
           from django.db import transaction
           from apps.integrations.apple_store import AppleStoreClient
           from apps.integrations.google_play import GooglePlayClient
@@ -88,8 +89,8 @@ jobs:
                       print("VIDEOJOB_APPLE_UPLOAD", json.dumps({"job": seen.pk, "state": seen.status}))
                       return
                   client = AppleStoreClient(app.apple_account)
-                  builds = client.request("GET", f"/apps/{app.apple_app_id}/builds",
-                                          params={"filter[version]": "4"})["data"]
+                  builds = [record for record in client.request("GET", f"/apps/{app.apple_app_id}/builds")["data"]
+                            if record["attributes"]["version"] == "4"]
                   if builds:
                       print("VIDEOJOB_APPLE_UPLOAD", json.dumps({"state": builds[0]["attributes"]["processingState"]}))
                       return
@@ -99,6 +100,7 @@ jobs:
           def upload_google():
               build = signed_build("android", 1626, ".aab")
               client = GooglePlayClient(app.google_account)
+              print("VIDEOJOB_GOOGLE_STAGE", "open_edit")
               edit = client._open_edit(app.package_name)
               committed = False
               try:
@@ -111,14 +113,18 @@ jobs:
                   track = client._edit_request(edit, "GET", root + "/tracks/internal")
                   if track.get("releases"):
                       raise RuntimeError("Existing internal release needs review before replacing it.")
+                  print("VIDEOJOB_GOOGLE_STAGE", "upload_bundle")
                   with build.artifact.open("rb") as artifact:
                       uploaded = client._upload_request(edit, root + "/bundles", artifact.read(), "application/octet-stream")
                   assert int(uploaded["versionCode"]) == 4
+                  print("VIDEOJOB_GOOGLE_STAGE", "draft_track")
                   client._edit_request(edit, "PUT", root + "/tracks/internal", json_body={
                       "track": "internal", "releases": [{"name": "1.0 (4)", "versionCodes": ["4"], "status": "draft"}],
                   })
                   edit.diagnostics["changes_not_sent_for_review"] = True
+                  print("VIDEOJOB_GOOGLE_STAGE", "validate_edit")
                   client._validate_edit(edit)
+                  print("VIDEOJOB_GOOGLE_STAGE", "commit_edit")
                   client._commit_edit(edit)
                   committed = True
                   print("VIDEOJOB_GOOGLE_UPLOAD", json.dumps({"version_code": 4, "track": "internal", "state": "draft"}))
@@ -139,10 +145,29 @@ jobs:
                       "preexisting_version": ("already been used", "version code has already"),
                       "agreements": ("agreement", "terms of service"),
                   }
-                  statuses = [row.get("status") for row in getattr(exc, "diagnostics", {}).get("endpoint_probes", [])]
+                  probes = getattr(exc, "diagnostics", {}).get("endpoint_probes", [])
+                  statuses = [row.get("status") for row in probes]
+                  provider_messages = []
+                  for row in probes:
+                      try:
+                          error = json.loads(row.get("body", ""))["error"]
+                          message = re.sub(r"https?://\S+|\S+@\S+|[\w-]{25,}", "[redacted]", error.get("message", ""))
+                          provider_messages.append(message[:320])
+                      except (KeyError, TypeError, ValueError):
+                          pass
+                  if platform == "apple":
+                      match = re.match(r"Apple API (\d+): (.*)", str(exc), re.S)
+                      if match:
+                          statuses.append(int(match[1]))
+                          try:
+                              provider_messages += [error["code"] for error in json.loads(match[2])["errors"]
+                                                    if re.fullmatch(r"[A-Z0-9._]+", error["code"])]
+                          except (KeyError, TypeError, ValueError):
+                              pass
                   print("VIDEOJOB_UPLOAD_BLOCKED", json.dumps({
                       "platform": platform, "error": type(exc).__name__, "status": statuses,
                       "hints": [key for key, values in hints.items() if any(value in diagnostic for value in values)],
+                      "provider_messages": provider_messages,
                   }))
                   problems.append(platform)
           if problems:

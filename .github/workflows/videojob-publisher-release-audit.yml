@@ -57,6 +57,7 @@ jobs:
           cd /opt/aplus-publisher
           docker compose exec -T web python manage.py shell <<'PY'
           import json
+          import re
           from apps.integrations.apple_store import AppleStoreClient
           from apps.publisher.models import MobileApp
 
@@ -79,6 +80,30 @@ jobs:
               } for release in app.releases.all()[:5]],
           }
           print("VIDEOJOB_PUBLISHER", json.dumps(report))
+          markers = {
+              "pod_install": r"(?i)pod install|pod installation complete",
+              "archive_failed": r"ARCHIVE FAILED",
+              "archive_succeeded": r"ARCHIVE SUCCEEDED",
+              "export_failed": r"EXPORT FAILED",
+              "export_succeeded": r"EXPORT SUCCEEDED",
+              "signing_keychain": r"(?i)signing keychain is required|user interaction is not allowed",
+              "provisioning": r"(?i)no profiles for|requires a provisioning profile|provisioning profile.*doesn.t|no installed app store provisioning profile",
+              "signing_certificate": r"(?i)no signing certificate|doesn.t include signing certificate|certificate.*expired",
+              "developer_team": r"(?i)requires a development team|no account for team",
+              "entitlements": r"(?i)failed to extract|value at key path|profile.*entitlement",
+              "project_target": r"(?i)cannot find.*xcworkspace|not contain a scheme|missing VideoJob.*(target|configuration)",
+              "compile": r"(?i)swiftcompile|compilec|failed to compile|compile.*error",
+              "missing_node": r"(?i)could not find node|node: command not found",
+              "artifact_missing": r"(?i)no IPA matched|missing.*artifact",
+              "command_failure": r"Command failed with exit code (?:1|65|70|127)",
+          }
+          for job in app.jobs.filter(status="failed", type__in=["build_ios", "build_android"]).order_by("-pk")[:6]:
+              logs = (job.logs or "") + "\n" + (job.error or "")
+              observed = [code for code, pattern in markers.items() if re.search(pattern, logs)]
+              error = re.search(r"Command failed with exit code (\d+)", logs)
+              print("VIDEOJOB_BUILD_DIAGNOSTICS", json.dumps({"job": job.pk, "type": job.type,
+                  "matched": observed, "exit": int(error[1]) if error else None, "log_lines": len(logs.splitlines())}))
+
           try:
               apple = AppleStoreClient(app.apple_account)
               versions = apple.request("GET", f"/apps/{app.apple_app_id}/appStoreVersions")["data"]

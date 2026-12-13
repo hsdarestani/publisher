@@ -225,6 +225,57 @@ def verify_access(business, customer, rehearsal, path):
                 "Dedicated sample PDF could not be downloaded")
 
 
+def demo_password():
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+    return "".join(secrets.choice(alphabet) for _ in range(14))
+
+
+def rotate_passwords(rehearsal, state):
+    require(not state["revoked"], "A revoked demo identity cannot be rotated")
+    require("request" in state and "expires" in state and
+            datetime.fromisoformat(state["expires"]) > datetime.now(timezone.utc),
+            "Rotation requires both active accounts and the original demo deadline")
+    path = "/requests/" + hosted.uuid(state["request"])
+    verify_identity_scope(rehearsal)
+    pending = state.get("passwordRotation")
+    if pending is None and not state.get("passwordRotationComplete"):
+        business = demo_password()
+        customer = demo_password()
+        while customer == business or customer in (state["business"], state["customer"]):
+            customer = demo_password()
+        while business in (state["business"], state["customer"], customer):
+            business = demo_password()
+        pending = {"business": business, "customer": customer}
+        state["passwordRotation"] = pending
+        save(state)
+
+    if pending is not None:
+        for kind, email in (("business", BUSINESS), ("customer", CUSTOMER)):
+            account_command("recover", email, pending[kind])
+        require(sql(f"""
+            SELECT count(*) FROM ts.native_sessions s JOIN ts.native_accounts a ON a.id=s.account_id
+            WHERE a.email IN ('{BUSINESS}','{CUSTOMER}') AND s.revoked_at IS NULL;
+        """) == ["0"], "Previously issued sessions were not all revoked")
+        for kind in ("business", "customer"):
+            require(not hosted.Portal(kind == "business").login(fields(state, kind)),
+                    "A previously issued password was accepted")
+
+    with ExitStack() as stack:
+        current = pending if pending is not None else state
+        business = sign_in(stack, fields(current, "business"))
+        customer = sign_in(stack, fields(current, "customer"))
+        require(business.call(PORTAL)["role"] == "admin", "Business demo role changed")
+        verify_access(business, customer, rehearsal, path)
+
+    if pending is not None:
+        state.update(pending)
+        del state["passwordRotation"]
+        state["passwordRotationComplete"] = True
+        save(state)
+    print("Both replacement passwords and existing demo permissions verified. Previous passwords and sessions invalidated.",
+          file=sys.stderr)
+
+
 def revoke(state, kind):
     require(kind in ("business", "customer"), "Unknown revocation target")
     name = BUSINESS if kind == "business" else CUSTOMER
@@ -246,14 +297,19 @@ def revoke(state, kind):
 def main(action, certificate=None):
     api, rehearsal = setup()
     if action == "relay":
-        get_state()
+        require("passwordRotation" not in get_state(), "Complete the pending password rotation first")
         print(json.dumps(hosted.relay_fixture(rehearsal)))
         return
     require(stage.metadata(STATE) is not None, "External demo provisioning has not started")
     state = get_state()
-    if action == "provision":
+    require(action == "rotate-passwords" or "passwordRotation" not in state,
+            "Complete the pending password rotation first")
+    if action in ("provision", "rotate-passwords"):
         require(certificate is not None, "A recipient certificate is required")
-        provision(api, rehearsal, state)
+        if action == "rotate-passwords":
+            rotate_passwords(rehearsal, state)
+        else:
+            provision(api, rehearsal, state)
         print("Manual revocation due " + state["expires"], file=sys.stderr)
         payload = {"tenant": hosted.COMPANY, "locale": "de", "manualRevocationDueUtc": state["expires"],
                    "business": fields(state, "business"), "customer": fields(state, "customer")}

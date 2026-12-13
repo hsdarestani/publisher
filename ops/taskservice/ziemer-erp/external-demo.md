@@ -47,6 +47,15 @@ A retry before the revocation deadline preserves the identities, passwords,
 sample records and original deadline. Dispatch with the same recipient
 certificate when repeating delivery.
 
+## Rotate the current passwords
+
+Dispatch `rotate-passwords` with the original recipient certificate and approve
+the dedicated review job. The job replaces both passwords with unique,
+random 14-character values and revokes sessions through native account
+recovery. It keeps both identities and their original 30-day deadline.
+A retry after completion republishes the same encrypted replacement passwords.
+The password-only workforce policy requires the existing synthetic email domain.
+
 ## Manual 30-day revocation
 
 The credential package states the UTC deadline. At or before that date,

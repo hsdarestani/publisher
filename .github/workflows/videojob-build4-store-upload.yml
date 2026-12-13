@@ -86,7 +86,8 @@ jobs:
                   locked_release = Release.objects.select_for_update().get(pk=release.pk)
                   seen = locked_release.jobs.filter(type="upload_apple", build=build).order_by("-pk").first()
                   if seen:
-                      print("VIDEOJOB_APPLE_UPLOAD", json.dumps({"job": seen.pk, "state": seen.status}))
+                      print("VIDEOJOB_APPLE_UPLOAD", json.dumps({"job": seen.pk, "state": seen.status,
+                          "linked_build": bool(build.external_build_id)}))
                       return
                   client = AppleStoreClient(app.apple_account)
                   builds = [record for record in client.request("GET", f"/apps/{app.apple_app_id}/builds")["data"]
@@ -121,7 +122,8 @@ jobs:
                   client._edit_request(edit, "PUT", root + "/tracks/internal", json_body={
                       "track": "internal", "releases": [{"name": "1.0 (4)", "versionCodes": ["4"], "status": "draft"}],
                   })
-                  edit.diagnostics["changes_not_sent_for_review"] = True
+                  # A draft internal track neither rolls out nor creates a production release.
+                  # Play rejects the manual-review query flag for this app.
                   print("VIDEOJOB_GOOGLE_STAGE", "validate_edit")
                   client._validate_edit(edit)
                   print("VIDEOJOB_GOOGLE_STAGE", "commit_edit")

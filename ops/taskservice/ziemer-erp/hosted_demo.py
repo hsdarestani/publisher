@@ -158,10 +158,24 @@ def prepare():
     require(state.get("tenant", tenant_id) == tenant_id, "Persistent tenant changed")
     state["tenant"] = tenant_id
     store(state)
+    return relay_fixture(state)
+
+
+def relay_fixture(state):
+    tenant_id = uuid(state["tenant"])
     binding = {"installation": state["installation"], "tenant": tenant_id, "tenantReference": "001",
                "secret": state["relaySecret"], "documents": [{"id": state["document"], "title": DOCUMENT_TITLE,
                "category": "invoice", "issuedOn": "2026-12-10", "customerNumber": "00040",
                "contacts": [{"reference": "owner", "role": "primary"}]}]}
+    marker = stage.PRIVATE / "external-demo.json"
+    if stage.metadata(marker) is not None:
+        external = read_private(marker)
+        require(external["slug"] == state["slug"] == "erp-smoke-c971072d1fae", "External demo Relay tenant mismatch")
+        binding["documents"].append({
+            "id": str(uuid5(NAMESPACE_URL, ORIGIN + "/" + state["slug"] + "/external-demo/invoice")),
+            "title": "Wartungsrechnung · ZIEMER-Demo", "category": "invoice", "issuedOn": "2026-12-10",
+            "customerNumber": "ZIEMER-EXTERNAL-DEMO", "contacts": [{"reference": "external-demo", "role": "primary"}],
+        })
     return {"canary": stage.approved_relay(), "binding": binding}
 
 

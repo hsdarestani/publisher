@@ -1,0 +1,118 @@
+name: TaskService ZIEMER external demo accounts
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Provision both accounts or independently revoke one account
+        type: choice
+        options: [provision, revoke-business, revoke-customer]
+        default: provision
+      recipient_certificate:
+        description: Base64 DER RSA recipient certificate (public only, required for provisioning)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: taskservice-platform-gate-recovery
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'hsdarestani/publisher' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate the operation and recipient
+        env:
+          OPERATION: ${{ inputs.operation }}
+          CERTIFICATE: ${{ inputs.recipient_certificate }}
+        run: |
+          set -euo pipefail
+          bash -n ops/taskservice/publisher-ssh.sh
+          python3 -m py_compile ops/taskservice/ziemer-erp/{external_demo,hosted_demo,deploy_relay}.py
+          case "$OPERATION" in
+            revoke-business|revoke-customer) [[ -z "$CERTIFICATE" ]] ;;
+            provision)
+              [[ ${#CERTIFICATE} -le 5000 && "$CERTIFICATE" =~ ^[A-Za-z0-9+/]+=*$ ]]
+              cert="$RUNNER_TEMP/ziemer-recipient.pem"
+              printf '%s' "$CERTIFICATE" | base64 -d | openssl x509 -inform DER -out "$cert"
+              openssl x509 -in "$cert" -checkend 0 -noout
+              openssl x509 -in "$cert" -noout -text | grep -q 'Public Key Algorithm: rsaEncryption'
+              openssl x509 -in "$cert" -noout -text | grep -Eq 'Public-Key: \((3072|4096) bit\)'
+              echo "Credential recipient certificate fingerprint:" >> "$GITHUB_STEP_SUMMARY"
+              openssl x509 -in "$cert" -noout -sha256 -fingerprint >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *) exit 2 ;;
+          esac
+
+  operate:
+    needs: validate
+    if: github.repository == 'hsdarestani/publisher' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Operate on the authorized synthetic ERP tenant
+        env:
+          OPERATION: ${{ inputs.operation }}
+          CERTIFICATE: ${{ inputs.recipient_certificate }}
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_WORKERS_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKERS_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          bundle=$(tar -czf - -C ops/taskservice v32-authenticated-smoke.py v32-hosted-inspection.py \
+            --transform='s|^ziemer-erp/||' ziemer-erp/{stage,held_mail,hosted_demo,external_demo}.py | base64 -w0)
+          remote='
+            set -eu
+            umask 077
+            dir=$(mktemp -d)
+            trap "rm -rf -- \"$dir\"" EXIT
+            printf "%s" "$1" | base64 -d | tar --no-same-owner -C "$dir" -xzf -
+            cd /opt/taskservice
+            if [[ "$2" = provision ]]; then
+              printf "%s" "$3" | base64 -d | openssl x509 -inform DER -out "$dir/recipient.pem"
+              set -- "$2" "$dir/recipient.pem"
+            else
+              set -- "$2"
+            fi
+            flock -w 15 /run/lock/taskservice-release.lock timeout 300 python3 -I "$dir/external_demo.py" "$@"
+          '
+          call_host() {
+            local command
+            printf -v command 'bash -ec %q -- %q %q %q' "$remote" "$bundle" "$1" "$CERTIFICATE"
+            "${SSH[@]}" root@"$HOST" "$command"
+          }
+          if [[ "$OPERATION" = provision ]]; then
+            call_host relay > "$tmp/relay-binding.json"
+            python3 -I ops/taskservice/ziemer-erp/deploy_relay.py bind-hosted-demo "$tmp/relay-binding.json"
+            rm -- "$tmp/relay-binding.json"
+            call_host provision > "$RUNNER_TEMP/ziemer-credentials.cms"
+            test -s "$RUNNER_TEMP/ziemer-credentials.cms"
+            echo "Both dedicated password logins and tenant isolation verified. The credential package is encrypted to the approved recipient certificate." >> "$GITHUB_STEP_SUMMARY"
+          else
+            call_host "$OPERATION"
+            echo "The selected identity's issued password and existing sessions were revoked." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Deliver recipient-encrypted credentials
+        if: inputs.operation == 'provision'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ziemer-recipient-encrypted-credentials
+          path: ${{ runner.temp }}/ziemer-credentials.cms
+          if-no-files-found: error
+          retention-days: 1

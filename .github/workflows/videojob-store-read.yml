@@ -1,0 +1,77 @@
+name: VideoJob store record checks
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-store-read.yml]
+permissions: {contents: read}
+jobs:
+  verify:
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read existing records without creating apps or store edits
+        env:
+          ISSUER: ${{ secrets.APPLE_ISSUER_ID }}
+          KID: ${{ secrets.APPLE_KEY_ID }}
+          KEY: ${{ secrets.APPLE_PRIVATE_KEY_P8 }}
+          PLAY: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import base64,json,os,time,re,urllib.request as http,urllib.parse as url
+          from urllib.error import HTTPError
+          from cryptography.hazmat.primitives import serialization,hashes
+          from cryptography.hazmat.primitives.asymmetric import ec,utils,padding
+          now=int(time.time())
+          package='de.aplussolution.videojob'
+          def b(s): return base64.urlsafe_b64encode(s).rstrip(b'=')
+          def part(d): return b(json.dumps(d).encode())
+          def token(key,header,claims):
+              pem=serialization.load_pem_private_key(key.replace('\\n','\n').encode(),None)
+              data=part(header)+b'.'+part(dict(claims,iat=now,exp=now+480))
+              if header['alg']=='ES256':
+                  sig=b''.join(i.to_bytes(32,'big') for i in utils.decode_dss_signature(pem.sign(data,ec.ECDSA(hashes.SHA256()))))
+              else: sig=pem.sign(data,padding.PKCS1v15(),hashes.SHA256())
+              return (data+b'.'+b(sig)).decode()
+          class Stop(http.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          def get(endpoint,bearer):
+              req=http.Request(endpoint,headers={'Authorization':'Bearer '+bearer})
+              with http.build_opener(Stop).open(req,timeout=20) as res: return json.load(res)
+          def apple():
+              if not all(os.getenv(k) for k in ['KEY','ISSUER','KID']): print('VJ Apple API credentials unavailable');return False
+              key=os.environ['KEY']
+              if 'BEGIN' not in key: key=base64.b64decode(key).decode()
+              jwt=token(key,dict(alg='ES256',kid=os.environ['KID'],typ='JWT'),dict(iss=os.environ['ISSUER'],aud='appstoreconnect-v1'))
+              root='https://api.appstoreconnect.apple.com/v1/'
+              app=get(root+'apps/6846818536',jwt)['data']
+              a=app['attributes']
+              valid=app['id']=='6846818536' and a['bundleId']==package and a['sku']=='VIDEOJOB-IOS' and a['name']=='VideoJob'
+              print('VJ Apple exact app, name, SKU, bundle match',valid)
+              if not valid:return False
+              for kind in ['builds','appStoreVersions']:
+                  data=get(root+'apps/6846818536/'+kind+'?limit=50',jwt)
+                  print('VJ Apple',kind,'records',len(data['data']),'more',bool(data.get('links',{}).get('next')),'version one seen',any(i['attributes'].get('version',i['attributes'].get('versionString')) in ('1','1.0.0') for i in data['data']))
+              return True
+          def google():
+              raw=os.environ['PLAY']
+              if not raw: print('VJ Play API credentials unavailable');return False
+              creds=json.loads(raw if raw.lstrip().startswith('{') else base64.b64decode(raw))
+              endpoint='https://oauth2.googleapis.com/token'
+              signed=token(creds['private_key'],dict(alg='RS256',typ='JWT'),dict(iss=creds['client_email'],aud=endpoint,scope='https://www.googleapis.com/auth/androidpublisher'))
+              payload=url.urlencode(dict(grant_type='urn:ietf:params:oauth:grant-type:jwt-bearer',assertion=signed)).encode()
+              with http.build_opener(Stop).open(endpoint,payload,timeout=20) as res: bearer=json.load(res)['access_token']
+              root='https://androidpublisher.googleapis.com/androidpublisher/v3/applications/'+package
+              get(root+'/reviews?maxResults=1',bearer)
+              print('VJ Play package accessible, numeric console ownership still needs verification')
+              try: get(root+'/generatedApks/1',bearer)
+              except HTTPError as e: print('VJ Play generated build 1 HTTP',e.code,'availability unconfirmed')
+              else: print('VJ Play generated build 1 exists')
+              return True
+          good=True
+          for f in (apple,google):
+              try: good=f() and good
+              except Exception as e:
+                  print('VJ',f.__name__,'unconfirmed',type(e).__name__,getattr(e,'code',0));good=False
+          if not good:raise SystemExit(1)
+          PY

@@ -1,4 +1,4 @@
-name: VideoJob store record checks
+name: VideoJob store version checks
 on:
   push:
     branches: [ops/videojob-internal-20261213]
@@ -51,7 +51,14 @@ jobs:
               if not valid:return False
               for kind in ['builds','appStoreVersions']:
                   data=get(root+'apps/6846818536/'+kind+'?limit=50',jwt)
-                  print('VJ Apple',kind,'records',len(data['data']),'more',bool(data.get('links',{}).get('next')),'version one seen',any(i['attributes'].get('version',i['attributes'].get('versionString')) in ('1','1.0.0') for i in data['data']))
+                  versions=[]
+                  for item in data["data"]:
+                      attrs=item["attributes"]
+                      version=attrs.get("version", attrs.get("versionString", ""))
+                      state=attrs.get("appVersionState", attrs.get("appStoreState", attrs.get("processingState", "")))
+                      if isinstance(version,str) and re.fullmatch(r"[0-9.]{1,32}",version):
+                          versions.append({"version":version,"state":state if isinstance(state,str) and re.fullmatch(r"[A-Z0-9_]{1,48}",state) else ""})
+                  print("VJ_VERSION",kind,json.dumps({"records":len(data["data"]),"versions":versions,"more":bool(data.get("links",{}).get("next"))}))
               return True
           def google():
               raw=os.environ['PLAY']

@@ -1,5 +1,5 @@
 name: VideoJob Publisher and store readiness
-# Verify available build numbers before the merged production build.
+# Read-only verification of VideoJob release 80 and both build 4 jobs after PR 1 merge.
 on:
   push:
     branches: [ops/videojob-internal-20261213]

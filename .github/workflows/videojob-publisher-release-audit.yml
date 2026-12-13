@@ -1,5 +1,5 @@
 name: VideoJob Publisher and store readiness
-# Read-only follow-up on VideoJob release 80 signed artifact and submission status.
+# Read back the VideoJob Build 4 store uploads and publication state.
 on:
   push:
     branches: [ops/videojob-internal-20261213]
@@ -58,61 +58,69 @@ jobs:
           cd /opt/aplus-publisher
           docker compose exec -T web python manage.py shell <<'PY'
           import json
-          import re
           from apps.integrations.apple_store import AppleStoreClient
-          from apps.publisher.models import MobileApp
+          from apps.integrations.google_play import GooglePlayClient
+          from apps.publisher.models import MobileApp, Release
+          from apps.publisher.readiness import evaluate_release
 
           app = MobileApp.objects.get(pk=6, slug="videojob", package_name="de.aplussolution.videojob",
-                                      bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
-                                      google_app_id="4973566133089573823",
-                                      repository_url="https://github.com/hsdarestani/videojob")
-          expected = {"EXPO_PUBLIC_API_URL": "https://videojob.smarbiz.sbs/api/", "EXPO_PUBLIC_SANDBOX": "0"}
-          config = app.build_config or {}
-          report = {
-              "id": app.pk,
-              "official_api_mode_configured": all((config.get("env") or {}).get(k) == v for k,v in expected.items()),
-              "release_commands_configured": all(config.get(f"{p}_command") == f"bash ops/publisher-release.sh {p}" for p in ("android", "ios")),
-              "releases": [{
-                  "id": release.pk, "version": release.version_name, "number": release.build_number,
-                  "status": release.status, "source": release.source_commit,
-                  "builds": [{"platform": b.platform, "status": b.status, "artifact": bool(b.artifact), "size": b.artifact_size, "external_id": bool(b.external_build_id)} for b in release.builds.all()],
-                  "jobs": list(release.jobs.values("id", "type", "status")[:10]),
-                  "submissions": list(release.submissions.values("platform", "state")[:10]),
-              } for release in app.releases.all()[:5]],
-          }
-          print("VIDEOJOB_PUBLISHER", json.dumps(report))
-          markers = {
-              "pod_install": r"(?i)pod install|pod installation complete",
-              "archive_failed": r"ARCHIVE FAILED",
-              "archive_succeeded": r"ARCHIVE SUCCEEDED",
-              "export_failed": r"EXPORT FAILED",
-              "export_succeeded": r"EXPORT SUCCEEDED",
-              "signing_keychain": r"(?i)signing keychain is required|user interaction is not allowed",
-              "provisioning": r"(?i)no profiles for|requires a provisioning profile|provisioning profile.*doesn.t|no installed app store provisioning profile",
-              "signing_certificate": r"(?i)no signing certificate|doesn.t include signing certificate|certificate.*expired",
-              "developer_team": r"(?i)requires a development team|no account for team",
-              "entitlements": r"(?i)failed to extract|value at key path|profile.*entitlement",
-              "project_target": r"(?i)cannot find.*xcworkspace|not contain a scheme|missing VideoJob.*(target|configuration)",
-              "compile": r"(?i)swiftcompile|compilec|failed to compile|compile.*error",
-              "missing_node": r"(?i)could not find node|node: command not found",
-              "artifact_missing": r"(?i)no IPA matched|missing.*artifact",
-              "command_failure": r"Command failed with exit code (?:1|65|70|127)",
-          }
-          for job in app.jobs.filter(status="failed", type__in=["build_ios", "build_android"]).order_by("-pk")[:6]:
-              logs = (job.logs or "") + "\n" + (job.error or "")
-              observed = [code for code, pattern in markers.items() if re.search(pattern, logs)]
-              error = re.search(r"Command failed with exit code (\d+)", logs)
-              print("VIDEOJOB_BUILD_DIAGNOSTICS", json.dumps({"job": job.pk, "type": job.type,
-                  "matched": observed, "exit": int(error[1]) if error else None, "log_lines": len(logs.splitlines())}))
+                                     bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
+                                     google_app_id="4973566133089573823",
+                                     repository_url="https://github.com/hsdarestani/videojob")
+          release = Release.objects.get(pk=80, app=app, version_name="1.0", build_number=4)
+          print("VIDEOJOB_RELEASE", json.dumps({
+              "builds": list(release.builds.values("platform", "status", "external_build_id")),
+              "jobs": list(release.jobs.values("id", "type", "status")),
+              "submissions": list(release.submissions.values("platform", "state")),
+              "readiness": {row["key"]: row["status"] for row in evaluate_release(release)["checks"]},
+              "store_screenshot_counts": {p: app.assets.filter(kind="screenshot", platform=p).count() for p in ("android", "ios")},
+          }))
 
-          try:
-              apple = AppleStoreClient(app.apple_account)
-              versions = apple.request("GET", f"/apps/{app.apple_app_id}/appStoreVersions")["data"]
-              builds = apple.request("GET", f"/apps/{app.apple_app_id}/builds")["data"]
-              print("VIDEOJOB_APPLE", json.dumps({"versions": [
-                  {"version": a["attributes"]["versionString"], "state": a["attributes"].get("appVersionState") or a["attributes"].get("appStoreState")} for a in versions],
-                  "builds": [{"version": b["attributes"]["version"], "state": b["attributes"]["processingState"]} for b in builds]}))
-          except Exception as exc:
-              print("VIDEOJOB_APPLE_CHECK", type(exc).__name__)
+          def apple_status():
+              client = AppleStoreClient(app.apple_account)
+              versions = client.request("GET", f"/apps/{app.apple_app_id}/appStoreVersions")["data"]
+              builds = client.request("GET", f"/apps/{app.apple_app_id}/builds")["data"]
+              print("VIDEOJOB_APP_STORE", json.dumps({
+                  "versions": [{"version": v["attributes"]["versionString"],
+                                "state": v["attributes"].get("appVersionState") or v["attributes"].get("appStoreState")}
+                               for v in versions],
+                  "builds": [{"number": b["attributes"]["version"],
+                              "processing": b["attributes"]["processingState"],
+                              "export_declaration": b["attributes"].get("usesNonExemptEncryption")} for b in builds],
+              }))
+              job = release.jobs.filter(type="upload_apple", status="failed").first()
+              if job:
+                  output = ((job.error or "") + "\n" + (job.logs or "")).lower()
+                  categories = {
+                      "configuration": ("no successful", "not configured", "missing"),
+                      "app_store_rejection": ("asset validation failed", "itms-", "invalid binary"),
+                      "authentication": ("unauthorized", "authentication failed"),
+                      "download": ("artifact download", "404 client error", "403 client error"),
+                  }
+                  print("VIDEOJOB_APPLE_UPLOAD_FAILURE", json.dumps({
+                      "job": job.pk,
+                      "categories": [key for key, patterns in categories.items() if any(p in output for p in patterns)],
+                  }))
+
+          def google_status():
+              client = GooglePlayClient(app.google_account)
+              edit = client._open_edit(app.package_name)
+              try:
+                  root = f"/applications/{app.package_name}/edits/{edit.edit_id}"
+                  bundles = client._edit_request(edit, "GET", root + "/bundles").get("bundles", [])
+                  tracks = client._edit_request(edit, "GET", root + "/tracks").get("tracks", [])
+                  print("VIDEOJOB_PLAY_STORE", json.dumps({
+                      "bundles": [b["versionCode"] for b in bundles],
+                      "tracks": {t["track"]: [{"state": r["status"], "codes": r.get("versionCodes", [])}
+                                             for r in t.get("releases", [])] for t in tracks},
+                  }))
+              finally:
+                  client._safe_delete_edit(edit)
+
+          for platform, inspect in (("apple", apple_status), ("google", google_status)):
+              try:
+                  inspect()
+              except Exception as exc:
+                  print("VIDEOJOB_STATUS_UNAVAILABLE", platform, type(exc).__name__)
           PY
           REMOTE

@@ -1,0 +1,70 @@
+name: VideoJob Publisher readiness
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-publisher-readiness.yml]
+permissions: {contents: read}
+jobs:
+  readiness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: production
+    steps:
+      - name: Inspect the VideoJob record and signing readiness
+        env:
+          HOST: ${{ secrets.HOST }}
+          PORT: ${{ secrets.SSH_PORT }}
+          SSHPASS: ${{ secrets.PASS }}
+          FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$HOST" || -z "$SSHPASS" || -z "$FINGERPRINT" ]]; then
+            echo "Publisher connection or host fingerprint unavailable"
+            exit 1
+          fi
+          port="${PORT:-22}"
+          command -v sshpass >/dev/null || { sudo apt-get -qq update; sudo apt-get -qq install sshpass; }
+          umask 077
+          ssh-keyscan -T 10 -p "$port" -t rsa,ecdsa,ed25519 "$HOST" 2>/dev/null > "$RUNNER_TEMP/publisher-scanned"
+          while IFS= read -r line; do
+            fingerprint=$(ssh-keygen -lf - <<<"$line" | awk '{print $2}')
+            if [[ "$fingerprint" == "$FINGERPRINT" ]]; then printf '%s\n' "$line"; fi
+          done < "$RUNNER_TEMP/publisher-scanned" > "$RUNNER_TEMP/publisher-verified"
+          test -s "$RUNNER_TEMP/publisher-verified"
+          sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/publisher-verified" -o ConnectTimeout=10 -p "$port" "root@$HOST" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          from django.db.models import Q
+          from django.utils.timezone import now
+          from apps.publisher.models import MobileApp, Release
+          identifier = "de.aplussolution.videojob"
+          candidates = list(MobileApp.objects.filter(
+              Q(slug="videojob") | Q(package_name=identifier) | Q(bundle_id=identifier)
+              | Q(apple_app_id="6846818536") | Q(google_app_id="4973566133089573823")
+          ).only("id", "status", "package_name", "bundle_id", "apple_app_id", "google_app_id",
+                 "apple_account_id", "google_account_id", "build_config")[:3])
+          result = {"matching_records": len(candidates)}
+          if len(candidates) == 1:
+              app = candidates[0]
+              apple = getattr(app.apple_account, "ios_distribution_signing", None)
+              profile = getattr(app, "ios_provisioning_profile", None)
+              result.update(
+                  id=app.pk, status=app.status,
+                  package_matches=app.package_name == identifier,
+                  bundle_matches=app.bundle_id == identifier,
+                  apple_record_matches=app.apple_app_id == "6846818536",
+                  play_record_matches=app.google_app_id == "4973566133089573823",
+                  signed_android_key_exists=hasattr(app, "android_signing"),
+                  apple_account_linked=bool(app.apple_account_id),
+                  play_account_linked=bool(app.google_account_id),
+                  apple_certificate_current=bool(apple and apple.expires_at and apple.expires_at > now()),
+                  apple_profile_current=bool(profile and profile.expires_at and profile.expires_at > now()),
+                  app_api_configured=bool(app.build_config.get("env", {}).get("EXPO_PUBLIC_API_URL")),
+                  builds=list(Release.objects.filter(app=app).order_by("-build_number")
+                              .values("build_number", "version_name", "status")[:5]),
+              )
+          print("VIDEOJOB_PUBLISHER_READINESS", json.dumps(result))
+          PY
+          REMOTE

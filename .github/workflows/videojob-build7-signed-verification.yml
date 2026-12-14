@@ -1,0 +1,99 @@
+name: Verify VideoJob Build 7 signed artifacts
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build7-signed-verification.yml]
+permissions: {contents: read}
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: production
+    steps:
+      - name: Require CI for the exact release source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for i in {1..60}; do
+            state=$(gh api 'repos/hsdarestani/videojob/actions/runs?event=push&head_sha=a92bdb9526fff1cd756123d408c2a94cea115782' --jq '.workflow_runs[] | select(.name=="VideoJob verification") | .conclusion' | head -1)
+            if [ "$state" = success ]; then exit 0; fi
+            if [ "$state" = failure ] || [ "$state" = cancelled ]; then exit 1; fi
+            sleep 10
+          done
+          exit 1
+      - name: Read and verify both artifacts without store changes
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          import time
+          from apps.publisher.models import Build, Job, Release
+          revision = "a92bdb9526fff1cd756123d408c2a94cea115782"
+          release = Release.objects.get(pk=83, app_id=6, build_number=7, source_commit=revision, auto_submit=False)
+          previous = None
+          for _ in range(90):
+              snapshot = list(Job.objects.filter(pk__in=[1640, 1641], release=release).order_by("pk").values_list("type", "status", "progress"))
+              if snapshot != previous:
+                  print("VIDEOJOB_SIGNING_PROGRESS", json.dumps(snapshot), flush=True)
+                  previous = snapshot
+              if any(status in ("failed", "cancelled") for _, status, _ in snapshot):
+                  print("VIDEOJOB_SIGNING_FAILURE", json.dumps(list(Job.objects.filter(pk__in=[1640, 1641], release=release, status="failed").values_list("type", "progress"))), flush=True)
+                  raise SystemExit(1)
+              if len(snapshot) == 2 and all(status == "succeeded" for _, status, _ in snapshot):
+                  break
+              time.sleep(20)
+          else:
+              raise SystemExit("Signed builds are still pending")
+          assert not release.submissions.exists()
+          for platform, extension in (("android", "aab"), ("ios", "ipa")):
+              build = Build.objects.get(release=release, platform=platform, status="succeeded")
+              assert build.artifact and build.artifact.name.endswith("." + extension) and build.artifact_size > 0
+              assert (build.metadata or {}).get("commit") == revision or build.commit_sha == revision
+              assert not build.commit_sha or build.commit_sha == revision
+              assert len(build.artifact_checksum) == 64
+              print("VIDEOJOB_SIGNED_ARTIFACT", platform, build.artifact_size, build.artifact_checksum, flush=True)
+          PY
+          REMOTE

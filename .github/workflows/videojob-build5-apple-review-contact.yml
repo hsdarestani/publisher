@@ -1,0 +1,111 @@
+name: Complete VideoJob Apple review contact
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build5-apple-review-contact.yml]
+permissions: {contents: read}
+concurrency: videojob-store-upload-81
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Use the published VideoJob company contact on the existing Apple draft
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          import re
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.apple_compliance import find_editable_app_info
+          from apps.publisher.models import MobileApp, Release
+
+          def update():
+              app = MobileApp.objects.get(pk=6, slug="videojob", bundle_id="de.aplussolution.videojob",
+                                          apple_app_id="6846818536")
+              release = Release.objects.get(pk=81, app=app, version_name="1.0", build_number=5)
+              expected = release.builds.get(platform="ios", status="succeeded").external_build_id
+              client = AppleStoreClient(app.apple_account)
+              root = f"/apps/{app.apple_app_id}"
+              versions = client.request("GET", root + "/appStoreVersions")["data"]
+              versions = [v for v in versions if v["attributes"]["versionString"] == "1.0"
+                          and v["attributes"]["platform"] == "IOS"]
+              assert len(versions) == 1
+              version = versions[0]
+              version_path = f"/appStoreVersions/{version['id']}"
+              attrs = version["attributes"]
+              assert (attrs.get("appVersionState") or attrs.get("appStoreState")) == "PREPARE_FOR_SUBMISSION"
+              assert client.request("GET", version_path + "/relationships/build")["data"]["id"] == expected
+              review_path = version_path + "/appStoreReviewDetail"
+              detail = client.request("GET", review_path)["data"]
+              defaults = {"contactFirstName": "Ashkan", "contactLastName": "Asadian Ghahferokhi",
+                          "contactPhone": "+496921000418", "contactEmail": "info@aplus-solution.de"}
+              missing = {key: value for key, value in defaults.items() if not detail["attributes"].get(key)}
+              if missing:
+                  ident = detail["id"]
+                  payload = {"data": {"type": "appStoreReviewDetails", "id": ident, "attributes": missing}}
+                  client.request("PATCH", f"/appStoreReviewDetails/{ident}", data=json.dumps(payload))
+              assert all(client.request("GET", review_path)["data"]["attributes"].get(key) for key in defaults)
+              print("VIDEOJOB_APP_STORE_CONTACT_VERIFIED", flush=True)
+
+              info = find_editable_app_info(client, app.apple_app_id)
+              for field in ("primaryCategory", "ageRatingDeclaration"):
+                  try:
+                      result = client.request("GET", f"/appInfos/{info['id']}/{field}")["data"]
+                      summary = result and (result["id"] if field == "primaryCategory" else bool(result))
+                      print("VIDEOJOB_APP_STORE", field, summary, flush=True)
+                  except Exception as exc:
+                      status = re.search(r"Apple API (\d{3}):", str(exc))
+                      print("VIDEOJOB_APP_STORE_FIELD_UNAVAILABLE", field, status[1] if status else "", flush=True)
+
+          try:
+              update()
+          except Exception as exc:
+              status = re.search(r"Apple API (\d{3}):", str(exc))
+              raise SystemExit("VideoJob Apple review contact blocked: " + type(exc).__name__ +
+                               (" HTTP " + status[1] if status else "")) from None
+          PY
+          REMOTE

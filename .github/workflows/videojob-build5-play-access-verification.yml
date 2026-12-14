@@ -1,0 +1,120 @@
+name: Verify both VideoJob Google Play review roles
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build5-play-access-verification.yml]
+permissions: {contents: read}
+concurrency: videojob-store-upload-81
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Verify the existing role credentials and disabled premium features
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          sealed="$(gh run view 49183475228 --repo hsdarestani/beonmeet --job 151301595911 --log \
+            | sed -nE 's/^.*VJ REVIEW_SEALED ([A-Za-z0-9+/]{512})[[:space:]]*$/\1/p')"
+          [[ "$sealed" =~ ^[A-Za-z0-9+/]{512}$ ]]
+          echo "::add-mask::$sealed"
+          program="$(cat <<'PY'
+          import http.cookiejar
+          import json
+          import sys
+          import urllib.request
+          from urllib.error import HTTPError
+
+          origin = "https://videojob.smarbiz.sbs"
+
+          def verify(role, password):
+              browser = urllib.request.build_opener(
+                  urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+              with browser.open(origin + "/api/csrf/", timeout=10) as response:
+                  csrf = json.load(response)["csrf"]
+              username = f"store-{role}@videojob.smarbiz.sbs"
+              request = urllib.request.Request(origin + "/api/auth/login/", data=json.dumps({
+                  "email": username, "password": password, "device": True
+              }).encode(), headers={"Content-Type": "application/json", "X-CSRFToken": csrf, "Origin": origin})
+              with browser.open(request, timeout=15) as response:
+                  token = json.load(response)["token"]
+
+              def get(path):
+                  request = urllib.request.Request(origin + "/api/" + path,
+                                                    headers={"Authorization": "Bearer " + token})
+                  return browser.open(request, timeout=20)
+
+              with get("me/") as response:
+                  assert json.load(response)["role"] == role
+              if role == "candidate":
+                  with get("jobs/?sponsor_labels=1") as response:
+                      jobs = json.load(response)
+                      assert jobs and any(job["videos"] for job in jobs)
+                      assert not any(job["sponsored"] for job in jobs)
+              else:
+                  with get("companies/") as response:
+                      companies = json.load(response)
+                      assert companies and any(row["approved"] for row in companies)
+              with get("applications/") as response:
+                  assert isinstance(json.load(response), list)
+              for path in ("billing/", "boosts/"):
+                  with get(path) as response:
+                      assert response.status == 204
+              print("VIDEOJOB_PLAY_REVIEW_ROLE_VERIFIED", role)
+
+          try:
+              credentials = json.load(sys.stdin)
+              assert set(credentials) == {"candidate", "employer"}
+              for role, password in credentials.items():
+                  verify(role, password)
+              print("VIDEOJOB_PLAY_REVIEW_PAID_FEATURES_DISABLED")
+          except Exception as exc:
+              raise SystemExit("VideoJob review account verification failed: " +
+                               (f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__)) from None
+          PY
+          )"
+          program_b64="$(printf '%s' "$program" | base64 -w0)"
+          printf '%s' "$sealed" | ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" \
+            "set -euo pipefail
+             cd /opt/aplus-publisher
+             base64 -d | openssl pkeyutl -decrypt -inkey .videojob-review-transfer/key.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 | docker compose exec -T web python manage.py shell -c \"\$(printf '%s' '$program_b64' | base64 -d)\""

@@ -107,7 +107,7 @@ jobs:
           release.builds.get(platform=platform, status="succeeded")
           device_type = {"android": "phone", "ios": "APP_IPHONE_67"}[platform]
           allowed_sizes = {"android": {(1080, 2400)}, "ios": {(1290, 2796), (1320, 2868), (1260, 2736)}}[platform]
-          ordered = ("01-feed", "02-search")
+          ordered = ("01-feed", "02-search", "03-profile")
           grouped = {}
           for locale, suffix in (("de-DE", ""), ("en-GB", "-en")):
               grouped[locale] = []

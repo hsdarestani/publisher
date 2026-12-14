@@ -81,7 +81,7 @@ jobs:
           - takeScreenshot: native-captures/01-feed
           - tapOn: "Suche"
           - extendedWaitUntil:
-              visible: "Suchen"
+              visible: "Jobtitel"
               timeout: 12000
           - waitForAnimationToEnd
           - takeScreenshot: native-captures/02-search
@@ -99,7 +99,7 @@ jobs:
           - takeScreenshot: native-captures/03-profile-en
           - tapOn: "Search"
           - extendedWaitUntil:
-              visible: "Search jobs"
+              visible: "Job title"
               timeout: 12000
           - waitForAnimationToEnd
           - takeScreenshot: native-captures/02-search-en
@@ -142,7 +142,7 @@ jobs:
           api-level: 35
           target: google_apis
           arch: x86_64
-          profile: pixel_7_pro
+          profile: pixel_6
           disable-animations: true
           script: |
             adb shell wm size 1080x2400

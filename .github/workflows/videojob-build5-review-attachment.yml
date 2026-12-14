@@ -1,0 +1,146 @@
+name: VideoJob Build 5 review drafts
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build5-review-attachment.yml]
+permissions: {contents: read}
+concurrency: videojob-store-upload-81
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Attach the verified iOS build and read the Google Play production state
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          import re
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.google_play import GooglePlayClient
+          from apps.publisher.models import MobileApp, Release
+
+          app = MobileApp.objects.get(pk=6, slug="videojob", package_name="de.aplussolution.videojob",
+                                     bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
+                                     google_app_id="4973566133089573823",
+                                     repository_url="https://github.com/hsdarestani/videojob")
+          release = Release.objects.get(pk=81, app=app, version_name="1.0", build_number=5,
+                                       auto_submit=False, source_commit="a33be53fb350b98d4d40615dcafcae19e444466e")
+          problems = []
+
+          def prepare_apple():
+              client = AppleStoreClient(app.apple_account)
+              versions = client.request("GET", f"/apps/{app.apple_app_id}/appStoreVersions")["data"]
+              versions = [v for v in versions if v["attributes"]["versionString"] == "1.0"
+                          and v["attributes"]["platform"] == "IOS"]
+              assert len(versions) == 1
+              version = versions[0]
+              attrs = version["attributes"]
+              state = attrs.get("appVersionState") or attrs.get("appStoreState")
+              if state != "PREPARE_FOR_SUBMISSION":
+                  raise RuntimeError("The existing 1.0 version is no longer an editable draft.")
+              builds = client.request("GET", f"/apps/{app.apple_app_id}/builds")["data"]
+              prior = [b["id"] for b in builds if b["attributes"]["version"] == "4"
+                       and b["attributes"]["processingState"] == "VALID"]
+              builds = [b for b in builds if b["attributes"]["version"] == "5"
+                        and b["attributes"]["processingState"] == "VALID"]
+              assert len(builds) == 1
+              expected = release.builds.get(platform="ios", status="succeeded").external_build_id
+              assert expected and builds[0]["id"] == expected
+              relation = f"/appStoreVersions/{version['id']}/relationships/build"
+              existing = client.request("GET", relation).get("data")
+              if existing is None or existing["id"] != expected:
+                  if existing is not None and (len(prior) != 1 or existing["id"] != prior[0]):
+                      raise RuntimeError("The draft already has a different attached build.")
+                  client.attach_build(version["id"], expected)
+              assert client.request("GET", relation)["data"]["id"] == expected
+              print("VIDEOJOB_APP_STORE_DRAFT", json.dumps({
+                  "version": "1.0", "build": 5, "state": state,
+                  "export_declaration": builds[0]["attributes"].get("usesNonExemptEncryption"),
+              }))
+
+          def prepare_google():
+              client = GooglePlayClient(app.google_account)
+              edit = client._open_edit(app.package_name)
+              try:
+                  root = f"/applications/{app.package_name}/edits/{edit.edit_id}"
+                  bundles = client._edit_request(edit, "GET", root + "/bundles").get("bundles", [])
+                  assert any(int(row["versionCode"]) == 5 for row in bundles)
+                  rows = client._edit_request(edit, "GET", root + "/tracks/production").get("releases", [])
+                  assert len(rows) == 1 and rows[0]["versionCodes"] == ["5"]
+                  print("VIDEOJOB_PLAY_PRODUCTION", json.dumps({
+                      "state": rows[0]["status"], "version_code": 5,
+                  }))
+              finally:
+                  client._safe_delete_edit(edit)
+
+          for platform, prepare in (("apple", prepare_apple), ("google", prepare_google)):
+              try:
+                  prepare()
+              except Exception as exc:
+                  messages = []
+                  if platform == "apple":
+                      match = re.match(r"Apple API (\d+): (.*)", str(exc), re.S)
+                      if match:
+                          try:
+                              messages = [row["code"] for row in json.loads(match[2])["errors"]
+                                          if re.fullmatch(r"[A-Z0-9._]+", row["code"])]
+                          except (KeyError, TypeError, ValueError):
+                              pass
+                  else:
+                      for row in getattr(exc, "diagnostics", {}).get("endpoint_probes", []):
+                          try:
+                              message = json.loads(row.get("body", ""))["error"].get("message", "")
+                              messages.append(re.sub(r"https?://\S+|\S+@\S+|[\w-]{25,}", "[redacted]", message)[:320])
+                          except (KeyError, TypeError, ValueError):
+                              pass
+                  print("VIDEOJOB_DRAFT_BLOCKED", json.dumps({"platform": platform,
+                      "error": type(exc).__name__, "provider_messages": messages}))
+                  problems.append(platform)
+          if problems:
+              raise SystemExit("Draft is still incomplete on: " + ", ".join(problems))
+          PY
+          REMOTE

@@ -1,0 +1,228 @@
+name: Apply verified VideoJob native store screenshots
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-listing-screenshots.yml]
+permissions:
+  actions: read
+  contents: read
+concurrency: videojob-store-upload-81
+jobs:
+  publish-listing-images:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            capture-run: 49223607190
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment: production
+    steps:
+      - name: Fetch the verified native simulator originals
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.capture-run }}
+          name: videojob-native-screens-${{ matrix.platform }}
+          path: captures
+      - name: Store the verified images for VideoJob and update the listing
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          VIDEOJOB_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          python3 - "$VIDEOJOB_PLATFORM" > "$temp/commands.py" <<'PAYLOAD'
+          import base64
+          import sys
+          from pathlib import Path
+
+          names = ("01-feed", "02-search", "03-profile")
+          paths = {f"{name}{suffix}.png" for name in names for suffix in ("", "-en")}
+          assert {path.name for path in Path("captures").iterdir()} == paths
+          for name in sorted(paths):
+              path = Path("captures", name)
+              assert path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 8_000_000
+          print("platform =", repr(sys.argv[1]))
+          print("images = {")
+          for name in sorted(paths):
+              print(repr(name), ":", repr(base64.b64encode(Path("captures", name).read_bytes())), ",")
+          print("}")
+          PAYLOAD
+          cat >>"$temp/commands.py" <<'PY'
+          import base64
+          import hashlib
+          import io
+          import json
+          from pathlib import Path
+
+          from django.core.files.base import ContentFile
+          from PIL import Image
+
+          from apps.integrations.apple_assets import _wait_for_screenshots
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.google_play import GooglePlayClient
+          from apps.publisher.models import AppAsset, MobileApp, Release
+
+          app = MobileApp.objects.get(pk=6, slug="videojob", package_name="de.aplussolution.videojob",
+                                     bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
+                                     google_app_id="4973566133089573823",
+                                     repository_url="https://github.com/hsdarestani/videojob")
+          release = Release.objects.get(pk=81, app=app, version_name="1.0", build_number=5,
+                                       source_commit="a33be53fb350b98d4d40615dcafcae19e444466e")
+          release.builds.get(platform=platform, status="succeeded")
+          device_type = {"android": "phone", "ios": "APP_IPHONE_67"}[platform]
+          allowed_sizes = {"android": {(1080, 2400)}, "ios": {(1290, 2796), (1320, 2868), (1260, 2736)}}[platform]
+          ordered = ("01-feed", "02-search")
+          grouped = {}
+          for locale, suffix in (("de-DE", ""), ("en-GB", "-en")):
+              grouped[locale] = []
+              for rank, name in enumerate(ordered, 1):
+                  data = base64.b64decode(images[f"{name}{suffix}.png"], validate=True)
+                  with Image.open(io.BytesIO(data)) as image:
+                      assert image.format == "PNG" and image.mode == "RGB" and image.size in allowed_sizes
+                      width, height = image.size
+                      image.verify()
+                  digest = hashlib.sha256(data).hexdigest()
+                  asset = AppAsset.objects.filter(app=app, kind="screenshot", platform=platform, locale=locale,
+                                                  device_type=device_type, checksum=digest).first()
+                  if asset is None:
+                      asset = AppAsset(app=app, kind="screenshot", platform=platform, locale=locale,
+                                       device_type=device_type, checksum=digest, width=width, height=height,
+                                       sort_order=rank)
+                      asset.file.save(f"videojob-build5-{name}-{locale}.png", ContentFile(data))
+                  grouped[locale].append((asset, data))
+
+          def update_apple():
+              client = AppleStoreClient(app.apple_account)
+              versions = client.request("GET", f"/apps/{app.apple_app_id}/appStoreVersions")["data"]
+              versions = [item for item in versions if item["attributes"]["versionString"] == "1.0"
+                          and item["attributes"]["platform"] == "IOS"]
+              assert len(versions) == 1
+              version = versions[0]
+              attrs = version["attributes"]
+              assert (attrs.get("appVersionState") or attrs.get("appStoreState")) == "PREPARE_FOR_SUBMISSION"
+              version_id = version["id"]
+              build = client.request("GET", f"/appStoreVersions/{version_id}/relationships/build")["data"]
+              assert build["id"] == release.builds.get(platform="ios", status="succeeded").external_build_id
+              localizations = client.request("GET", f"/appStoreVersions/{version_id}/appStoreVersionLocalizations?limit=50")["data"]
+              locations = {row["attributes"]["locale"]: row["id"] for row in localizations}
+              assert grouped.keys() <= locations.keys()
+              result = {}
+              for locale, files in grouped.items():
+                  location = locations[locale]
+                  sets = client.request("GET", f"/appStoreVersionLocalizations/{location}/appScreenshotSets?limit=100")["data"]
+                  found = [row for row in sets if row["attributes"]["screenshotDisplayType"] == device_type]
+                  assert len(found) <= 1
+                  if not found:
+                      found = [client.request("POST", "/appScreenshotSets", data=json.dumps({"data": {
+                          "type": "appScreenshotSets", "attributes": {"screenshotDisplayType": device_type},
+                          "relationships": {"appStoreVersionLocalization": {"data": {
+                              "type": "appStoreVersionLocalizations", "id": location}}}
+                      }}))["data"]]
+                  set_id = found[0]["id"]
+                  endpoint = f"/appScreenshotSets/{set_id}/appScreenshots?limit=100"
+                  current = client.request("GET", endpoint)["data"]
+                  existing = {row["attributes"].get("sourceFileChecksum"): row for row in current}
+                  desired = [(asset, hashlib.md5(data).hexdigest()) for asset, data in files]
+                  assert len(current) + sum(digest not in existing for _, digest in desired) <= 10
+                  screenshot_ids = []
+                  for asset, digest in desired:
+                      if digest in existing:
+                          row = existing[digest]
+                      else:
+                          row = client.upload_screenshot(location, set_id, str(Path(asset.file.path)))
+                      screenshot_ids.append(row["id"])
+                  _wait_for_screenshots(client, screenshot_ids, timeout=160)
+                  assert set(screenshot_ids) <= {row["id"] for row in client.request("GET", endpoint)["data"]}
+                  result[locale] = len(screenshot_ids)
+              return result
+
+          def update_google():
+              client = GooglePlayClient(app.google_account)
+              version_code = "5"
+              def listing_path(edit, locale):
+                  return f"/applications/{app.package_name}/edits/{edit.edit_id}/listings/{locale}/phoneScreenshots"
+
+              edit = client._open_edit(app.package_name)
+              committed = False
+              try:
+                  releases = client._edit_request(edit, "GET", f"/applications/{app.package_name}/edits/{edit.edit_id}/tracks/production")["releases"]
+                  assert len(releases) == 1 and releases[0]["status"] == "draft" and releases[0]["versionCodes"] == [version_code]
+                  changed = False
+                  for locale, files in grouped.items():
+                      path = listing_path(edit, locale)
+                      current = client._edit_request(edit, "GET", path).get("images", [])
+                      existing = {row["sha256"].lower() for row in current}
+                      missing = [(asset, data) for asset, data in files if asset.checksum not in existing]
+                      assert len(current) + len(missing) <= 8
+                      for asset, data in missing:
+                          client._upload_request(edit, path, data, "image/png")
+                          changed = True
+                  if changed:
+                      client._validate_edit(edit)
+                      client._commit_edit(edit)
+                      committed = True
+              finally:
+                  if not committed:
+                      client._safe_delete_edit(edit)
+
+              edit = client._open_edit(app.package_name)
+              try:
+                  result = {}
+                  for locale, files in grouped.items():
+                      current = client._edit_request(edit, "GET", listing_path(edit, locale)).get("images", [])
+                      assert {asset.checksum for asset, _ in files} <= {row["sha256"].lower() for row in current}
+                      result[locale] = len(files)
+                  return result
+              finally:
+                  client._safe_delete_edit(edit)
+
+          try:
+              result = {"ios": update_apple, "android": update_google}[platform]()
+          except Exception as exc:
+              import re
+              # Only report provider error types and HTTP status, never raw request data.
+              status = re.search(r"\b(?:HTTP |Apple API )(\d{3})\b", str(exc))
+              raise SystemExit(f"VideoJob {platform} screenshots: {type(exc).__name__} {status[1] if status else ''}") from None
+          print("VIDEOJOB_STORE_SCREENSHOTS", platform, json.dumps(result))
+          PY
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" \
+            'cd /opt/aplus-publisher && docker compose exec -T web python manage.py shell' < "$temp/commands.py"

@@ -68,8 +68,10 @@ jobs:
               app = MobileApp.objects.get(pk=6, slug="videojob", bundle_id="de.aplussolution.videojob",
                                           apple_app_id="6846818536", repository_url="https://github.com/hsdarestani/videojob")
               apple = AppleStoreClient(app.apple_account)
+              print("VIDEOJOB_APPLE_PRICE_STAGE", "find_app")
               app_id = apple.find_app(app.bundle_id)["id"]
               assert app_id == app.apple_app_id
+              print("VIDEOJOB_APPLE_PRICE_STAGE", "version")
               versions = apple.request("GET", f"/apps/{app_id}/appStoreVersions")["data"]
               version, = [v for v in versions if v["attributes"]["versionString"] == "1.0" and
                           v["attributes"]["platform"] == "IOS"]
@@ -77,7 +79,8 @@ jobs:
               assert (attrs.get("appVersionState") or attrs.get("appStoreState")) in {"PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW"}
               base = "DEU"
               root = f"/apps/{app_id}"
-              url = root + "/appPriceSchedule"
+              url = root + "/appPriceSchedule?include=manualPrices,baseTerritory"
+              print("VIDEOJOB_APPLE_PRICE_STAGE", "read_schedule")
               try:
                   schedule = apple.request("GET", url)["data"]
               except IntegrationError as exc:
@@ -85,6 +88,7 @@ jobs:
                       raise
                   schedule = None
               if not schedule:
+                  print("VIDEOJOB_APPLE_PRICE_STAGE", "find_free_price_point")
                   points = apple.request("GET", root + f"/appPricePoints?filter[territory]={base}"
                                          "&fields[appPricePoints]=customerPrice,proceeds,territory&limit=200")["data"]
                   zero, = [point for point in points if Decimal(point["attributes"]["customerPrice"]) == 0]
@@ -98,9 +102,11 @@ jobs:
                       "attributes": {"startDate": None, "endDate": None},
                       "relationships": {"appPricePoint": {"data": {"type": "appPricePoints", "id": zero["id"]}}},
                   }]}
-                  apple.request("POST", "/appPriceSchedules", data=json.dumps(body))
-                  schedule = apple.request("GET", url)["data"]
-              manual = apple.request("GET", f"/appPriceSchedules/{schedule['id']}/manualPrices?filter[territory]={base}"
+                  print("VIDEOJOB_APPLE_PRICE_STAGE", "create_free_schedule")
+                  schedule = apple.request("POST", "/appPriceSchedules", data=json.dumps(body))["data"]
+                  print("VIDEOJOB_APPLE_PRICE_CREATED")
+              print("VIDEOJOB_APPLE_PRICE_STAGE", "read_manual_prices")
+              manual = apple.request("GET", f"/appPriceSchedules/{app_id}/manualPrices?filter[territory]={base}"
                                     "&include=appPricePoint&fields[appPricePoints]=customerPrice&limit=200")
               points = {row["id"]: row["attributes"]["customerPrice"] for row in manual.get("included", [])
                         if row["type"] == "appPricePoints"}
@@ -116,7 +122,8 @@ jobs:
               if match:
                   try:
                       print("VIDEOJOB_APPLE_PRICE_GATE", " ".join(
-                          row["code"] for row in json.loads(match[2])["errors"] if re.fullmatch(r"[A-Z0-9._]+", row["code"])
+                          row["code"] + " " + re.sub(r"https?://\S+|\S+@\S+|[\w-]{25,}", "[redacted]", row.get("detail", ""))[:180]
+                          for row in json.loads(match[2])["errors"] if re.fullmatch(r"[A-Z0-9._]+", row["code"])
                       ))
                   except (ValueError, KeyError, TypeError):
                       pass

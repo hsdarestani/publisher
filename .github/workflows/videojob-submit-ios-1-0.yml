@@ -1,0 +1,160 @@
+name: VideoJob submit iOS 1.0 for App Store review
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-submit-ios-1-0.yml]
+permissions: {contents: read}
+concurrency: videojob-ios-store-metadata
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    steps:
+      - name: Submit the complete VideoJob 1.0 draft for public App Store review
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          import re
+          import time
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.publisher.models import Release, Submission
+
+          def submit():
+              release = Release.objects.select_related("app__apple_account").get(
+                  pk=82, app_id=6, app__slug="videojob", app__bundle_id="de.aplussolution.videojob",
+                  app__apple_app_id="6846818536", version_name="1.0", build_number=6,
+                  source_commit="1920ed996448814cb716ec3d5929a1a5464672a0",
+              )
+              app = release.app
+              client = AppleStoreClient(app.apple_account)
+              app_path = f"/apps/{app.apple_app_id}"
+              versions = client.request("GET", app_path + "/appStoreVersions")["data"]
+              version, = [v for v in versions if v["attributes"]["versionString"] == "1.0" and
+                          v["attributes"]["platform"] == "IOS"]
+              version_id = version["id"]
+              path = f"/appStoreVersions/{version_id}"
+              state = version["attributes"].get("appVersionState") or version["attributes"].get("appStoreState")
+              if state in {"WAITING_FOR_REVIEW", "IN_REVIEW", "PENDING_DEVELOPER_RELEASE", "READY_FOR_DISTRIBUTION"}:
+                  attached = client.request("GET", path + "/relationships/build")["data"]["id"]
+                  assert client.request("GET", f"/builds/{attached}")["data"]["attributes"]["version"] == "6"
+                  print("VIDEOJOB_APPLE_REVIEW_STATE", state, "build=6")
+                  return
+              assert state == "PREPARE_FOR_SUBMISSION"
+              for _ in range(60):
+                  build = release.builds.get(platform="ios", status="succeeded")
+                  attached = client.request("GET", path + "/relationships/build").get("data") or {}
+                  if build.external_build_id and attached.get("id") == build.external_build_id:
+                      break
+                  time.sleep(20)
+              else:
+                  raise SystemExit("Waiting for verified attachment of Build 6")
+              attrs = client.request("GET", f"/builds/{build.external_build_id}")["data"]["attributes"]
+              assert attrs["version"] == "6" and attrs["processingState"] == "VALID"
+              assert attrs["usesNonExemptEncryption"] is False
+              infos = client.request("GET", app_path + "/appInfos?include=primaryCategory")
+              editable = [row for row in infos["data"] if (row["attributes"].get("appStoreState") or
+                          row["attributes"].get("state")) == "PREPARE_FOR_SUBMISSION"]
+              if not editable and len(infos["data"]) == 1:
+                  editable = infos["data"]
+              info, = editable
+              category = (info.get("relationships", {}).get("primaryCategory", {}).get("data") or {}).get("id")
+              if category != "BUSINESS":
+                  raise SystemExit("App Store primary Business category not verified")
+              app_locales = client.request("GET", f"/appInfos/{info['id']}/appInfoLocalizations?limit=50")["data"]
+              info_by_locale = {loc["attributes"]["locale"]: loc["attributes"] for loc in app_locales}
+              localizations = client.request("GET", path + "/appStoreVersionLocalizations?limit=50")["data"]
+              by_locale = {loc["attributes"]["locale"]: loc for loc in localizations}
+              for locale, suffix in (("de-DE", ".png"), ("en-GB", "-en.png")):
+                  loc = by_locale[locale]
+                  loc_id = loc["id"]
+                  listing = loc["attributes"]
+                  assert listing.get("description") and listing.get("keywords") and listing.get("supportUrl") == "https://videojob.smarbiz.sbs/support"
+                  assert info_by_locale[locale].get("privacyPolicyUrl") == "https://videojob.smarbiz.sbs/privacy"
+                  sets = client.request("GET", f"/appStoreVersionLocalizations/{loc_id}/appScreenshotSets?limit=50")["data"]
+                  screen_set, = [row for row in sets if row["attributes"]["screenshotDisplayType"] == "APP_IPHONE_67"]
+                  screens = client.request("GET", f"/appScreenshotSets/{screen_set['id']}/appScreenshots?limit=50")["data"]
+                  names = {row["attributes"]["fileName"] for row in screens if
+                           row["attributes"].get("assetDeliveryState", {}).get("state") in {"COMPLETE", "COMPLETED"}}
+                  assert names == {name + suffix for name in ("01-feed", "02-search", "03-profile")}
+              review = client.request("GET", path + "/appStoreReviewDetail")["data"]["attributes"]
+              assert all(review.get(field) for field in ("demoAccountRequired", "demoAccountName", "demoAccountPassword",
+                                                        "contactEmail", "contactFirstName", "contactLastName", "contactPhone"))
+              current = client.request("GET", path)["data"]["attributes"]
+              # Review can run while live enrollment is closed. Public release follows verified sender delivery.
+              if current.get("releaseType") != "MANUAL":
+                  body = {"data": {"type": "appStoreVersions", "id": version_id, "attributes": {"releaseType": "MANUAL"}}}
+                  assert client.request("PATCH", path, data=json.dumps(body))["data"]["attributes"]["releaseType"] == "MANUAL"
+              result = client.submit_version(app.apple_app_id, version_id)
+              latest = client.request("GET", path)["data"]["attributes"]
+              state = latest.get("appVersionState") or latest.get("appStoreState")
+              review_state = result["submission"]["attributes"]["state"]
+              print("VIDEOJOB_APPLE_REVIEW_STATE", state, "submission=" + review_state, "build=6")
+              if state not in {"WAITING_FOR_REVIEW", "IN_REVIEW"} and review_state not in {"WAITING_FOR_REVIEW", "IN_REVIEW"}:
+                  raise SystemExit("App Store review has not started")
+              Submission.objects.update_or_create(app=app, release=release, platform="ios", defaults={
+                  "state": state, "external_id": result["submission"]["id"],
+                  "store_url": "https://appstoreconnect.apple.com/apps/6846818536/distribution/ios/version/inflight",
+              })
+
+          try:
+              submit()
+          except Exception as exc:
+              match = re.match(r"Apple API (\d{3}): (.*)", str(exc), re.S)
+              if match:
+                  try:
+                      for issue in json.loads(match[2])["errors"]:
+                          code = issue.get("code", "")
+                          title = re.sub(r"https?://\S+|\S+@\S+|[\w-]{25,}", "[redacted]", issue.get("title", ""))
+                          detail = re.sub(r"https?://\S+|\S+@\S+|[\w-]{25,}", "[redacted]", issue.get("detail", ""))
+                          if re.fullmatch(r"[A-Z0-9._]+", code):
+                              print("VIDEOJOB_APPLE_REVIEW_GATE", code, title[:140], detail[:200])
+                  except (ValueError, KeyError, TypeError):
+                      pass
+              raise SystemExit("VideoJob Apple review submission stopped: " + type(exc).__name__ +
+                               (" HTTP " + match[1] if match else "")) from None
+          PY
+          REMOTE

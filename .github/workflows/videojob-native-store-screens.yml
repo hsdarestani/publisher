@@ -124,7 +124,7 @@ jobs:
           xcrun simctl status_bar "$device" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState unplugged --batteryLevel 100
           xcrun simctl install "$device" "$RUNNER_TEMP/ios-build/Build/Products/Release-iphonesimulator/VideoJob.app"
           cd "$GITHUB_WORKSPACE"
-          maestro --device "$device" test capture.yml
+          maestro --device "$device" test --test-output-dir "$GITHUB_WORKSPACE" capture.yml
       - name: Build the Android emulator app
         if: matrix.platform == 'android'
         working-directory: mobile/android
@@ -148,7 +148,7 @@ jobs:
             adb shell wm size 1080x2400
             adb shell wm density 420
             adb install mobile/android/app/build/outputs/apk/release/app-release.apk
-            maestro test capture.yml
+            maestro test --test-output-dir "$GITHUB_WORKSPACE" capture.yml
       - name: Verify the native screenshot sizes and RGB encoding
         if: always()
         shell: bash

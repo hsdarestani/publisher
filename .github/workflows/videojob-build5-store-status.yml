@@ -1,0 +1,169 @@
+name: Verify actual VideoJob store requirements
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build5-store-status.yml]
+permissions: {contents: read}
+concurrency: videojob-store-upload-81
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Read the store records for the exact signed VideoJob release
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          import re
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.google_play import GooglePlayClient
+          from apps.publisher.models import MobileApp, Release
+
+          app = MobileApp.objects.get(pk=6, slug="videojob", package_name="de.aplussolution.videojob",
+                                     bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
+                                     google_app_id="4973566133089573823",
+                                     repository_url="https://github.com/hsdarestani/videojob")
+          release = Release.objects.get(pk=81, app=app, version_name="1.0", build_number=5,
+                                       source_commit="a33be53fb350b98d4d40615dcafcae19e444466e")
+
+          def apple_status():
+              client = AppleStoreClient(app.apple_account)
+              root = f"/apps/{app.apple_app_id}"
+              versions = client.request("GET", root + "/appStoreVersions")["data"]
+              versions = [item for item in versions if item["attributes"]["versionString"] == "1.0"
+                          and item["attributes"]["platform"] == "IOS"]
+              assert len(versions) == 1
+              version = versions[0]
+              attrs = version["attributes"]
+              version_path = f"/appStoreVersions/{version['id']}"
+              build = client.request("GET", version_path + "/relationships/build").get("data")
+              expected = release.builds.get(platform="ios", status="succeeded").external_build_id
+              assert build and build["id"] == expected
+              build_attrs = client.request("GET", f"/builds/{expected}")["data"]["attributes"]
+              infos = client.request("GET", root + "/appInfos?include=primaryCategory")
+              editable = [row for row in infos["data"] if (row["attributes"].get("appStoreState") or
+                          row["attributes"].get("state")) == "PREPARE_FOR_SUBMISSION"]
+              if not editable and len(infos["data"]) == 1:
+                  editable = infos["data"]
+              category = None
+              privacy_locales = []
+              if len(editable) == 1:
+                  info = editable[0]
+                  category = (info.get("relationships", {}).get("primaryCategory", {}).get("data") or {}).get("id")
+                  locales = client.request("GET", f"/appInfos/{info['id']}/appInfoLocalizations")["data"]
+                  privacy_locales = [item["attributes"]["locale"] for item in locales if
+                      item["attributes"].get("privacyPolicyUrl") == "https://videojob.smarbiz.sbs/privacy"]
+              localizations = client.request("GET", version_path + "/appStoreVersionLocalizations?limit=50")["data"]
+              screenshots = {}
+              support_locales = []
+              for item in localizations:
+                  loc = item["attributes"]["locale"]
+                  if item["attributes"].get("supportUrl") == "https://videojob.smarbiz.sbs/support":
+                      support_locales.append(loc)
+                  if loc not in {"de-DE", "en-GB"}:
+                      continue
+                  sets = client.request("GET", f"/appStoreVersionLocalizations/{item['id']}/appScreenshotSets?limit=50")["data"]
+                  screenshots[loc] = {}
+                  for asset_set in sets:
+                      image_type = asset_set["attributes"]["screenshotDisplayType"]
+                      images = client.request("GET", f"/appScreenshotSets/{asset_set['id']}/appScreenshots?limit=50")["data"]
+                      screenshots[loc][image_type] = sum(
+                          (im["attributes"].get("assetDeliveryState") or {}).get("state") in {"COMPLETE", "COMPLETED"}
+                          for im in images
+                      )
+              review = None
+              try:
+                  info = client.request("GET", version_path + "/appStoreReviewDetail")["data"]
+                  if info:
+                      data = info["attributes"]
+                      review = {key: bool(data.get(key)) for key in
+                                ("demoAccountName", "demoAccountPassword", "demoAccountRequired", "contactEmail", "notes")}
+              except Exception as exc:
+                  if not str(exc).startswith("Apple API 404:"):
+                      raise
+              print("VIDEOJOB_APP_STORE_FINAL_STATE", json.dumps({
+                  "state": attrs.get("appVersionState") or attrs.get("appStoreState"),
+                  "build": build_attrs["version"], "build_state": build_attrs["processingState"],
+                  "export_declaration": build_attrs.get("usesNonExemptEncryption"), "category": category,
+                  "privacy_locales": privacy_locales, "support_locales": support_locales,
+                  "review_fields_present": review, "screenshots": screenshots,
+              }))
+
+          def google_status():
+              client = GooglePlayClient(app.google_account)
+              edit = client._open_edit(app.package_name)
+              try:
+                  root = f"/applications/{app.package_name}/edits/{edit.edit_id}"
+                  track = client._edit_request(edit, "GET", root + "/tracks/production")
+                  localizations = client._edit_request(edit, "GET", root + "/listings").get("listings", [])
+                  counts = {}
+                  for locale in sorted({"de-DE", "en-GB"} & {row["language"] for row in localizations}):
+                      counts[locale] = {}
+                      for field in ("phoneScreenshots", "icon", "featureGraphic"):
+                          images = client._edit_request(edit, "GET", f"{root}/listings/{locale}/{field}").get("images", [])
+                          counts[locale][field] = len(images)
+                  rows = track.get("releases", [])
+                  assert any("5" in row.get("versionCodes", []) for row in rows)
+                  print("VIDEOJOB_PLAY_FINAL_STATE", json.dumps({
+                      "production": [{"state": row["status"], "codes": row["versionCodes"]} for row in rows],
+                      "store_images": counts,
+                  }))
+              finally:
+                  client._safe_delete_edit(edit)
+
+          problems = []
+          for name, run in (("apple", apple_status), ("google", google_status)):
+              try:
+                  run()
+              except Exception as exc:
+                  status = re.search(r"\b(?:HTTP |Apple API )(\d{3})\b", str(exc))
+                  print("VIDEOJOB_STORE_READ_BLOCKED", name, type(exc).__name__, status[1] if status else "")
+                  problems.append(name)
+          if problems:
+              raise SystemExit("Unable to verify store status for " + ", ".join(problems))
+          PY
+          REMOTE

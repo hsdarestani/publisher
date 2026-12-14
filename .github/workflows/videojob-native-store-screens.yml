@@ -4,7 +4,9 @@ on:
     branches: [ops/videojob-internal-20261213]
     paths: [.github/workflows/videojob-native-store-screens.yml]
 permissions: {contents: read}
-concurrency: videojob-native-store-screens
+concurrency:
+  group: videojob-native-store-screens
+  cancel-in-progress: true
 jobs:
   capture:
     strategy:

@@ -1,0 +1,110 @@
+name: Submit existing VideoJob Android Build 5 production release
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build5-production-review.yml]
+permissions: {contents: read}
+concurrency: videojob-store-upload-81
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Validate and commit only the existing Build 5 draft for review
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          import re
+          from apps.integrations.base import IntegrationError
+          from apps.integrations.google_play import GooglePlayClient
+          from apps.publisher.models import MobileApp, Release
+
+          app = MobileApp.objects.get(pk=6, slug="videojob", package_name="de.aplussolution.videojob",
+                                     bundle_id="de.aplussolution.videojob", google_app_id="4973566133089573823",
+                                     repository_url="https://github.com/hsdarestani/videojob")
+          release = Release.objects.get(pk=81, app=app, build_number=5, version_name="1.0",
+                                       source_commit="a33be53fb350b98d4d40615dcafcae19e444466e")
+          release.builds.get(platform="android", status="succeeded")
+          client = GooglePlayClient(app.google_account)
+          edit = client._open_edit(app.package_name)
+          committed = False
+          try:
+              path = f"/applications/{app.package_name}/edits/{edit.edit_id}/tracks/production"
+              track = client._edit_request(edit, "GET", path)
+              rows = track.get("releases", [])
+              target, = [r for r in rows if set(r.get("versionCodes", [])) == {"5"}]
+              assert target.get("status") == "draft", "Expected original Build 5 production draft"
+              assert len(rows) == 1, "Unexpected production track entries; preserve other releases"
+              target["status"] = "completed"
+              client._edit_request(edit, "PUT", path, json_body={"track": "production", "releases": rows})
+              # Google's validator must accept every outstanding mandatory policy gate.
+              validation = client._validate_edit(edit)
+              if validation.get("manual_review_required"):
+                  print("VIDEOJOB_PLAY_MANUAL_REVIEW_REQUIRED_BY_VALIDATION")
+              result = client._commit_edit(edit)
+              committed = True
+              manual = bool(result.get("_changes_not_sent_for_review") or edit.diagnostics.get("changes_not_sent_for_review"))
+              print("VIDEOJOB_PLAY_BUILD5_COMMIT", json.dumps({"build":5,"manual_send_required":manual}))
+          except IntegrationError as exc:
+              msg = re.sub(r"https?://\S+|[\w.+-]+@[\w.-]+|[\w-]{50,}", "[redacted]", str(exc))
+              print("VIDEOJOB_PLAY_RELEASE_GATE", msg[:2000])
+              raise SystemExit("Google did not accept the production review edit") from None
+          finally:
+              if not committed:
+                  client._safe_delete_edit(edit)
+          # Read back the committed release without uploading or changing assets.
+          check = client._open_edit(app.package_name)
+          try:
+              readback = client._edit_request(check, "GET",
+                  f"/applications/{app.package_name}/edits/{check.edit_id}/tracks/production")
+              target, = [r for r in readback.get("releases", []) if set(r.get("versionCodes", [])) == {"5"}]
+              print("VIDEOJOB_PLAY_BUILD5_READBACK", json.dumps({"status": target["status"], "versionCodes":target["versionCodes"]}))
+              assert target["status"] == "completed"
+          finally:
+              client._safe_delete_edit(check)
+          PY
+          REMOTE

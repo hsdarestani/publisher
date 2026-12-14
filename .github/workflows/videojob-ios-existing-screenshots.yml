@@ -1,0 +1,155 @@
+name: VideoJob existing native iOS screenshots
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-ios-existing-screenshots.yml]
+permissions: {contents: read, actions: read}
+concurrency: videojob-ios-store-metadata
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    environment: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: videojob-native-screens-ios
+          run-id: 49248391972
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/videojob-native-screens-ios
+      - name: Upload the six verified PNGs to the existing Apple 1.0 draft
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          script="$temp/remote"
+          {
+          cat <<'REMOTE_HEAD'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          REMOTE_HEAD
+          python3 - "$RUNNER_TEMP/videojob-native-screens-ios" <<'ENCODE'
+          import base64
+          import hashlib
+          from pathlib import Path
+          import sys
+
+          expected = {
+              "01-feed-en.png": "aa13c1aff7f537af720314c41f43d9b9d22be86a5da9c223f48fa930b66ba830",
+              "01-feed.png": "47179cf9b0a7e574cb0eb1107e4f5039fc14d33d9ff8aa9d8d6464cc383f91eb",
+              "02-search-en.png": "a9b6b192263f21cb83c5a139d0c411193de421330e704a11f8d9086245c90599",
+              "02-search.png": "d551aa486a23c3b024f41c9880b5453f0daea13c00c8be13ccc9958978d5bfdc",
+              "03-profile-en.png": "14ad9c60eee9a5a489a7c90ed5942e2355f7c074989d8d0503106d98eafcb6db",
+              "03-profile.png": "d4e8187c4f480e21f360f77b107f97a7b94c17e8362cb55302b8124845e533c4",
+          }
+          directory = Path(sys.argv[1])
+          assert {file.name for file in directory.glob("*.png")} == set(expected)
+          screens = {}
+          for name, digest in expected.items():
+              data = (directory / name).read_bytes()
+              assert hashlib.sha256(data).hexdigest() == digest, name
+              screens[name] = base64.b64encode(data).decode("ascii")
+          print("screens = " + repr(screens))
+          ENCODE
+          cat <<'REMOTE_TAIL'
+          import base64
+          import json
+          import re
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from apps.integrations.apple_assets import _wait_for_screenshots
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.publisher.models import MobileApp
+
+          def upload():
+              app = MobileApp.objects.get(pk=6, slug="videojob", bundle_id="de.aplussolution.videojob",
+                                          apple_app_id="6846818536", repository_url="https://github.com/hsdarestani/videojob")
+              apple = AppleStoreClient(app.apple_account)
+              root = f"/apps/{app.apple_app_id}"
+              versions = apple.request("GET", root + "/appStoreVersions")["data"]
+              version, = [v for v in versions if v["attributes"]["versionString"] == "1.0" and
+                          v["attributes"]["platform"] == "IOS"]
+              attrs = version["attributes"]
+              assert (attrs.get("appVersionState") or attrs.get("appStoreState")) == "PREPARE_FOR_SUBMISSION"
+              locs = apple.request("GET", f"/appStoreVersions/{version['id']}/appStoreVersionLocalizations?limit=50")["data"]
+              by_locale = {item["attributes"]["locale"]: item for item in locs}
+              display = "APP_IPHONE_67"
+              uploaded = []
+              with TemporaryDirectory(prefix="videojob-store-") as directory:
+                  for locale, suffix in (("de-DE", ".png"), ("en-GB", "-en.png")):
+                      localization = by_locale[locale]
+                      loc_id = localization["id"]
+                      sets = apple.request("GET", f"/appStoreVersionLocalizations/{loc_id}/appScreenshotSets?limit=50")["data"]
+                      slot = next((item for item in sets if item["attributes"]["screenshotDisplayType"] == display), None)
+                      if slot is None:
+                          body = {"data": {"type": "appScreenshotSets", "attributes": {"screenshotDisplayType": display},
+                                           "relationships": {"appStoreVersionLocalization": {
+                                               "data": {"type": "appStoreVersionLocalizations", "id": loc_id}}}}}
+                          slot = apple.request("POST", "/appScreenshotSets", data=json.dumps(body))["data"]
+                      set_id = slot["id"]
+                      current = apple.request("GET", f"/appScreenshotSets/{set_id}/appScreenshots?limit=50")["data"]
+                      by_name = {item["attributes"]["fileName"]: item for item in current}
+                      names = [name for name in sorted(screens) if name.endswith(suffix)
+                               and name.endswith("-en.png") == (locale == "en-GB")]
+                      assert len(names) == 3 and not (set(by_name) - set(names)) and len(by_name) == len(current)
+                      for name in names:
+                          path = Path(directory) / name
+                          path.write_bytes(base64.b64decode(screens[name], validate=True))
+                          item = by_name.get(name)
+                          if item is None:
+                              item = apple.upload_screenshot(loc_id, set_id, path)
+                          else:
+                              assert item["attributes"]["sourceFileChecksum"].lower() == apple._md5(path)
+                          uploaded.append(item["id"])
+              assert len(set(uploaded)) == 6
+              _wait_for_screenshots(apple, uploaded, timeout=240)
+              print("VIDEOJOB_IOS_SCREENSHOTS_VERIFIED de-DE=3 en-GB=3 1320x2868")
+
+          try:
+              upload()
+          except Exception as exc:
+              code = re.search(r"Apple API (\d{3}):", str(exc))
+              raise SystemExit("VideoJob screenshot upload stopped: " + type(exc).__name__ +
+                               (" HTTP " + code[1] if code else "")) from None
+          PY
+          REMOTE_TAIL
+          } > "$script"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' < "$script"

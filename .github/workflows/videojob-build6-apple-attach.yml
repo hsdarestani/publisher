@@ -4,7 +4,9 @@ on:
     branches: [ops/videojob-internal-20261213]
     paths: [.github/workflows/videojob-build6-apple-attach.yml]
 permissions: {contents: read}
-concurrency: videojob-ios-build-6-attachment
+concurrency:
+  group: videojob-ios-build-6-attachment
+  cancel-in-progress: true
 jobs:
   prepare:
     runs-on: ubuntu-24.04
@@ -87,7 +89,9 @@ jobs:
               item = matches[0]
               build = release.builds.get(platform="ios", status="succeeded")
               release.jobs.get(pk=1636, build=build, type="build_ios", status="succeeded")
-              assert build.external_build_id == item["id"] and build.commit_sha == release.source_commit
+              assert build.external_build_id == item["id"]
+              assert (build.metadata or {}).get("commit") == release.source_commit
+              assert not build.commit_sha or build.commit_sha == release.source_commit
 
               # Build 5's encryption inspection applies to the unchanged dependency set.
               # Build 6 changes Expo record serialization and embeds the existing declaration.

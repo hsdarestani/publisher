@@ -196,6 +196,18 @@ jobs:
                               "fullDescription": native.full_description,
                           })
                           changed = True
+                      for kind, field, size in (("icon", "icon", (512, 512)), ("feature_graphic", "featureGraphic", (1024, 500))):
+                          field_path = f"{listing_root}/{locale}/{field}"
+                          if not client._edit_request(edit, "GET", field_path).get("images", []):
+                              art = AppAsset.objects.get(app=app, platform="android", locale=locale, kind=kind)
+                              with art.file.open("rb") as stream:
+                                  data = stream.read()
+                              assert 0 < len(data) <= 8_000_000 and hashlib.sha256(data).hexdigest() == art.checksum
+                              with Image.open(io.BytesIO(data)) as image:
+                                  assert image.format == "PNG" and image.size == size
+                                  image.verify()
+                              client._upload_request(edit, field_path, data, "image/png")
+                              changed = True
                       path = listing_path(edit, locale)
                       current = client._edit_request(edit, "GET", path).get("images", [])
                       existing = {row["sha256"].lower() for row in current}
@@ -220,7 +232,10 @@ jobs:
                   for locale, files in grouped.items():
                       current = client._edit_request(edit, "GET", listing_path(edit, locale)).get("images", [])
                       assert {asset.checksum for asset, _ in files} <= {row["sha256"].lower() for row in current}
-                      result[locale] = len(files)
+                      for field in ("icon", "featureGraphic"):
+                          field_path = f"/applications/{app.package_name}/edits/{edit.edit_id}/listings/{locale}/{field}"
+                          assert client._edit_request(edit, "GET", field_path).get("images", []), field
+                      result[locale] = {"screenshots": len(files), "icon": True, "feature_graphic": True}
                   return result
               finally:
                   client._safe_delete_edit(edit)

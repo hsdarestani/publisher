@@ -23,7 +23,7 @@ jobs:
       APP_VARIANT: sandbox
       APP_IDENTIFIER: dev.videojob.sandbox
       APP_VERSION_NAME: '1.0'
-      APP_BUILD_NUMBER: '5'
+      APP_BUILD_NUMBER: '6'
       EXPO_PUBLIC_API_URL: https://videojob.smarbiz.sbs/api/
       EXPO_PUBLIC_SANDBOX: '1'
       MAESTRO_CLI_NO_ANALYTICS: '1'
@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hsdarestani/videojob
-          ref: a33be53fb350b98d4d40615dcafcae19e444466e
+          ref: 1920ed996448814cb716ec3d5929a1a5464672a0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -60,7 +60,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 'a33be53fb350b98d4d40615dcafcae19e444466e'
+          test "$(git rev-parse HEAD)" = '1920ed996448814cb716ec3d5929a1a5464672a0'
           cd mobile
           npm ci --no-fund --no-audit
           node_modules/.bin/expo prebuild --platform "$VIDEOJOB_PLATFORM" --no-install
@@ -70,90 +70,72 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           device=$1
-          platform=$2
           out="$GITHUB_WORKSPACE/native-captures"
-          args=(--device "$device")
-          take() {
-            if [[ "$platform" == ios ]]; then
-              xcrun simctl io "$device" screenshot "$1"
-            else
-              adb -s "$device" exec-out screencap -p >"$1"
-            fi
-            test -s "$1"
-          }
-          on_failure() {
-            status=$?
-            if [[ "$status" != 0 ]]; then
-              take "$GITHUB_WORKSPACE/native-diagnostics/state.png" || true
-              maestro "${args[@]}" hierarchy >"$GITHUB_WORKSPACE/native-diagnostics/hierarchy.txt" 2>/dev/null || true
-            fi
-          }
-          trap on_failure EXIT
-          flow() {
-            name=$1
-            { printf 'appId: dev.videojob.sandbox\n---\n'; cat; } >"$RUNNER_TEMP/$name.yml"
-            maestro "${args[@]}" test --test-output-dir "$GITHUB_WORKSPACE/native-diagnostics" "$RUNNER_TEMP/$name.yml"
-            take "$out/$name.png"
-          }
-          flow 01-feed <<'FLOW'
+          diagnostics="$GITHUB_WORKSPACE/native-diagnostics"
+          trap 'xcrun simctl io "$device" screenshot "$diagnostics/failed-state.png" || true' ERR
+          cd "$diagnostics"
+          cat > videojob.yml <<'FLOW'
+          appId: dev.videojob.sandbox
+          ---
           - extendedWaitUntil:
               visible: "Als Bewerber starten"
               timeout: 50000
-          - waitForAnimationToEnd
           - tapOn:
               text: "Als Bewerber starten"
               enabled: true
-              retryTapIfNoChange: true
-          - extendedWaitUntil:
-              visible: "Jobs"
-              timeout: 35000
           - extendedWaitUntil:
               visible: "Bewerben"
-              timeout: 30000
+              timeout: 45000
           - waitForAnimationToEnd
-          FLOW
-          flow 02-search <<'FLOW'
+          - takeScreenshot: 01-feed
           - tapOn: "Suche"
           - extendedWaitUntil:
               visible: "Jobtitel"
               timeout: 15000
-          - waitForAnimationToEnd
-          FLOW
-          flow 03-profile <<'FLOW'
+          - takeScreenshot: 02-search
+          - tapOn: "Jobs"
+          - extendedWaitUntil:
+              visible: "Bewerben"
+              timeout: 30000
           - tapOn: "Profil"
           - extendedWaitUntil:
               visible: "Beruf"
               timeout: 15000
-          - waitForAnimationToEnd
-          FLOW
-          flow 03-profile-en <<'FLOW'
+          - takeScreenshot: 03-profile
           - tapOn: "EN"
           - extendedWaitUntil:
               visible: "Profession"
               timeout: 15000
-          - waitForAnimationToEnd
-          FLOW
-          flow 02-search-en <<'FLOW'
+          - takeScreenshot: 03-profile-en
           - tapOn: "Search"
           - extendedWaitUntil:
               visible: "Job title"
               timeout: 15000
-          - waitForAnimationToEnd
-          FLOW
-          flow 01-feed-en <<'FLOW'
+          - takeScreenshot: 02-search-en
           - tapOn: "Jobs"
           - extendedWaitUntil:
               visible: "Apply"
               timeout: 40000
           - waitForAnimationToEnd
+          - takeScreenshot: 01-feed-en
+          - tapOn: "Search"
+          - extendedWaitUntil:
+              visible: "Job title"
+              timeout: 15000
           FLOW
+          maestro --device "$device" test --test-output-dir "$diagnostics/artifacts" videojob.yml
+          for name in 01-feed 02-search 03-profile 01-feed-en 02-search-en 03-profile-en; do
+            file="$(find "$diagnostics" -type f -name "$name.png" -print -quit)"
+            test -n "$file"
+            cp "$file" "$out/$name.png"
+          done
           CAPTURE
       - name: Restore requested simulator build from the matching revision
         uses: actions/cache/restore@v4
         id: native-cache
         with:
           path: ${{ runner.temp }}/videojob-native-capture
-          key: videojob-store-capture-v3-${{ matrix.platform }}-a33be53fb350b98d4d40615dcafcae19e444466e
+          key: videojob-store-capture-v3-${{ matrix.platform }}-1920ed996448814cb716ec3d5929a1a5464672a0
       - name: Build the iPhone simulator app
         if: matrix.platform == 'ios'
         shell: bash
@@ -193,7 +175,7 @@ jobs:
             exit 1
           fi
           cd "$GITHUB_WORKSPACE"
-          bash capture-native.sh "$device" ios
+          bash capture-native.sh "$device"
       - name: Verify the native screenshot sizes and RGB encoding
         if: always()
         shell: bash

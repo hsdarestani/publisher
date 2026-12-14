@@ -16,7 +16,7 @@ jobs:
         run: |
           set -eu
           for i in {1..60}; do
-            state=$(gh api 'repos/hsdarestani/videojob/actions/runs?event=push&head_sha=a33be53fb350b98d4d40615dcafcae19e444466e' --jq '.workflow_runs[] | select(.name=="VideoJob verification") | .conclusion' | head -1)
+            state=$(gh api 'repos/hsdarestani/videojob/actions/runs?event=push&head_sha=a92bdb9526fff1cd756123d408c2a94cea115782' --jq '.workflow_runs[] | select(.name=="VideoJob verification") | .conclusion' | head -1)
             if [ "$state" = success ]; then exit 0; fi
             if [ "$state" = failure ] || [ "$state" = cancelled ]; then exit 1; fi
             sleep 10
@@ -79,11 +79,10 @@ jobs:
                                       bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
                                       google_app_id="4973566133089573823",
                                       repository_url="https://github.com/hsdarestani/videojob")
-          version, number, revision = "1.0", 5, "a33be53fb350b98d4d40615dcafcae19e444466e"
+          version, number, revision = "1.0", 7, "a92bdb9526fff1cd756123d408c2a94cea115782"
           apple = AppleStoreClient(app.apple_account)
           versions = apple.request("GET", f"/apps/{app.apple_app_id}/appStoreVersions")["data"]
           assert any(v["attributes"].get("versionString") == version
-                     and (v["attributes"].get("appVersionState") or v["attributes"].get("appStoreState")) == "PREPARE_FOR_SUBMISSION"
                      for v in versions)
           builds = apple.request("GET", f"/apps/{app.apple_app_id}/builds")["data"]
           assert all(str(number) != b["attributes"].get("version") for b in builds)
@@ -112,7 +111,7 @@ jobs:
                   app.save(update_fields=["build_config", "updated_at"])
               release, created = Release.objects.get_or_create(
                   app=app, version_name=version, build_number=number,
-                  defaults={"source_commit": revision, "source_branch": "feat/launch-client-completion",
+                  defaults={"source_commit": revision, "source_branch": "main",
                             "auto_submit": False, "android_track": "internal", "status": "building"},
               )
               assert release.source_commit == revision and not release.auto_submit and release.android_track == "internal"

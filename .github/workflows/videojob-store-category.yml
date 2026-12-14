@@ -1,0 +1,87 @@
+name: VideoJob App Store category
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-store-category.yml]
+permissions: {contents: read}
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Set the Business listing category on VideoJob’s editable app draft
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.publisher.models import MobileApp
+
+          app = MobileApp.objects.get(pk=6, slug="videojob", bundle_id="de.aplussolution.videojob",
+                                     apple_app_id="6846818536", repository_url="https://github.com/hsdarestani/videojob")
+          client = AppleStoreClient(app.apple_account)
+          infos = client.request("GET", f"/apps/{app.apple_app_id}/appInfos", params={"include": "primaryCategory"})["data"]
+          editable = [row for row in infos if (row["attributes"].get("appStoreState") or
+                                              row["attributes"].get("state")) == "PREPARE_FOR_SUBMISSION"]
+          assert len(editable) == 1
+          info = editable[0]
+          ident = info["id"]
+          category = (info.get("relationships", {}).get("primaryCategory", {}).get("data") or {}).get("id")
+          if category is None:
+              business = client.request("GET", "/appCategories/BUSINESS")["data"]
+              assert business["type"] == "appCategories" and business["id"] == "BUSINESS"
+              result = client.request("PATCH", f"/appInfos/{ident}", data=json.dumps({
+                  "data": {"type": "appInfos", "id": ident, "relationships": {
+                      "primaryCategory": {"data": {"type": "appCategories", "id": "BUSINESS"}},
+                  }},
+              }))["data"]
+              category = result.get("relationships", {}).get("primaryCategory", {}).get("data", {}).get("id")
+              if category is None:
+                  category = client.request("GET", f"/appInfos/{ident}/primaryCategory")["data"]["id"]
+              assert category == "BUSINESS"
+          print("VIDEOJOB_APP_STORE_CATEGORY", category)
+          PY
+          REMOTE

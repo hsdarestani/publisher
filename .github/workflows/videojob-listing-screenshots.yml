@@ -183,17 +183,30 @@ jobs:
               try:
                   releases = client._edit_request(edit, "GET", f"/applications/{app.package_name}/edits/{edit.edit_id}/tracks/production")["releases"]
                   assert len(releases) == 1 and releases[0]["status"] == "draft" and releases[0]["versionCodes"] == [version_code]
+                  listing_root = f"/applications/{app.package_name}/edits/{edit.edit_id}/listings"
+                  locales = {row["language"] for row in client._edit_request(edit, "GET", listing_root).get("listings", [])}
+                  print("VIDEOJOB_PLAY_LISTING_LOCALES", len(locales), flush=True)
                   changed = False
                   for locale, files in grouped.items():
+                      print("VIDEOJOB_PLAY_LISTING", locale, "read", flush=True)
+                      if locale not in locales:
+                          native = app.localizations.get(locale=locale)
+                          client._edit_request(edit, "PUT", f"{listing_root}/{locale}", json_body={
+                              "title": native.title, "shortDescription": native.short_description or native.subtitle,
+                              "fullDescription": native.full_description,
+                          })
+                          changed = True
                       path = listing_path(edit, locale)
                       current = client._edit_request(edit, "GET", path).get("images", [])
                       existing = {row["sha256"].lower() for row in current}
                       missing = [(asset, data) for asset, data in files if asset.checksum not in existing]
                       assert len(current) + len(missing) <= 8
+                      print("VIDEOJOB_PLAY_LISTING", locale, "upload", len(missing), flush=True)
                       for asset, data in missing:
                           client._upload_request(edit, path, data, "image/png")
                           changed = True
                   if changed:
+                      print("VIDEOJOB_PLAY_LISTING validate", flush=True)
                       client._validate_edit(edit)
                       client._commit_edit(edit)
                       committed = True

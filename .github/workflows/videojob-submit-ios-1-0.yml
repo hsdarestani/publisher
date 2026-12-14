@@ -83,7 +83,8 @@ jobs:
                   assert client.request("GET", f"/builds/{attached}")["data"]["attributes"]["version"] == "6"
                   print("VIDEOJOB_APPLE_REVIEW_STATE", state, "build=6")
                   return
-              assert state == "PREPARE_FOR_SUBMISSION"
+              print("VIDEOJOB_APPLE_DRAFT_STATE", state)
+              assert state in {"PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW"}
               for _ in range(60):
                   build = release.builds.get(platform="ios", status="succeeded")
                   attached = client.request("GET", path + "/relationships/build").get("data") or {}
@@ -125,9 +126,11 @@ jobs:
                                                         "contactEmail", "contactFirstName", "contactLastName", "contactPhone"))
               current = client.request("GET", path)["data"]["attributes"]
               # Review can run while live enrollment is closed. Public release follows verified sender delivery.
+              print("VIDEOJOB_APPLE_RELEASE_TYPE", current.get("releaseType"))
               if current.get("releaseType") != "MANUAL":
                   body = {"data": {"type": "appStoreVersions", "id": version_id, "attributes": {"releaseType": "MANUAL"}}}
                   assert client.request("PATCH", path, data=json.dumps(body))["data"]["attributes"]["releaseType"] == "MANUAL"
+              print("VIDEOJOB_APPLE_METADATA_VERIFIED", "manual_release=true")
               result = client.submit_version(app.apple_app_id, version_id)
               latest = client.request("GET", path)["data"]["attributes"]
               state = latest.get("appVersionState") or latest.get("appStoreState")
@@ -145,15 +148,16 @@ jobs:
           except Exception as exc:
               match = re.match(r"Apple API (\d{3}): (.*)", str(exc), re.S)
               if match:
-                  try:
-                      for issue in json.loads(match[2])["errors"]:
-                          code = issue.get("code", "")
-                          title = re.sub(r"https?://\S+|\S+@\S+|[\w-]{25,}", "[redacted]", issue.get("title", ""))
-                          detail = re.sub(r"https?://\S+|\S+@\S+|[\w-]{25,}", "[redacted]", issue.get("detail", ""))
-                          if re.fullmatch(r"[A-Z0-9._]+", code):
-                              print("VIDEOJOB_APPLE_REVIEW_GATE", code, title[:140], detail[:200])
-                  except (ValueError, KeyError, TypeError):
-                      pass
+                  # The integration caps error bodies at 6000 characters. Decode
+                  # individual closed strings even when the JSON object is truncated.
+                  found = re.findall(r'"(code|title|detail)"\s*:\s*("(?:\\.|[^"\\])*")', match[2])
+                  for field, literal in found[:35]:
+                      value = json.loads(literal)
+                      if field != "code":
+                          value = re.sub(r"https?://\S+|\S+@\S+|[\w-]{25,}", "[redacted]", value)
+                      print("VIDEOJOB_APPLE_REVIEW_GATE", field, value.replace("\n", " ")[:220])
+                  if not found:
+                      print("VIDEOJOB_APPLE_REVIEW_GATE no structured field in provider response")
               raise SystemExit("VideoJob Apple review submission stopped: " + type(exc).__name__ +
                                (" HTTP " + match[1] if match else "")) from None
           PY

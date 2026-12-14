@@ -63,10 +63,12 @@ jobs:
           import re
           import struct
           import zipfile
-          from apps.publisher.models import Build
+          from apps.publisher.models import Release
 
-          build = Build.objects.get(pk=1630, platform="ios", status="succeeded", release_id=81,
-                                    release__app_id=6, commit_sha="a33be53fb350b98d4d40615dcafcae19e444466e")
+          release = Release.objects.get(pk=81, app_id=6, version_name="1.0", build_number=5,
+                                        source_commit="a33be53fb350b98d4d40615dcafcae19e444466e")
+          build = release.builds.get(platform="ios", status="succeeded")
+          release.jobs.get(pk=1630, build=build, type="build_ios", status="succeeded")
           with build.artifact.open("rb") as stream:
               assert hashlib.file_digest(stream, "sha256").hexdigest() == build.artifact_checksum
               stream.seek(0)

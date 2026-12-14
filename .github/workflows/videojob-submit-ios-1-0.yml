@@ -60,6 +60,7 @@ jobs:
           import json
           import re
           import time
+          from apps.integrations.apple_compliance import read_age_rating_declaration, set_age_rating_declaration, set_content_rights
           from apps.integrations.apple_store import AppleStoreClient
           from apps.publisher.models import Release, Submission
 
@@ -126,6 +127,57 @@ jobs:
                                                         "contactEmail", "contactFirstName", "contactLastName", "contactPhone"))
               current = client.request("GET", path)["data"]["attributes"]
               # Review can run while live enrollment is closed. Public release follows verified sender delivery.
+              # The approved imprint names the operator. App-supplied content is
+              # employment-related. Disclose the employer video feed with likes and
+              # shares, third-party uploads and private chat separately from built-in content.
+              copyright_value = "2026 A+ Solution GmbH"
+              current = client.request("GET", path)["data"]["attributes"]
+              if not current.get("copyright"):
+                  body = {"data": {"type": "appStoreVersions", "id": version_id,
+                                   "attributes": {"copyright": copyright_value}}}
+                  assert client.request("PATCH", path, data=json.dumps(body))["data"]["attributes"]["copyright"] == copyright_value
+              rights = client.request("GET", app_path)["data"]["attributes"].get("contentRightsDeclaration")
+              if not rights:
+                  updated = set_content_rights(client, app.apple_app_id, "USES_THIRD_PARTY_CONTENT")
+                  assert updated["attributes"]["contentRightsDeclaration"] == "USES_THIRD_PARTY_CONTENT"
+
+              rating = read_age_rating_declaration(client, info["id"])
+              answers = {
+                  "parentalControls": False,
+                  "ageAssurance": False,  # Enrollment self-declaration, without age verification.
+                  "unrestrictedWebAccess": False,
+                  "userGeneratedContent": True,
+                  "socialMedia": True,
+                  "socialMediaAgeRestricted": False,  # Does not use Apple's Declared Age Range API.
+                  "messagingAndChat": True,
+                  "sharedLocation": False,  # Profiles and jobs can show a city. No live location sharing.
+                  "advertising": False,
+                  "datingAndRelationships": False,
+                  "healthOrWellnessTopics": False,
+                  "medicalOrTreatmentInformation": "NONE",
+                  "profanityOrCrudeHumor": "NONE",
+                  "horrorOrFearThemes": "NONE",
+                  "matureOrSuggestiveThemes": "NONE",
+                  "alcoholTobaccoOrDrugUseOrReferences": "NONE",
+                  "sexualContentOrNudity": "NONE",
+                  "sexualContentGraphicAndNudity": "NONE",
+                  "violenceCartoonOrFantasy": "NONE",
+                  "violenceRealistic": "NONE",
+                  "violenceRealisticProlongedGraphicOrSadistic": "NONE",
+                  "gunsOrOtherWeapons": "NONE",
+                  "gamblingSimulated": "NONE",
+                  "contests": "NONE",
+                  "gambling": False,
+                  "lootBox": False,
+                  "ageRatingOverrideV2": "SIXTEEN_PLUS",  # Minimum applicant age in approved terms.
+              }
+              attrs = rating.get("attributes") or {}
+              changes = {key: value for key, value in answers.items() if attrs.get(key) != value}
+              if changes:
+                  set_age_rating_declaration(client, rating["id"], changes)
+              verified = read_age_rating_declaration(client, info["id"])["attributes"]
+              assert all(verified.get(key) == value for key, value in answers.items())
+              print("VIDEOJOB_APPLE_AGE_RATING_VERIFIED", "minimum=16", "chat=true", "UGC=true", "advertising=false")
               print("VIDEOJOB_APPLE_RELEASE_TYPE", current.get("releaseType"))
               if current.get("releaseType") != "MANUAL":
                   body = {"data": {"type": "appStoreVersions", "id": version_id, "attributes": {"releaseType": "MANUAL"}}}

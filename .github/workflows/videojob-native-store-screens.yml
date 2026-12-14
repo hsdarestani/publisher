@@ -15,8 +15,6 @@ jobs:
         include:
           - platform: ios
             os: macos-15
-          - platform: android
-            os: ubuntu-24.04
     runs-on: ${{ matrix.os }}
     timeout-minutes: 42
     env:
@@ -153,17 +151,18 @@ jobs:
           FLOW
           CAPTURE
       - name: Restore requested simulator build from the matching revision
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         id: native-cache
         with:
           path: ${{ runner.temp }}/videojob-native-capture
           key: videojob-store-capture-v2-${{ matrix.platform }}-a33be53fb350b98d4d40615dcafcae19e444466e
-      - name: Build and capture the iPhone app
+      - name: Build the iPhone simulator app
         if: matrix.platform == 'ios'
         shell: bash
         run: |
           set -euo pipefail
           device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for rows in json.load(sys.stdin)["devices"].values() for d in rows if d["name"] in ("iPhone 17 Pro Max", "iPhone 16 Pro Max") and d.get("isAvailable")))')
+          echo "VIDEOJOB_SIMULATOR=$device" >>"$GITHUB_ENV"
           xcrun simctl boot "$device"
           mkdir -p "$RUNNER_TEMP/videojob-native-capture"
           if ! test -s "$RUNNER_TEMP/videojob-native-capture/VideoJob.app.zip"; then
@@ -172,39 +171,40 @@ jobs:
             xcodebuild -workspace VideoJob.xcworkspace -scheme VideoJob -configuration Release -sdk iphonesimulator -destination "id=$device" -derivedDataPath "$RUNNER_TEMP/ios-build" -jobs 3 CODE_SIGNING_ALLOWED=NO >"$RUNNER_TEMP/videojob-xcode.log" 2>&1 || { tail -100 "$RUNNER_TEMP/videojob-xcode.log"; exit 1; }
             ditto -c -k --keepParent "$RUNNER_TEMP/ios-build/Build/Products/Release-iphonesimulator/VideoJob.app" "$RUNNER_TEMP/videojob-native-capture/VideoJob.app.zip"
           fi
+      - name: Cache the simulator build before the capture starts
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/videojob-native-capture
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
+      - name: Sign for the simulator Keychain and capture the iPhone app
+        shell: bash
+        run: |
+          set -euo pipefail
+          device=$VIDEOJOB_SIMULATOR
           ditto -x -k "$RUNNER_TEMP/videojob-native-capture/VideoJob.app.zip" "$RUNNER_TEMP/install"
+          app="$RUNNER_TEMP/install/VideoJob.app"
+          python3 - "$RUNNER_TEMP/videojob-sim-entitlements.plist" <<'PY'
+          import plistlib
+          import sys
+
+          # These identifiers are confined to the simulator bundle. Store builds
+          # continue to use their existing distribution signature and profile.
+          identifier = "VIDEOJOB01.dev.videojob.sandbox"
+          with open(sys.argv[1], "wb") as stream:
+              plistlib.dump({"application-identifier": identifier, "keychain-access-groups": [identifier],
+                             "com.apple.developer.team-identifier": "VIDEOJOB01"}, stream)
+          PY
+          for framework in "$app"/Frameworks/*.framework; do
+            if [ -d "$framework" ]; then codesign --force --sign - "$framework"; fi
+          done
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/videojob-sim-entitlements.plist" "$app"
+          codesign --verify --strict "$app"
           xcrun simctl bootstatus "$device" -b
           xcrun simctl status_bar "$device" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState discharging --batteryLevel 100 || true
-          xcrun simctl install "$device" "$RUNNER_TEMP/install/VideoJob.app"
+          xcrun simctl install "$device" "$app"
           cd "$GITHUB_WORKSPACE"
           bash capture-native.sh "$device" ios
-      - name: Build the Android emulator app
-        if: matrix.platform == 'android' && steps.native-cache.outputs.cache-hit != 'true'
-        working-directory: mobile/android
-        run: |
-          bash ./gradlew --no-daemon --max-workers=2 -PreactNativeArchitectures=x86_64 :app:assembleRelease
-          mkdir -p "$RUNNER_TEMP/videojob-native-capture"
-          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/videojob-native-capture/VideoJob.apk"
-      - name: Enable the Android emulator accelerator
-        if: matrix.platform == 'android'
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: Capture the Android app
-        if: matrix.platform == 'android'
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
-          disable-animations: true
-          script: |
-            adb shell wm size 1080x2400
-            adb shell wm density 420
-            adb install "$RUNNER_TEMP/videojob-native-capture/VideoJob.apk"
-            bash capture-native.sh "$(adb get-serialno)" android
       - name: Verify the native screenshot sizes and RGB encoding
         if: always()
         shell: bash

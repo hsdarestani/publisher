@@ -1,4 +1,5 @@
 name: VideoJob submit iOS 1.0 for App Store review
+# Owner completed the App Privacy questionnaire; retry the exact existing Build 6 submission.
 on:
   push:
     branches: [ops/videojob-internal-20261213]

@@ -25,7 +25,7 @@ jobs:
       APP_VARIANT: sandbox
       APP_IDENTIFIER: dev.videojob.sandbox
       APP_VERSION_NAME: '1.0'
-      APP_BUILD_NUMBER: '4'
+      APP_BUILD_NUMBER: '5'
       EXPO_PUBLIC_API_URL: https://videojob.smarbiz.sbs/api/
       EXPO_PUBLIC_SANDBOX: '1'
       MAESTRO_CLI_NO_ANALYTICS: '1'
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hsdarestani/videojob
-          ref: 73fae38ef76464f897ae88f8d7e8d61e1d03a42f
+          ref: a33be53fb350b98d4d40615dcafcae19e444466e
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -62,56 +62,102 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = '73fae38ef76464f897ae88f8d7e8d61e1d03a42f'
+          test "$(git rev-parse HEAD)" = 'a33be53fb350b98d4d40615dcafcae19e444466e'
           cd mobile
           npm ci --no-fund --no-audit
           node_modules/.bin/expo prebuild --platform "$VIDEOJOB_PLATFORM" --no-install
-          mkdir -p "$GITHUB_WORKSPACE/native-captures"
-          cat >"$GITHUB_WORKSPACE/capture.yml" <<'FLOW'
-          appId: dev.videojob.sandbox
-          ---
+          mkdir -p "$GITHUB_WORKSPACE/native-captures" "$GITHUB_WORKSPACE/native-diagnostics"
+          cd "$GITHUB_WORKSPACE"
+          cat > capture-native.sh <<'CAPTURE'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          device=$1
+          platform=$2
+          out="$GITHUB_WORKSPACE/native-captures"
+          args=(--device "$device")
+          take() {
+            if [[ "$platform" == ios ]]; then
+              xcrun simctl io "$device" screenshot "$1"
+            else
+              adb -s "$device" exec-out screencap -p >"$1"
+            fi
+            test -s "$1"
+          }
+          on_failure() {
+            status=$?
+            if [[ "$status" != 0 ]]; then
+              take "$GITHUB_WORKSPACE/native-diagnostics/state.png" || true
+              maestro "${args[@]}" hierarchy >"$GITHUB_WORKSPACE/native-diagnostics/hierarchy.txt" 2>/dev/null || true
+            fi
+          }
+          trap on_failure EXIT
+          flow() {
+            name=$1
+            { printf 'appId: dev.videojob.sandbox\n---\n'; cat; } >"$RUNNER_TEMP/$name.yml"
+            maestro "${args[@]}" test --test-output-dir "$GITHUB_WORKSPACE/native-diagnostics" "$RUNNER_TEMP/$name.yml"
+            take "$out/$name.png"
+          }
+          flow 01-feed <<'FLOW'
           - launchApp:
               clearState: true
           - extendedWaitUntil:
               visible: "Als Bewerber starten"
               timeout: 50000
-          - tapOn: "Als Bewerber starten"
+          - waitForAnimationToEnd
+          - tapOn:
+              text: "Als Bewerber starten"
+              enabled: true
+              retryTapIfNoChange: true
+          - extendedWaitUntil:
+              visible: "Jobs"
+              timeout: 35000
           - extendedWaitUntil:
               visible: "Bewerben"
-              timeout: 60000
+              timeout: 30000
           - waitForAnimationToEnd
-          - takeScreenshot: native-captures/01-feed
+          FLOW
+          flow 02-search <<'FLOW'
           - tapOn: "Suche"
           - extendedWaitUntil:
               visible: "Jobtitel"
-              timeout: 12000
+              timeout: 15000
           - waitForAnimationToEnd
-          - takeScreenshot: native-captures/02-search
+          FLOW
+          flow 03-profile <<'FLOW'
           - tapOn: "Profil"
           - extendedWaitUntil:
               visible: "Beruf"
-              timeout: 12000
+              timeout: 15000
           - waitForAnimationToEnd
-          - takeScreenshot: native-captures/03-profile
+          FLOW
+          flow 03-profile-en <<'FLOW'
           - tapOn: "EN"
           - extendedWaitUntil:
               visible: "Profession"
-              timeout: 12000
+              timeout: 15000
           - waitForAnimationToEnd
-          - takeScreenshot: native-captures/03-profile-en
+          FLOW
+          flow 02-search-en <<'FLOW'
           - tapOn: "Search"
           - extendedWaitUntil:
               visible: "Job title"
-              timeout: 12000
+              timeout: 15000
           - waitForAnimationToEnd
-          - takeScreenshot: native-captures/02-search-en
+          FLOW
+          flow 01-feed-en <<'FLOW'
           - tapOn: "Jobs"
           - extendedWaitUntil:
               visible: "Apply"
-              timeout: 35000
+              timeout: 40000
           - waitForAnimationToEnd
-          - takeScreenshot: native-captures/01-feed-en
           FLOW
+          CAPTURE
+      - name: Restore requested simulator build from the matching revision
+        uses: actions/cache@v4
+        id: native-cache
+        with:
+          path: ${{ runner.temp }}/videojob-native-capture
+          key: videojob-store-capture-v2-${{ matrix.platform }}-a33be53fb350b98d4d40615dcafcae19e444466e
       - name: Build and capture the iPhone app
         if: matrix.platform == 'ios'
         shell: bash
@@ -119,18 +165,26 @@ jobs:
           set -euo pipefail
           device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for rows in json.load(sys.stdin)["devices"].values() for d in rows if d["name"] in ("iPhone 17 Pro Max", "iPhone 16 Pro Max") and d.get("isAvailable")))')
           xcrun simctl boot "$device"
-          cd mobile/ios
-          pod install
-          xcodebuild -workspace VideoJob.xcworkspace -scheme VideoJob -configuration Release -sdk iphonesimulator -destination "id=$device" -derivedDataPath "$RUNNER_TEMP/ios-build" -jobs 3 CODE_SIGNING_ALLOWED=NO >"$RUNNER_TEMP/videojob-xcode.log" 2>&1 || { tail -100 "$RUNNER_TEMP/videojob-xcode.log"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/videojob-native-capture"
+          if ! test -s "$RUNNER_TEMP/videojob-native-capture/VideoJob.app.zip"; then
+            cd mobile/ios
+            pod install
+            xcodebuild -workspace VideoJob.xcworkspace -scheme VideoJob -configuration Release -sdk iphonesimulator -destination "id=$device" -derivedDataPath "$RUNNER_TEMP/ios-build" -jobs 3 CODE_SIGNING_ALLOWED=NO >"$RUNNER_TEMP/videojob-xcode.log" 2>&1 || { tail -100 "$RUNNER_TEMP/videojob-xcode.log"; exit 1; }
+            ditto -c -k --keepParent "$RUNNER_TEMP/ios-build/Build/Products/Release-iphonesimulator/VideoJob.app" "$RUNNER_TEMP/videojob-native-capture/VideoJob.app.zip"
+          fi
+          ditto -x -k "$RUNNER_TEMP/videojob-native-capture/VideoJob.app.zip" "$RUNNER_TEMP/install"
           xcrun simctl bootstatus "$device" -b
           xcrun simctl status_bar "$device" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState discharging --batteryLevel 100 || true
-          xcrun simctl install "$device" "$RUNNER_TEMP/ios-build/Build/Products/Release-iphonesimulator/VideoJob.app"
+          xcrun simctl install "$device" "$RUNNER_TEMP/install/VideoJob.app"
           cd "$GITHUB_WORKSPACE"
-          maestro --device "$device" test --test-output-dir "$GITHUB_WORKSPACE" capture.yml
+          bash capture-native.sh "$device" ios
       - name: Build the Android emulator app
-        if: matrix.platform == 'android'
+        if: matrix.platform == 'android' && steps.native-cache.outputs.cache-hit != 'true'
         working-directory: mobile/android
-        run: bash ./gradlew --no-daemon --max-workers=2 -PreactNativeArchitectures=x86_64 :app:assembleRelease
+        run: |
+          bash ./gradlew --no-daemon --max-workers=2 -PreactNativeArchitectures=x86_64 :app:assembleRelease
+          mkdir -p "$RUNNER_TEMP/videojob-native-capture"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/videojob-native-capture/VideoJob.apk"
       - name: Enable the Android emulator accelerator
         if: matrix.platform == 'android'
         run: |
@@ -149,8 +203,8 @@ jobs:
           script: |
             adb shell wm size 1080x2400
             adb shell wm density 420
-            adb install mobile/android/app/build/outputs/apk/release/app-release.apk
-            maestro test --test-output-dir "$GITHUB_WORKSPACE" capture.yml
+            adb install "$RUNNER_TEMP/videojob-native-capture/VideoJob.apk"
+            bash capture-native.sh "$(adb get-serialno)" android
       - name: Verify the native screenshot sizes and RGB encoding
         if: always()
         shell: bash
@@ -183,3 +237,10 @@ jobs:
           path: native-captures/*.png
           retention-days: 14
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: videojob-native-diagnostics-${{ matrix.platform }}
+          path: native-diagnostics/
+          retention-days: 3
+          if-no-files-found: ignore

@@ -77,7 +77,9 @@ jobs:
           assert candidate.status == "succeeded", "Build 6 must have a successful signed artifact"
           build = release.builds.get(pk=candidate.build_id, platform="ios", status="succeeded")
           assert build.artifact and build.artifact.name.endswith(".ipa") and build.artifact_size > 0
-          assert build.commit_sha == release.source_commit and len(build.artifact_checksum) == 64
+          assert (build.metadata or {}).get("commit") == release.source_commit, "Agent checkout differs from the release"
+          assert not build.commit_sha or build.commit_sha == release.source_commit, "Conflicting build checkout"
+          assert len(build.artifact_checksum) == 64, "Missing signed IPA checksum"
 
           client = AppleStoreClient(app.apple_account)
           with transaction.atomic():

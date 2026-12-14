@@ -2,11 +2,6 @@ name: A+ Cloud Mac
 
 on:
   workflow_dispatch:
-    inputs:
-      app_slug:
-        description: Limit the runner to this Publisher app slug
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -73,13 +68,12 @@ jobs:
           PYTHONUNBUFFERED: '1'
           PUBLISHER_URL: https://publisher.smarbiz.sbs
           PUBLISHER_MAX_JOBS: '1'
-          PUBLISHER_AGENT_APP_SLUG: ${{ inputs.app_slug }}
           FIREBASE_IOS_GOOGLE_SERVICE_INFO_B64: ${{ secrets.BEDIFFERENT_FIREBASE_IOS_GOOGLE_SERVICE_INFO_B64 }}
         run: |
           set +e
           python agents/custom_cloud_macos_altool.py 2>&1 | tee /tmp/cloud-mac.log
           AGENT_EXIT=${PIPESTATUS[0]}
-          if [ "$AGENT_EXIT" -ne 0 ] && [ -z "$PUBLISHER_AGENT_APP_SLUG" ]; then
+          if [ "$AGENT_EXIT" -ne 0 ]; then
             echo "--- Publisher diagnostic response ---" | tee -a /tmp/cloud-mac.log
             python - <<'PY' 2>&1 | tee -a /tmp/cloud-mac.log
           import sys
@@ -98,7 +92,7 @@ jobs:
           fi
 
       - name: Report cloud Mac status
-        if: always() && inputs.app_slug == ''
+        if: always()
         uses: actions/github-script@v7
         env:
           AGENT_OUTCOME: ${{ steps.cloud.outcome }}

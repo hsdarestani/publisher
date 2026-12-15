@@ -1,0 +1,121 @@
+name: Build signed VideoJob Android Build 10
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build10-android-signed.yml]
+permissions: {contents: read}
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    environment: production
+    steps:
+      - name: Require CI for the exact release source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for i in {1..100}; do
+            state=$(gh api 'repos/hsdarestani/videojob/actions/runs?event=push&head_sha=ac66be80957e12eb6f64ba23ea1a4c636c4ff262' --jq '.workflow_runs | map(select(.name=="VideoJob verification" and .head_branch=="main")) | if any(.[]; .conclusion=="success") then "success" elif any(.[]; .status!="completed") or length==0 then "pending" else "failure" end')
+            if [ "$state" = success ] && [ "$(gh api repos/hsdarestani/videojob/git/ref/heads/main --jq .object.sha)" = "ac66be80957e12eb6f64ba23ea1a4c636c4ff262" ]; then exit 0; fi
+            if [ "$state" = failure ] || [ "$state" = cancelled ]; then exit 1; fi
+            sleep 10
+          done
+          exit 1
+      - name: Configure and queue the existing VideoJob app
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          from django.db import transaction
+          from apps.integrations.google_play import GooglePlayClient
+          from apps.publisher.models import Build, Job, MobileApp, Release
+          from apps.publisher.tasks import enqueue_job
+
+          app = MobileApp.objects.get(pk=6, slug="videojob", package_name="de.aplussolution.videojob",
+                                      bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
+                                      google_app_id="4973566133089573823",
+                                      repository_url="https://github.com/hsdarestani/videojob")
+          version, number, revision = "1.0", 10, "ac66be80957e12eb6f64ba23ea1a4c636c4ff262"
+          play = GooglePlayClient(app.google_account)
+          edit = play._open_edit(app.package_name)
+          try:
+              root = f"/applications/{app.package_name}/edits/{edit.edit_id}"
+              bundles = play._edit_request(edit, "GET", root + "/bundles").get("bundles", [])
+              tracks = play._edit_request(edit, "GET", root + "/tracks").get("tracks", [])
+              assert all(int(b["versionCode"]) < number for b in bundles)
+              assert all(int(code) < number for t in tracks for r in t.get("releases", []) for code in r.get("versionCodes", []))
+          finally:
+              play._delete_edit(edit)
+
+          with transaction.atomic():
+              app = MobileApp.objects.select_for_update().get(pk=app.pk)
+              config = dict(app.build_config or {})
+              for platform, extension in (("android", "aab"), ("ios", "ipa")):
+                  assert config.get(f"{platform}_command") == f"bash ops/publisher-release.sh {platform}"
+                  assert config.get(f"{platform}_artifact") == f"mobile/dist/VideoJob.{extension}"
+              build_env = dict(config.get("env") or {})
+              build_env.update(EXPO_PUBLIC_API_URL="https://videojob.smarbiz.sbs/api/", EXPO_PUBLIC_SANDBOX="0")
+              config["env"] = build_env
+              if config != app.build_config:
+                  app.build_config = config
+                  app.save(update_fields=["build_config", "updated_at"])
+              release, created = Release.objects.get_or_create(
+                  app=app, version_name=version, build_number=number,
+                  defaults={"source_commit": revision, "source_branch": "main",
+                            "auto_submit": False, "android_track": "internal", "status": "building"},
+              )
+              assert release.source_commit == revision and not release.auto_submit and release.android_track == "internal"
+              jobs = []
+              for platform, agent in (("android", "linux"),):
+                  build, _ = Build.objects.get_or_create(release=release, platform=platform)
+                  job_type = f"build_{platform}"
+                  active = Job.objects.filter(release=release, build=build, type=job_type).order_by("-pk").first()
+                  if not active:
+                      active = enqueue_job(job_type, app=app, release=release, build=build, agent=True, platform=agent)
+                  jobs.append({"platform": platform, "id": active.pk, "state": active.status})
+          print("VIDEOJOB_SIGNED_CANDIDATES", json.dumps({"release": release.pk, "version": version, "number": number, "commit": revision, "jobs": jobs}))
+          PY
+          REMOTE

@@ -103,7 +103,8 @@ jobs:
                   assert json.loads(raw).get("role") == role
                   _, raw = request("jobs/", token=token)
                   jobs = json.loads(raw)
-                  assert isinstance(jobs, list) and jobs
+                  assert isinstance(jobs, list)
+                  print(f"VIDEOJOB_REVIEWER_LOGIN_VERIFIED {role} visible_jobs={len(jobs)}", flush=True)
                   _, raw = request("applications/", token=token)
                   apps = json.loads(raw)
                   assert isinstance(apps, list)

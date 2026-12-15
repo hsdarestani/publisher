@@ -1,0 +1,63 @@
+name: VideoJob Build 11 — prepare private Apple review access
+on:
+  push:
+    branches: [videojob-kobiton-build11]
+    paths: ['.github/workflows/videojob-apple-review-access-build11.yml']
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet requests 'PyJWT[crypto]'
+      - name: Save verified reviewer access without submitting or replacing existing review answers
+        env:
+          APPLE_ISSUER_ID: ${{ secrets.APPLE_ISSUER_ID }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
+          APPLE_PRIVATE_KEY_P8: ${{ secrets.APPLE_PRIVATE_KEY_P8 }}
+          CANDIDATE_EMAIL: ${{ secrets.VIDEOJOB_REVIEW_CANDIDATE_EMAIL }}
+          CANDIDATE_PASSWORD: ${{ secrets.VIDEOJOB_REVIEW_CANDIDATE_PASSWORD }}
+          EMPLOYER_EMAIL: ${{ secrets.VIDEOJOB_REVIEW_EMPLOYER_EMAIL }}
+          EMPLOYER_PASSWORD: ${{ secrets.VIDEOJOB_REVIEW_EMPLOYER_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import base64,os,sys,time,jwt,requests
+          def work():
+              k=os.environ["APPLE_PRIVATE_KEY_P8"].replace("\\n","\n")
+              if "BEGIN PRIVATE KEY" not in k: k=base64.b64decode(k).decode()
+              now=int(time.time())
+              tok=jwt.encode({"iss":os.environ["APPLE_ISSUER_ID"],"iat":now,"exp":now+600,"aud":"appstoreconnect-v1"},k,algorithm="ES256",headers={"kid":os.environ["APPLE_KEY_ID"]})
+              s=requests.Session();s.headers["Authorization"]="Bearer "+tok
+              base="https://api.appstoreconnect.apple.com/v1"
+              def req(method,path,**kwargs):
+                  r=s.request(method,base+path,timeout=35,**kwargs)
+                  if not r.ok: raise RuntimeError("Apple "+method+" HTTP "+str(r.status_code))
+                  return r.json()["data"]
+              versions=req("GET","/apps/6846818536/appStoreVersions",params={"filter[platform]":"IOS","filter[versionString]":"1.0"})
+              if len(versions)!=1: raise RuntimeError("Expected one iOS 1.0 version")
+              v=versions[0];id=v["id"]; state=v["attributes"]["appStoreState"]
+              print("Apple iOS 1.0 state: "+state,flush=True)
+              b=req("GET","/appStoreVersions/"+id+"/build")
+              if not b or str(b["attributes"]["version"])!="11": raise RuntimeError("Refusing to edit a version with another build")
+              if state in ("WAITING_FOR_REVIEW","IN_REVIEW","PENDING_DEVELOPER_RELEASE","READY_FOR_SALE"):
+                  print("Already submitted or released; no Apple metadata changed",flush=True);return
+              detail=req("GET","/appStoreVersions/"+id+"/appStoreReviewDetail");old=detail["attributes"]
+              ce=os.environ["CANDIDATE_EMAIL"];cp=os.environ["CANDIDATE_PASSWORD"];ee=os.environ["EMPLOYER_EMAIL"];ep=os.environ["EMPLOYER_PASSWORD"]
+              if not all([ce,cp,ee,ep]) or ce==ee: raise RuntimeError("The two protected reviewer credentials are required")
+              patch={k:value for k,value in {"demoAccountRequired":True,"demoAccountName":ce,"demoAccountPassword":cp}.items() if old.get(k)!=value}
+              notes=old.get("notes") or ""
+              if ee not in notes or ep not in notes:
+                  appendix="\n\nVideoJob Build 11 — verified employer demo access\nEmail: "+ee+"\nPassword: "+ep+"\nThe candidate login is in the demo account fields. Both accounts contain synthetic data."
+                  if len(notes+appendix)>4000: raise RuntimeError("Existing Apple notes too long to add employer access without replacing answers")
+                  patch["notes"]=notes+appendix
+              if not patch:
+                  print("Both authorized reviewer sign-ins already configured in private App Review information",flush=True);return
+              got=req("PATCH","/appStoreReviewDetails/"+detail["id"],json={"data":{"type":"appStoreReviewDetails","id":detail["id"],"attributes":patch}})
+              if any(got["attributes"].get(k)!=value for k,value in patch.items()): raise RuntimeError("Apple did not confirm every requested review access field")
+              print("Saved and verified both private reviewer logins; preserved existing review notes; no submission sent",flush=True)
+          try: work()
+          except Exception as e:
+              print("Apple preparation stopped: "+(str(e) if isinstance(e,RuntimeError) else type(e).__name__),flush=True);sys.exit(1)
+          PY

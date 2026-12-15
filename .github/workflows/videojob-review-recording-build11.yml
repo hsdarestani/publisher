@@ -195,7 +195,7 @@ jobs:
               except requests.exceptions.RequestException as e:
                   print("App repository metadata unavailable: "+type(e).__name__,flush=True)
                   app_source=direct_build_url()
-              caps={"platformName":"iOS","appium:automationName":"XCUITest","appium:deviceName":"iPhone 18 Pro","appium:platformVersion":"27.0","kobiton:deviceGroup":"KOBITON","kobiton:app":app_source,"kobiton:runtime":"appium2","kobiton:sessionName":"VideoJob 1.0 Build 11 genuine iPhone workflow","kobiton:sessionDescription":"Exact Publisher IPA; no rebuild; read-only demo workflows","appium:newCommandTimeout":75}
+              caps={"platformName":"iOS","appium:automationName":"XCUITest","appium:deviceName":"iPhone 18 Pro Max","appium:platformVersion":"27.0","kobiton:deviceGroup":"KOBITON","kobiton:app":app_source,"kobiton:runtime":"appium2","kobiton:sessionName":"VideoJob 1.0 Build 11 genuine iPhone workflow","kobiton:sessionDescription":"Exact Publisher IPA; no rebuild; read-only demo workflows","appium:newCommandTimeout":75}
               r=requests.post(hub+"/session",auth=auth,json={"capabilities":{"alwaysMatch":caps,"firstMatch":[{}]}},timeout=150)
               print("Appium session creation HTTP "+str(r.status_code),flush=True)
               if not r.ok:
@@ -214,7 +214,7 @@ jobs:
               kid=c.get("kobitonSessionId") or c.get("kobiton:sessionId")
               if not session: raise RuntimeError("No WebDriver session ID returned")
               print("Kobiton session ID: "+str(kid),flush=True)
-              print("Requested iPhone 18 Pro / iOS 27.0; returned platform: "+str(c.get("platformName"))+" "+str(c.get("platformVersion",c.get("appium:platformVersion"))),flush=True)
+              print("Requested iPhone 18 Pro Max / iOS 27.0; returned platform: "+str(c.get("platformName"))+" "+str(c.get("platformVersion",c.get("appium:platformVersion"))),flush=True)
               try:
                   bid="de.aplussolution.videojob"
                   def mobile(method,args,timeout=25):

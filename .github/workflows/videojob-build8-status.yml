@@ -16,7 +16,7 @@ jobs:
         run: |
           set -eu
           for i in {1..60}; do
-            state=$(gh api 'repos/hsdarestani/videojob/actions/runs?event=push&head_sha=56c441bc37b8ed561cf203b21a4df8304a4c3a6f' --jq '.workflow_runs[] | select(.name=="VideoJob verification") | .conclusion' | head -1)
+            state=$(gh api repos/hsdarestani/videojob/actions/runs/49537272812 --jq '.conclusion')
             if [ "$state" = success ]; then exit 0; fi
             if [ "$state" = failure ] || [ "$state" = cancelled ]; then exit 1; fi
             sleep 10

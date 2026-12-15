@@ -1,0 +1,438 @@
+name: VideoJob Build 11 — record all required journeys on physical iOS 27.3
+on:
+  push:
+    branches: [videojob-kobiton-build11]
+    paths: ['.github/workflows/videojob-ios273-recording-build11.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  iphone:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 24
+    steps:
+      - run: python -m pip install --quiet requests cryptography
+      - name: Install existing IPA and record authentic workflows
+        env:
+          KOBITON_USERNAME: ${{ secrets.KOBITON_USERNAME }}
+          KOBITON_API_KEY: ${{ secrets.KOBITON_API_KEY }}
+          PUBLISHER_USER: ${{ secrets.ADMIN_EMAIL }}
+          PUBLISHER_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          VIDEOJOB_REVIEW_CANDIDATE_EMAIL: ${{ secrets.VIDEOJOB_REVIEW_CANDIDATE_EMAIL }}
+          VIDEOJOB_REVIEW_CANDIDATE_PASSWORD: ${{ secrets.VIDEOJOB_REVIEW_CANDIDATE_PASSWORD }}
+          VIDEOJOB_REVIEW_EMPLOYER_EMAIL: ${{ secrets.VIDEOJOB_REVIEW_EMPLOYER_EMAIL }}
+          VIDEOJOB_REVIEW_EMPLOYER_PASSWORD: ${{ secrets.VIDEOJOB_REVIEW_EMPLOYER_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os,sys,time,base64,requests
+          from requests.auth import HTTPBasicAuth
+          def encrypt(data, filename):
+              from cryptography.hazmat.primitives import hashes, serialization
+              from cryptography.hazmat.primitives.asymmetric import padding
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              key=os.urandom(32); nonce=os.urandom(12)
+              pub=serialization.load_pem_public_key("-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsMJAFgV5hvilsbyuEeOR\nI5nJN+Hh9jjRsXTVZ9LQ4nTSXjvBmI1gMn5ISg5nH7E6gJnV0SfZgKeKtt45rxWg\nvtNauzU77HOLAsf4mBiE1vTJBe6niAgOWs1om9LjCNPSCLFU9IyOPYBpdm0vGjJp\nGHrTgvRm+b4aWCPUVC58elBCgu2OX5opsGeH5CA8v4qtkefjoyL83/eAN6cPQVo3\nQxtz8fDpxA+k1JTEFOkQwp1TEgd0Ks8rLXDOHC7ZqsIHfKQef+b0cJyD/4ow48o2\nSsNXQjkKGo/0aiFP5IOSO582sIWuw4EROzB8eD0QOZlIzb3+Jg3V/r5B8i5nutbq\nNwIDAQAB\n-----END PUBLIC KEY-----\n".encode())
+              wrapped=pub.encrypt(key,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              with open(filename,"wb") as f: f.write(len(wrapped).to_bytes(2,"big")+wrapped+nonce+AESGCM(key).encrypt(nonce,data,None))
+          
+          prod="https://videojob.smarbiz.sbs/api/"
+          def api_login(account):
+              s=requests.Session()
+              c=s.get(prod+"csrf/",timeout=20);c.raise_for_status()
+              r=s.post(prod+"auth/login/",headers={"Referer":prod,"X-CSRFToken":c.json()["csrf"]},json={"email":account[0],"password":account[1],"device":True},timeout=25)
+              if not r.ok: raise RuntimeError("Reviewer API login rejected: HTTP "+str(r.status_code))
+              t=r.json()["token"]
+              m=s.get(prod+"me/",headers={"Authorization":"Bearer "+t},timeout=20);m.raise_for_status()
+              return s,t,m.json()["role"]
+          def verify_reviewer(account,role):
+              if not account: raise RuntimeError("Protected "+role+" credentials unavailable")
+              s,t,seen=api_login(account)
+              try:
+                  if seen!=role: raise RuntimeError("Unexpected "+role+" reviewer role")
+                  print("Verified "+role+" reviewer login using protected credentials",flush=True)
+              finally:
+                  s.post(prod+"me/",headers={"Authorization":"Bearer "+t},timeout=20)
+          def direct_build_url():
+              import hashlib,re,urllib.parse
+              b="https://publisher.smarbiz.sbs"
+              release=b+"/apps/releases/87/";login=b+"/accounts/login/"
+              s=requests.Session();g=s.get(login,timeout=25);g.raise_for_status()
+              csrf=re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"',g.text)
+              if not csrf: raise RuntimeError("Publisher login form unavailable")
+              r=s.post(login,data={"csrfmiddlewaretoken":csrf[1],"username":os.environ["PUBLISHER_USER"],"password":os.environ["PUBLISHER_PASSWORD"],"next":"/apps/releases/87/"},headers={"Referer":login},timeout=45);r.raise_for_status()
+              page=s.get(release,timeout=25);page.raise_for_status()
+              links=set(re.findall(r'href="(/media/builds/[^"]+\.ipa)"',page.text))
+              if len(links)!=1: raise RuntimeError("Exact Publisher IPA link not found")
+              url=urllib.parse.urljoin(b,links.pop())
+              raw=requests.get(url,timeout=60);raw.raise_for_status()
+              if hashlib.sha256(raw.content).hexdigest()!="9ed7a115c602756a917f6365d4ad886c848583d824b275e14ec7a18d08590ee9":
+                  raise RuntimeError("Direct IPA hash different; session not launched")
+              print("Verified exact Build 11 IPA for supported direct-link install",flush=True)
+              return url
+          def appcmd(script,args,timeout=30):
+              return cmd("POST","/execute/sync",{"script":script,"args":[args]},timeout=timeout)
+          def button_alert(labels):
+              buttons=appcmd("mobile: alert",{"action":"getButtons"})
+              label=next((x for x in labels if x in (buttons or [])),None)
+              if not label: raise RuntimeError("The expected native confirmation was not present")
+              appcmd("mobile: alert",{"action":"accept","buttonLabel":label})
+              time.sleep(2)
+          def email_fixture():
+              # A single private disposable test mailbox, via https://mail.gw/ or https://mail.tm/.
+              import secrets
+              for mx in ("https://api.mail.gw","https://api.mail.tm"):
+                  try:
+                      a=requests.get(mx+"/domains",timeout=15)
+                      print("Disposable mailbox domain discovery HTTP "+str(a.status_code),flush=True);a.raise_for_status()
+                      rows=a.json().get("hydra:member",a.json().get("member",[]))
+                      domain=next((d["domain"] for d in rows if d.get("isActive",True) and not d.get("isPrivate",False)),None)
+                      if not domain: continue
+                      email="vjreview"+secrets.token_hex(7)+"@"+domain
+                      pwd=secrets.token_urlsafe(27)
+                      a=requests.post(mx+"/accounts",json={"address":email,"password":pwd},timeout=20)
+                      print("Disposable mailbox creation HTTP "+str(a.status_code),flush=True);a.raise_for_status()
+                      account_id=a.json()["id"]
+                      t=requests.post(mx+"/token",json={"address":email,"password":pwd},timeout=20)
+                      print("Disposable mailbox session HTTP "+str(t.status_code),flush=True);t.raise_for_status()
+                      return mx,email,account_id,{"Authorization":"Bearer "+t.json()["token"]},secrets.token_urlsafe(30)
+                  except (requests.RequestException,KeyError,ValueError): continue
+              raise RuntimeError("Neither official test mailbox API could create a controlled disposable inbox")
+          def received_link(mx,headers):
+              import re
+              for _ in range(22):
+                  m=requests.get(mx+"/messages",headers=headers,timeout=12);m.raise_for_status()
+                  d=m.json()
+                  for row in d.get("hydra:member",d.get("member",[])):
+                      if "videojob" not in str(row.get("subject","")).lower(): continue
+                      q=requests.get(mx+"/messages/"+row["id"],headers=headers,timeout=12);q.raise_for_status()
+                      match=re.search(r'https://videojob\.smarbiz\.sbs/\#verify=[A-Za-z0-9._-]{20,300}',q.json().get("text") or "")
+                      if match: return match[0]
+                  time.sleep(4)
+              raise RuntimeError("No genuine VideoJob verification email arrived in the disposable inbox")
+          def web_el(css):
+              v=cmd("POST","/element",{"using":"css selector","value":css})
+              return v.get("element-6066-11e4-a52e-4f735466cecf",v.get("ELEMENT"))
+          def signup_web(link,pwd):
+              privacy(True)
+              appcmd("mobile: deepLink",{"url":link,"bundleId":"com.apple.mobilesafari"},45)
+              mode=None
+              for _ in range(10):
+                  time.sleep(1.5)
+                  try:
+                      for ctx in (cmd("GET","/contexts") or []):
+                          if not str(ctx).startswith("WEBVIEW"): continue
+                          cmd("POST","/context",{"name":ctx})
+                          if cmd("POST","/execute/sync",{"script":"return location.origin === 'https://videojob.smarbiz.sbs' && location.hash === '' && !!document.querySelector('input[name=password]') && !!document.querySelector('select[name=role]')","args":[]}):
+                              mode="web";break
+                          cmd("POST","/context",{"name":"NATIVE_APP"})
+                      if mode: break
+                  except Exception:
+                      try: cmd("POST","/context",{"name":"NATIVE_APP"})
+                      except Exception: pass
+              if mode!="web":
+                  cmd("POST","/context",{"name":"NATIVE_APP"})
+                  if not el(["Neues Passwort","New password"],5): raise RuntimeError("Verified registration form not accessible on the device")
+                  # No raw verification link has been logged. The app removes the token before rendering.
+                  value(["Neues Passwort","New password"],pwd)
+                  privacy(False)
+                  tap(["Rolle","Role"],True);tap(["Ich suche Arbeit","I want a job"],True)
+                  tap(["Alter","Age"],True);tap(["18+"],True)
+                  tap(["Ich akzeptiere die Nutzungsbedingungen und habe die Datenschutzerklärung gelesen.","I accept the terms of use and have read the privacy policy."],True)
+                  tap(["Bestätigen","Confirm"],True)
+              else:
+                  p=web_el("input[name=password]")
+                  cmd("POST","/element/"+p+"/value",{"text":pwd,"value":list(pwd)})
+                  privacy(False)
+                  print("Verified email registration form visible on physical iPhone Safari",flush=True)
+                  for key,v in (("role","candidate"),("age","adult")):
+                      cmd("POST","/execute/sync",{"script":"const e=document.querySelector('select[name='+arguments[0]+']');e.value=arguments[1];e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));","args":[key,v]})
+                      time.sleep(2)
+                  c=web_el("input[name=consent]");cmd("POST","/element/"+c+"/click",{})
+                  time.sleep(2)
+                  submit=web_el("dialog button.primary");cmd("POST","/element/"+submit+"/click",{})
+                  time.sleep(4)
+                  cmd("POST","/context",{"name":"NATIVE_APP"})
+              time.sleep(3)
+          def disposable_flow():
+              import re,xml.etree.ElementTree as ET
+              signed_out()
+              mx,email,mail_id,mail_auth,pwd=email_fixture()
+              account=(email,pwd)
+              created=False;deleted=False
+              try:
+                  # The address is a new synthetic mailbox, not a presentation account.
+                  value(["E-Mail"],email)
+                  tap(["Registrierungslink","Registration link"],True)
+                  button_alert(["OK"])
+                  print("Native Registration Link requested for disposable mailbox",flush=True)
+                  link=received_link(mx,mail_auth)
+                  print("Genuine VideoJob verification email received in disposable mailbox",flush=True)
+                  signup_web(link,pwd)
+                  s,t,seen=api_login(account)
+                  if seen!="candidate": raise RuntimeError("Disposable registration did not establish the candidate role")
+                  s.post(prod+"me/",headers={"Authorization":"Bearer "+t},timeout=20)
+                  created=True
+                  print("Email-verified disposable candidate registration confirmed",flush=True)
+                  appcmd("mobile: launchApp",{"bundleId":"de.aplussolution.videojob"},45)
+                  if el(["E-Mail"],3): cmd("POST","/element/"+el(["E-Mail"])+"/clear",{})
+                  privacy(True)
+                  value(["E-Mail"],email);value(["Passwort","Password"],pwd);tap(["Weiter","Continue"],True)
+                  if not el(["Jobs"],7): raise RuntimeError("Disposable candidate could not sign in natively")
+                  privacy(False);time.sleep(3)
+                  print("Disposable candidate signed in on physical iPhone",flush=True)
+                  # Only a job visibly and explicitly marked Demo is used, not real/employer-owned presentation data.
+                  n=ET.fromstring(cmd("GET","/source"))
+                  labeled=[(x.attrib.get("label") or x.attrib.get("name") or "") for x in n.iter() if x.attrib.get("visible")!="false"]
+                  title=next((t for t in labeled if re.search(r"·\s*Demo\s*›",t,re.I) and len(t)<130),None)
+                  if not title: raise RuntimeError("No explicitly labeled synthetic demo vacancy was visible; no report or block performed")
+                  tap([title],True);time.sleep(2)
+                  def scroll_until(labels):
+                      for _ in range(6):
+                          e=el(labels,1)
+                          if e: return e
+                          appcmd("mobile: scroll",{"direction":"down"});time.sleep(1)
+                      raise RuntimeError("Requested live control not found: "+labels[0])
+                  scroll_until(["Meldegrund","Report reason"])
+                  value(["Meldegrund","Report reason"],"Synthetic demo vacancy: Apple review QA report; no moderation action requested.")
+                  scroll_until(["Stelle melden","Report job"])
+                  tap(["Stelle melden","Report job"],True);button_alert(["Melden","Report"])
+                  if not el(["Gemeldet","Reported"],5): raise RuntimeError("Successful report was not confirmed in native UI")
+                  print("Native report success observed on synthetic demo vacancy",flush=True)
+                  button_alert(["OK"])
+                  scroll_until(["Unternehmen blockieren","Block company"])
+                  tap(["Unternehmen blockieren","Block company"],True);button_alert(["Blockieren","Block"])
+                  menu_pick(["Datenschutz","Privacy"])
+                  if not el(["Blockierte Unternehmen","Blocked companies"],4):
+                      scroll_until(["Blockierte Unternehmen","Blocked companies"])
+                  print("Disposable account displayed its blocked-companies settings",flush=True)
+                  time.sleep(3)
+                  menu_pick(["Abos und Rechnungen","Plans and invoices"]);time.sleep(5)
+                  menu_pick(["Konto löschen","Delete account"])
+                  privacy(True);value(["Aktuelles Passwort","Current password"],pwd)
+                  privacy(False);tap(["Löschung bestätigen","Confirm deletion"],True)
+                  button_alert(["Konto löschen","Delete account"])
+                  if not el(["Konto gelöscht","Account deleted"],7): raise RuntimeError("Native deletion confirmation was not observed")
+                  print("Native deletion confirmed for the disposable account only",flush=True)
+                  time.sleep(3)
+                  try:
+                      s,t,_=api_login(account)
+                      raise RuntimeError("Disposable account unexpectedly still logs in")
+                  except RuntimeError as e:
+                      if not str(e).startswith("Reviewer API login rejected: HTTP ") or str(e).rsplit(" ",1)[-1] not in ("400","401","403"): raise
+                  deleted=True
+                  print("Deleted disposable account can no longer authenticate; presentation accounts untouched",flush=True)
+              finally:
+                  if created and not deleted:
+                      # Cleanup an explicitly scoped disposable account only, not a presentation account.
+                      try:
+                          s,t,_=api_login(account)
+                          rr=s.delete(prod+"me/",headers={"Authorization":"Bearer "+t},json={"password":pwd,"consent":True},timeout=20)
+                          print("Disposable cleanup HTTP "+str(rr.status_code)+"; not native evidence",flush=True)
+                      except Exception: pass
+                  try: requests.delete(mx+"/accounts/"+mail_id,headers=mail_auth,timeout=12)
+                  except Exception: pass
+          def make_account(role):
+              a=os.getenv("VIDEOJOB_REVIEW_"+role+"_EMAIL");b=os.getenv("VIDEOJOB_REVIEW_"+role+"_PASSWORD")
+              return (a,b) if a and b else None
+          auth=HTTPBasicAuth(os.environ["KOBITON_USERNAME"],os.environ["KOBITON_API_KEY"])
+          hub="https://api.kobiton.com/wd/hub"; session=None; kid=None; steps=[]
+          def cmd(method,path,json=None,timeout=25):
+              r=requests.request(method,hub+"/session/"+session+path,auth=auth,json=json,timeout=timeout)
+              try: v=r.json().get("value")
+              except ValueError: v=None
+              if not r.ok or (isinstance(v,dict) and v.get("error")):
+                  raise RuntimeError("WebDriver command failed: HTTP "+str(r.status_code))
+              return v
+          def el(labels,tries=1):
+              for _ in range(tries):
+                  for label in labels:
+                      for using,query in [("accessibility id",label),("-ios predicate string","visible == 1 AND (label CONTAINS[c] "+repr(label)+" OR name CONTAINS[c] "+repr(label)+")")]:
+                          try:
+                              v=cmd("POST","/element",{"using":using,"value":query},timeout=7)
+                              e=v.get("element-6066-11e4-a52e-4f735466cecf",v.get("ELEMENT"))
+                              if e: return e
+                          except Exception: pass
+                  time.sleep(.7)
+              return None
+          def tap(labels,required=False):
+              e=el(labels,3)
+              if not e:
+                  if required: raise RuntimeError("Expected UI element was not found")
+                  return False
+              cmd("POST","/element/"+e+"/click",{})
+              time.sleep(2.5)
+              steps.append(labels[0]);print("Observed UI action: "+labels[0],flush=True)
+              return True
+          def value(labels,text):
+              e=el(labels,5)
+              if not e: raise RuntimeError("Login field unavailable")
+              cmd("POST","/element/"+e+"/click",{})
+              cmd("POST","/element/"+e+"/value",{"text":text,"value":list(text)})
+          def privacy(on):
+              cmd("POST","/appium/settings",{"settings":{"kobiton:privateMode":on}})
+          def menu_pick(labels):
+              import xml.etree.ElementTree as ET
+              tap(["Mehr","More"],True)
+              for _ in range(2):
+                  root=ET.fromstring(cmd("GET","/source",timeout=25))
+                  candidates=[]
+                  for n in root.iter():
+                      if n.attrib.get("visible")=="false": continue
+                      names=[n.attrib.get(k,"") for k in ("name","label","value")]
+                      exact=any(x==label for x in names for label in labels)
+                      related=any(label in x for x in names for label in labels)
+                      if not (exact or related): continue
+                      try:
+                          x,y,width,height=(float(n.attrib[k]) for k in ("x","y","width","height"))
+                      except Exception: continue
+                      if width<8 or height<8 or height>160: continue
+                      candidates.append((0 if exact else 1,0 if n.tag=="XCUIElementTypeButton" else 1,height,x+width/2,y+height/2))
+                  if candidates:
+                      _,_,_,x,y=min(candidates)
+                      cmd("POST","/execute/sync",{"script":"mobile: tap","args":[{"x":x,"y":y}]})
+                      time.sleep(3)
+                      print("Observed native menu action: "+labels[0],flush=True);return
+                  cmd("POST","/execute/sync",{"script":"mobile: scroll","args":[{"direction":"down"}]})
+              raise RuntimeError("The live menu did not expose "+labels[0])
+          def signed_out():
+              if el(["E-Mail"],2): return
+              if not el(["Jobs","Stellen","Vacancies"],3): raise RuntimeError("Neither login nor an authenticated account was visible")
+              menu_pick(["Abmelden","Sign out"])
+              if not el(["E-Mail"],7): raise RuntimeError("Sign-out did not return to native login")
+          def journey(account):
+              signed_out()
+              privacy(True)
+              value(["E-Mail"],account[0])
+              value(["Passwort","Password"],account[1])
+              tap(["Weiter","Continue"],True)
+              time.sleep(5)
+              cand=bool(el(["Jobs"],4))
+              emp=bool(el(["Stellen","Vacancies"],2))
+              if not (cand or emp): raise RuntimeError("Authenticated app tabs not observed; login not verified")
+              privacy(False)
+              print("Verified authenticated "+("candidate" if cand else "employer")+" interface on physical device",flush=True)
+              if cand:
+                  tap(["Jobs"]); time.sleep(3)
+                  if tap(["Abspielen","Play"]): time.sleep(5)
+                  tap(["Suche","Search"]); tap(["Bewerbungen","Applications"]); tap(["Profil","Profile"])
+                  if tap(["Mehr","More"]): tap(["Datenschutz","Privacy"])
+              else:
+                  tap(["Stellen","Vacancies"]); tap(["Bewerbungen","Applications"]); tap(["Kalender","Calendar"])
+                  menu_pick(["Jobvideos","Job videos"])
+                  menu_pick(["Abos und Rechnungen","Plans and invoices"]);time.sleep(4)
+              signed_out()
+              return True
+          def run():
+              global session,kid
+              app_source="kobiton-store:v791904"
+              # Resolve metadata for the existing app version, never create another upload.
+              try:
+                  meta=requests.get("https://api.kobiton.com/v1/app/versions/791904",auth=auth,timeout=25)
+                  print("Existing app version metadata HTTP "+str(meta.status_code),flush=True)
+                  if meta.ok:
+                      z=meta.json(); app_state=z.get("state")
+                      print("Existing app state: "+str(app_state),flush=True)
+                      if app_state not in ("OK","READY"): app_source=direct_build_url()
+                  else: app_source=direct_build_url()
+              except requests.exceptions.RequestException as e:
+                  print("App repository metadata unavailable: "+type(e).__name__,flush=True)
+                  app_source=direct_build_url()
+              # Apple identifies 27.3 as the latest stable iOS; do not fall back to older OS.
+              candidates=[]
+              for attempt in range(7):
+                  d=requests.get("https://api.kobiton.com/v1/devices",params={"platformName":"iOS","platformVersion":"27.3"},auth=auth,timeout=25)
+                  d.raise_for_status(); result=d.json()
+                  pool=result.get("cloudDevices",[]) if isinstance(result,dict) else result
+                  candidates=[x for x in pool if x.get("isOnline") is True and x.get("isBooked") is False and x.get("udid") and str(x.get("deviceName","")).startswith("iPhone") and str(x.get("platformVersion"))=="27.3" and x.get("isEmulator") is not True]
+                  if candidates: break
+                  time.sleep(20)
+              if not candidates: raise RuntimeError("No online unbooked physical iPhone on iOS 27.3")
+              candidates.sort(key=lambda x: ("iPhone Air","iPhone 16e","iPhone 14").index(x["deviceName"]) if x["deviceName"] in ("iPhone Air","iPhone 16e","iPhone 14") else 4)
+              for actual in candidates[:3]:
+                  model=actual["deviceName"];version="27.3"
+                  print("Requesting physical "+model+" on iOS 27.3",flush=True)
+                  caps={"platformName":"iOS","appium:automationName":"XCUITest","appium:deviceName":model,"appium:udid":actual["udid"],"appium:platformVersion":version,"kobiton:deviceGroup":"KOBITON","kobiton:app":app_source,"kobiton:runtime":"appium2","kobiton:sessionName":"VideoJob Build 11 official review workflows on real iOS 27.3","appium:includeSafariInWebviews":True,"appium:newCommandTimeout":130}
+                  try:
+                      r=requests.post(hub+"/session",auth=auth,json={"capabilities":{"alwaysMatch":caps,"firstMatch":[{}]}},timeout=150)
+                  except requests.Timeout:
+                      print("Appium session creation timed out; no duplicate attempt on that iPhone",flush=True)
+                      continue
+                  print("Appium session creation HTTP "+str(r.status_code),flush=True)
+                  if r.ok: break
+                  try:
+                      message=str(r.json().get("value",{}).get("message",""))
+                      if "Security" in message or "signature" in message: print("Kobiton driver signing is unavailable on this unit",flush=True)
+                      elif "No devices" in message or "no devices" in message: print("Kobiton allocated the device to another session",flush=True)
+                  except Exception: pass
+              else: raise RuntimeError("No iOS 27.3 unit could establish an Appium session")
+              b=r.json();v=b.get("value") or {};session=v.get("sessionId") or b.get("sessionId");c=v.get("capabilities") or {}
+              kid=c.get("kobitonSessionId") or c.get("kobiton:sessionId")
+              if not session: raise RuntimeError("No WebDriver session ID returned")
+              print("Kobiton session ID: "+str(kid),flush=True)
+              print("Returned platform: "+str(c.get("platformName"))+" "+str(c.get("platformVersion",c.get("appium:platformVersion"))),flush=True)
+              try:
+                  bid="de.aplussolution.videojob"
+                  def mobile(method,args,timeout=25):
+                      r=requests.post(hub+"/session/"+session+"/execute/sync",auth=auth,json={"script":"mobile: "+method,"args":[args]},timeout=timeout)
+                      try: v=r.json().get("value")
+                      except ValueError: v=None
+                      if not r.ok or (isinstance(v,dict) and v.get("error")):
+                          import re
+                          m=str(v.get("message","")) if isinstance(v,dict) else ""
+                          m=re.sub(r'https?://\S+','[URL removed]',m)
+                          m=re.sub(r'(/[^\s]+)+','[path removed]',m)
+                          for key in ("KOBITON_USERNAME","KOBITON_API_KEY","PUBLISHER_PASSWORD"):
+                              if os.getenv(key): m=m.replace(os.environ[key],"[redacted]")
+                          raise RuntimeError(method+" HTTP "+str(r.status_code)+": "+m.splitlines()[0][:230] if m else method+" HTTP "+str(r.status_code))
+                      return v
+                  installed=mobile("isAppInstalled",{"bundleId":bid})
+                  print("VideoJob package installed at session start: "+str(installed),flush=True)
+                  if installed is not True:
+                      source=app_source if app_source.startswith("https://") else direct_build_url()
+                      mobile("installApp",{"app":source},timeout=150)
+                      if mobile("isAppInstalled",{"bundleId":bid}) is not True: raise RuntimeError("Kobiton did not install the exact IPA")
+                      print("VideoJob installed on Kobiton iPhone",flush=True)
+                  mobile("launchApp",{"bundleId":bid},timeout=45)
+                  if not el(["E-Mail","Jobs","Stellen","Vacancies"],8): raise RuntimeError("VideoJob UI not observed after explicit launch")
+                  print("Actual VideoJob UI observed after install",flush=True)
+                  time.sleep(3)
+                  cand=make_account("CANDIDATE");emp=make_account("EMPLOYER")
+                  if not (cand and emp): raise RuntimeError("Protected reviewer accounts unavailable")
+                  journey(cand)
+                  journey(emp)
+                  disposable_flow()
+              finally:
+                  try: cmd("DELETE","",timeout=45);print("Device released",flush=True)
+                  except Exception: print("Device release request not confirmed; idle timeout applies",flush=True)
+              return True
+          ok=False
+          try: ok=run()
+          except Exception as e: print("Session stopped: "+(str(e) if isinstance(e,RuntimeError) else type(e).__name__),flush=True)
+          if kid:
+              for _ in range(5):
+                  try:
+                      rr=requests.get("https://api.kobiton.com/v1/sessions/"+str(kid),auth=auth,timeout=25)
+                      if rr.ok:
+                          d=rr.json()
+                          actual=d.get("executionData",{}).get("actual") or d.get("actual") or {}
+                          print("Session metadata: device="+str(actual.get("deviceName"))+" OS="+str(actual.get("platformVersion"))+" emulator="+str(actual.get("isEmulator")),flush=True)
+                          path=(d.get("video") or {}).get("path")
+                          if path and path.startswith("https://"):
+                              data=requests.get(path,timeout=60); data.raise_for_status()
+                              if len(data.content)>1024:
+                                  encrypt(data.content,"VideoJob-Kobiton-recording.enc")
+                                  print("Authentic session video retrieved and encrypted for private transfer",flush=True)
+                                  break
+                  except Exception as e: print("Session recording query: "+type(e).__name__,flush=True)
+                  time.sleep(5)
+          if not ok: sys.exit(1)
+          PY
+      - name: Upload encrypted recording only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: videojob-authentic-recording-encrypted
+          path: VideoJob-Kobiton-recording.enc
+          if-no-files-found: ignore
+          retention-days: 1

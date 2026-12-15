@@ -1,0 +1,124 @@
+name: VideoJob Build 8 signed Android upload
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build8-android-upload.yml]
+permissions: {contents: read}
+concurrency: videojob-android-build-8
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: production
+    steps:
+      - name: Stage the verified VideoJob AAB in an internal Play draft
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import time
+          from apps.integrations.google_play import GooglePlayClient
+          from apps.publisher.models import MobileApp, Release
+
+          app = MobileApp.objects.get(pk=6, slug="videojob", package_name="de.aplussolution.videojob",
+                                      google_app_id="4973566133089573823",
+                                      repository_url="https://github.com/hsdarestani/videojob")
+          candidate = None
+          for _ in range(150):
+              release = Release.objects.filter(app=app, version_name="1.0", build_number=8,
+                                               auto_submit=False, source_commit="56c441bc37b8ed561cf203b21a4df8304a4c3a6f").first()
+              if release:
+                  candidate = release.jobs.filter(type="build_android").order_by("-pk").first()
+                  if candidate and candidate.status in {"succeeded", "failed", "cancelled"}:
+                      break
+              time.sleep(15)
+          assert candidate and candidate.status == "succeeded", "The exact signed Android Build 8 is unavailable"
+          build = release.builds.get(pk=candidate.build_id, platform="android", status="succeeded")
+          assert build.artifact and build.artifact.name.endswith(".aab") and build.artifact_size > 0
+          assert (build.metadata or {}).get("commit") == release.source_commit or build.commit_sha == release.source_commit
+          assert not build.commit_sha or build.commit_sha == release.source_commit
+          assert len(build.artifact_checksum) == 64
+
+          client = GooglePlayClient(app.google_account)
+          edit = client._open_edit(app.package_name)
+          committed = False
+          try:
+              root = f"/applications/{app.package_name}/edits/{edit.edit_id}"
+              production = client._edit_request(edit, "GET", root + "/tracks/production")
+              assert any(row["status"] == "completed" and row["versionCodes"] == ["5"]
+                         for row in production.get("releases", []))
+              path = root + "/tracks/internal"
+              internal = client._edit_request(edit, "GET", path).get("releases", [])
+              draft = {"name": "1.0 (8)", "versionCodes": ["8"], "status": "draft"}
+              bundles = client._edit_request(edit, "GET", root + "/bundles").get("bundles", [])
+              codes = {int(row["versionCode"]) for row in bundles}
+              assert all(code <= 8 for code in codes), "A newer Play bundle already exists"
+              is_our_draft = len(internal) == 1 and all(internal[0].get(key) == value for key, value in draft.items())
+              assert not internal or is_our_draft, "An unrelated internal Play release already exists"
+              if not is_our_draft:
+                  if 8 not in codes:
+                      with build.artifact.open("rb") as artifact:
+                          uploaded = client._upload_request(edit, root + "/bundles", artifact.read(), "application/octet-stream")
+                      assert int(uploaded["versionCode"]) == 8
+                  client._edit_request(edit, "PUT", path, json_body={"track": "internal", "releases": [draft]})
+                  client._validate_edit(edit)
+                  client._edit_request(edit, "POST", root + ":commit", json_body={},
+                                       params={"changesNotSentForReview": "true", "changesInReviewBehavior": "ERROR_IF_IN_REVIEW"})
+                  committed = True
+              else:
+                  assert 8 in codes
+          finally:
+              if not committed:
+                  client._safe_delete_edit(edit)
+
+          verify = client._open_edit(app.package_name)
+          try:
+              root = f"/applications/{app.package_name}/edits/{verify.edit_id}"
+              rows = client._edit_request(verify, "GET", root + "/tracks/internal").get("releases", [])
+              assert len(rows) == 1 and all(rows[0].get(key) == value for key, value in draft.items())
+              print("VIDEOJOB_GOOGLE_BUILD_8_INTERNAL_DRAFT_VERIFIED", flush=True)
+          finally:
+              client._safe_delete_edit(verify)
+          PY
+          REMOTE

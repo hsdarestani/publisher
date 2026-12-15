@@ -105,7 +105,8 @@ jobs:
           group_path = f"/betaGroups/{internal[0]['id']}/relationships/builds"
           linked = client.request("GET", group_path)["data"]
           if not any(row["id"] == build_id for row in linked):
-              client.request("POST", f"/builds/{build_id}/relationships/betaGroups",\n                             data=json.dumps({"data": [{"type": "betaGroups", "id": internal[0]["id"]}]}))
+              client.request("POST", f"/builds/{build_id}/relationships/betaGroups",
+                             data=json.dumps({"data": [{"type": "betaGroups", "id": internal[0]["id"]}]}))
           assert any(row["id"] == build_id for row in client.request("GET", group_path)["data"])
           testers = client.request("GET", f"/betaGroups/{internal[0]['id']}/relationships/betaTesters")["data"]
           print("VIDEOJOB_TESTFLIGHT_INTERNAL_TESTER_COUNT", len(testers), flush=True)

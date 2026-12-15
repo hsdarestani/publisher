@@ -97,6 +97,7 @@ jobs:
               print("Provisioned a new synthetic private candidate for deletion only",flush=True)
               return email,password
           def record_deletion():
+              signed_out()
               account=provision_disposable()
               if not account[0].startswith("store-delete-"): raise RuntimeError("Refusing deletion for a non-disposable account")
               privacy(True)
@@ -104,10 +105,7 @@ jobs:
               tap(["Weiter","Continue"],True);time.sleep(4)
               if not el(["Jobs"],5): raise RuntimeError("Disposable candidate interface not verified")
               privacy(False)
-              tap(["Mehr","More"],True)
-              if not tap(["Konto löschen","Delete account"]):
-                  cmd("POST","/execute/sync",{"script":"mobile: scroll","args":[{"direction":"down"}]})
-                  tap(["Konto löschen","Delete account"],True)
+              menu_pick(["Konto löschen","Delete account"])
               privacy(True);value(["Aktuelles Passwort","Current password"],account[1])
               # Never reveal secrets in the recording; this is a secure masked input.
               privacy(False);tap(["Löschung bestätigen","Confirm deletion"],True)
@@ -165,7 +163,37 @@ jobs:
               cmd("POST","/element/"+e+"/value",{"text":text,"value":list(text)})
           def privacy(on):
               cmd("POST","/appium/settings",{"settings":{"kobiton:privateMode":on}})
+          def menu_pick(labels):
+              import xml.etree.ElementTree as ET
+              tap(["Mehr","More"],True)
+              for _ in range(2):
+                  root=ET.fromstring(cmd("GET","/source",timeout=25))
+                  candidates=[]
+                  for n in root.iter():
+                      if n.attrib.get("visible")=="false": continue
+                      names=[n.attrib.get(k,"") for k in ("name","label","value")]
+                      exact=any(x==label for x in names for label in labels)
+                      related=any(label in x for x in names for label in labels)
+                      if not (exact or related): continue
+                      try:
+                          x,y,width,height=(float(n.attrib[k]) for k in ("x","y","width","height"))
+                      except Exception: continue
+                      if width<8 or height<8 or height>160: continue
+                      candidates.append((0 if exact else 1,0 if n.tag=="XCUIElementTypeButton" else 1,height,x+width/2,y+height/2))
+                  if candidates:
+                      _,_,_,x,y=min(candidates)
+                      cmd("POST","/execute/sync",{"script":"mobile: tap","args":[{"x":x,"y":y}]})
+                      time.sleep(3)
+                      print("Observed native menu action: "+labels[0],flush=True);return
+                  cmd("POST","/execute/sync",{"script":"mobile: scroll","args":[{"direction":"down"}]})
+              raise RuntimeError("The live menu did not expose "+labels[0])
+          def signed_out():
+              if el(["E-Mail"],2): return
+              if not el(["Jobs","Stellen","Vacancies"],3): raise RuntimeError("Neither login nor an authenticated account was visible")
+              menu_pick(["Abmelden","Sign out"])
+              if not el(["E-Mail"],7): raise RuntimeError("Sign-out did not return to native login")
           def journey(account):
+              signed_out()
               privacy(True)
               value(["E-Mail"],account[0])
               value(["Passwort","Password"],account[1])
@@ -182,12 +210,8 @@ jobs:
                   if tap(["Mehr","More"]): tap(["Datenschutz","Privacy"])
               else:
                   tap(["Stellen","Vacancies"]); tap(["Bewerbungen","Applications"]); tap(["Kalender","Calendar"])
-                  if tap(["Mehr","More"]): tap(["Jobvideos","Job videos"])
-              tap(["Mehr","More"],True)
-              if not tap(["Abmelden","Sign out"]):
-                  cmd("POST","/execute/sync",{"script":"mobile: scroll","args":[{"direction":"down"}]})
-                  tap(["Abmelden","Sign out"],True)
-              if not el(["E-Mail"],5): raise RuntimeError("Sign-out not verified before next account")
+                  menu_pick(["Jobvideos","Job videos"])
+              signed_out()
               return True
           def run():
               global session,kid
@@ -261,7 +285,9 @@ jobs:
                   if not el(["E-Mail","Jobs","Stellen","Vacancies"],8): raise RuntimeError("VideoJob UI not observed after explicit launch")
                   print("Actual VideoJob UI observed after install",flush=True)
                   time.sleep(3)
-                  # The candidate workflow was already authentically recorded in session 9180165.
+                  # Continue the known persisted test session without repeating the candidate journey.
+                  if el(["Jobs"],2):
+                      if tap(["Abspielen","Play"]): time.sleep(7)
                   journey(employer)
                   record_deletion()
               finally:

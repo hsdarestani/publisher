@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 55
     environment: production
     steps:
-      - name: Verify the processed build and enable existing internal beta access
+      - name: Verify the processed build and enable internal beta access
         env:
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
@@ -90,6 +90,16 @@ jobs:
 
           groups = client.request("GET", f"/apps/{app.apple_app_id}/betaGroups")["data"]
           internal = [g for g in groups if g["attributes"].get("isInternalGroup")]
+          if not internal:
+              group = client.request("POST", "/betaGroups", data=json.dumps({"data": {
+                  "type": "betaGroups",
+                  "attributes": {"name": "VideoJob Internal QA", "isInternalGroup": True,
+                                 "hasAccessToAllBuilds": False},
+                  "relationships": {"app": {"data": {"type": "apps", "id": app.apple_app_id}}},
+              }}))["data"]
+              assert group["attributes"].get("isInternalGroup")
+              internal = [group]
+              print("VIDEOJOB_TESTFLIGHT_INTERNAL_GROUP_CREATED", flush=True)
           if len(internal) != 1:
               raise SystemExit(f"Select the intended internal TestFlight group; {len(internal)} found")
           group_path = f"/betaGroups/{internal[0]['id']}/relationships/builds"
@@ -97,6 +107,8 @@ jobs:
           if not any(row["id"] == build_id for row in linked):
               client.request("POST", group_path, data=json.dumps({"data": [{"type": "builds", "id": build_id}]}))
           assert any(row["id"] == build_id for row in client.request("GET", group_path)["data"])
+          testers = client.request("GET", f"/betaGroups/{internal[0]['id']}/relationships/betaTesters")["data"]
+          print("VIDEOJOB_TESTFLIGHT_INTERNAL_TESTER_COUNT", len(testers), flush=True)
           detail = client.request("GET", f"/builds/{build_id}/buildBetaDetail")["data"]["attributes"]
           print("VIDEOJOB_BUILD_8_TESTFLIGHT_INTERNAL_STATE", detail.get("internalBuildState"), flush=True)
           assert detail.get("internalBuildState") in {"READY_FOR_BETA_TESTING", "IN_BETA_TESTING"}, "Internal testing is pending Apple processing or metadata"

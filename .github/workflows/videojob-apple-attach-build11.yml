@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 8
     steps:
       - run: python -m pip install --quiet requests 'PyJWT[crypto]'
-      - name: Attach authentic candidate recording to the existing Apple Build 11
+      - name: Attach authentic employer recording to the existing Apple Build 11
         env:
           KOBITON_USERNAME: ${{ secrets.KOBITON_USERNAME }}
           KOBITON_API_KEY: ${{ secrets.KOBITON_API_KEY }}
@@ -75,7 +75,7 @@ jobs:
                       if state=="FAILED": raise RuntimeError("Apple attachment processing FAILED")
                       time.sleep(5)
                   raise RuntimeError("Apple attachment submitted but processing not confirmed")
-              attach(9180165,"VideoJob-Build11-iPhone-Candidate.mp4","c23474b4b70ad71eee77faad7dc49c5bfa5434bd5f5a1f5889811b7e37c9f736")
+              attach(9180186,"VideoJob-Build11-iPhone-Employer.mp4","d446035c2e6fb6e31a4bb99efb046f56ac3f1f7de92eab2d6ada3360d757bff0")
           try: work()
           except Exception as e:
               print("Attachment stopped: "+(str(e) if isinstance(e,RuntimeError) else type(e).__name__),flush=True);sys.exit(1)

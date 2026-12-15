@@ -1,0 +1,139 @@
+name: Verify VideoJob production review access and read-only journeys
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build11-reviewer-readback.yml]
+permissions: {contents: read}
+concurrency: videojob-store-upload-81
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Check current enrollment, reviewer login, jobs, video, applications and messages without modifying reviewer data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          sealed="$(gh run view 49183475228 --repo hsdarestani/beonmeet --job 151301595911 --log \
+            | sed -nE 's/^.*VJ REVIEW_SEALED ([A-Za-z0-9+/]{512})[[:space:]]*$/\1/p')"
+          [[ "$sealed" =~ ^[A-Za-z0-9+/]{512}$ ]]
+          echo "::add-mask::$sealed"
+          program="$(cat <<'PY'
+          import http.cookiejar
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          passwords = json.load(sys.stdin)
+          assert set(passwords) == {"candidate", "employer"}
+          origin = "https://videojob.smarbiz.sbs"
+          root = origin + "/api/"
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+          def request(path, data=None, token=None):
+              headers = {"Accept": "application/json"}
+              if token:
+                  headers["Authorization"] = "Bearer " + token
+              if data is not None:
+                  if not token:
+                      with opener.open(root + "csrf/", timeout=15) as result:
+                          headers["X-CSRFToken"] = json.load(result)["csrf"]
+                      headers["Origin"] = origin
+                  headers["Content-Type"] = "application/json"
+                  data = json.dumps(data).encode()
+              req = urllib.request.Request(root + path, data=data, headers=headers)
+              with opener.open(req, timeout=15) as result:
+                  return result.status, result.read()
+
+          status, raw = request("identity/options/")
+          options = json.loads(raw)
+          assert status == 200 and options.get("email_links") is True
+          assert options.get("approved_legal_version") == "1.0"
+          print("VIDEOJOB_ENROLLMENT_ENABLED legal=1.0", flush=True)
+          for page in ("privacy", "terms", "account-deletion", "support"):
+              with opener.open(origin + "/" + page, timeout=15) as result:
+                  assert result.status == 200
+          print("VIDEOJOB_PUBLIC_LEGAL_SUPPORT_PAGES_HTTP_200", flush=True)
+
+          for role in ("candidate", "employer"):
+              token = None
+              try:
+                  _, raw = request("auth/login/", {"email": f"store-{role}@videojob.smarbiz.sbs",
+                                                   "password": passwords[role], "device": True})
+                  token = json.loads(raw)["token"]
+                  _, raw = request("me/", token=token)
+                  assert json.loads(raw).get("role") == role
+                  _, raw = request("jobs/", token=token)
+                  jobs = json.loads(raw)
+                  assert isinstance(jobs, list) and jobs
+                  _, raw = request("applications/", token=token)
+                  apps = json.loads(raw)
+                  assert isinstance(apps, list)
+                  if apps:
+                      _, raw = request(f"applications/{apps[0]['id']}/messages/", token=token)
+                      assert isinstance(json.loads(raw), list)
+                  print(f"VIDEOJOB_REVIEWER_READBACK {role} jobs={len(jobs)} applications={len(apps)} conversation_read={bool(apps)}", flush=True)
+                  if role == "candidate":
+                      _, raw = request("privacy/companies/", token=token)
+                      assert isinstance(json.loads(raw), (list, dict))
+                      clips = [clip for job in jobs for clip in job.get("videos", [])]
+                      if clips:
+                          _, raw = request(f"assets/{clips[0]}/index.m3u8", token=token)
+                          assert raw.startswith(b"#EXTM3U")
+                          print("VIDEOJOB_REVIEWER_HLS_MANIFEST_VERIFIED", flush=True)
+                      else:
+                          print("VIDEOJOB_REVIEWER_NO_VISIBLE_VIDEO", flush=True)
+              except urllib.error.HTTPError as error:
+                  raise SystemExit(f"VideoJob reviewer check failed for {role}: HTTP {error.code}") from None
+              finally:
+                  if token:
+                      assert request("me/", data={}, token=token)[0] == 204
+              print(f"VIDEOJOB_REVIEWER_API_VERIFIED {role}", flush=True)
+          PY
+          )"
+          program_b64="$(printf '%s' "$program" | base64 -w0)"
+          printf '%s' "$sealed" | ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" \
+            "set -euo pipefail
+             cd /opt/aplus-publisher
+             base64 -d | openssl pkeyutl -decrypt -inkey .videojob-review-transfer/key.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 | docker compose exec -T web python manage.py shell -c \"\$(printf '%s' '$program_b64' | base64 -d)\""

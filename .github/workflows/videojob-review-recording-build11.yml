@@ -104,11 +104,17 @@ jobs:
               tap(["Weiter","Continue"],True);time.sleep(4)
               if not el(["Jobs"],5): raise RuntimeError("Disposable candidate interface not verified")
               privacy(False)
-              tap(["Mehr","More"],True);tap(["Konto löschen","Delete account"],True)
+              tap(["Mehr","More"],True)
+              if not tap(["Konto löschen","Delete account"]):
+                  cmd("POST","/execute/sync",{"script":"mobile: scroll","args":[{"direction":"down"}]})
+                  tap(["Konto löschen","Delete account"],True)
               privacy(True);value(["Aktuelles Passwort","Current password"],account[1])
               # Never reveal secrets in the recording; this is a secure masked input.
               privacy(False);tap(["Löschung bestätigen","Confirm deletion"],True)
-              tap(["Konto löschen","Delete account"],True)
+              get=cmd("POST","/execute/sync",{"script":"mobile: alert","args":[{"action":"getButtons"}]})
+              expected=next((x for x in ("Konto löschen","Delete account") if x in (get or [])),None)
+              if not expected: raise RuntimeError("The exact native delete-confirmation button was not found")
+              cmd("POST","/execute/sync",{"script":"mobile: alert","args":[{"action":"accept","buttonLabel":expected}]})
               if not el(["Konto gelöscht","Account deleted"],7): raise RuntimeError("Native deletion confirmation not observed")
               print("Native deletion confirmed for the disposable account only",flush=True)
               time.sleep(3)
@@ -118,6 +124,7 @@ jobs:
                   raise RuntimeError("Disposable account unexpectedly still logs in")
               except RuntimeError as e:
                   if not str(e).startswith("Reviewer API login rejected: HTTP "): raise
+                  if str(e).rsplit(" ",1)[-1] not in ("400","401","403"): raise
                   print("Deleted disposable account can no longer authenticate",flush=True)
           def make_account(role):
               a=os.getenv("VIDEOJOB_REVIEW_"+role+"_EMAIL");b=os.getenv("VIDEOJOB_REVIEW_"+role+"_PASSWORD")
@@ -134,10 +141,12 @@ jobs:
           def el(labels,tries=1):
               for _ in range(tries):
                   for label in labels:
-                      try:
-                          v=cmd("POST","/element",{"using":"accessibility id","value":label})
-                          return v.get("element-6066-11e4-a52e-4f735466cecf",v.get("ELEMENT"))
-                      except Exception: pass
+                      for using,query in [("accessibility id",label),("-ios predicate string","visible == 1 AND (label CONTAINS[c] "+repr(label)+" OR name CONTAINS[c] "+repr(label)+")")]:
+                          try:
+                              v=cmd("POST","/element",{"using":using,"value":query},timeout=7)
+                              e=v.get("element-6066-11e4-a52e-4f735466cecf",v.get("ELEMENT"))
+                              if e: return e
+                          except Exception: pass
                   time.sleep(.7)
               return None
           def tap(labels,required=False):
@@ -174,7 +183,10 @@ jobs:
               else:
                   tap(["Stellen","Vacancies"]); tap(["Bewerbungen","Applications"]); tap(["Kalender","Calendar"])
                   if tap(["Mehr","More"]): tap(["Jobvideos","Job videos"])
-              tap(["Mehr","More"],True);tap(["Abmelden","Sign out"],True)
+              tap(["Mehr","More"],True)
+              if not tap(["Abmelden","Sign out"]):
+                  cmd("POST","/execute/sync",{"script":"mobile: scroll","args":[{"direction":"down"}]})
+                  tap(["Abmelden","Sign out"],True)
               if not el(["E-Mail"],5): raise RuntimeError("Sign-out not verified before next account")
               return True
           def run():
@@ -203,7 +215,7 @@ jobs:
               if not (model.startswith("iPhone") and version=="27.0" and actual.get("isEmulator") is not True and actual.get("udid")):
                   raise RuntimeError("The previously working physical iPhone could not be identified from Kobiton metadata")
               print("Using the previously working physical "+model+" on iOS "+version,flush=True)
-              caps={"platformName":"iOS","appium:automationName":"XCUITest","appium:deviceName":model,"appium:udid":actual["udid"],"appium:platformVersion":version,"kobiton:deviceGroup":"KOBITON","kobiton:app":app_source,"kobiton:runtime":"appium2","kobiton:sessionName":"VideoJob 1.0 Build 11 genuine iPhone workflow","kobiton:sessionDescription":"Exact Publisher IPA; no rebuild; read-only demo workflows","appium:newCommandTimeout":75}
+              caps={"platformName":"iOS","appium:automationName":"XCUITest","appium:deviceName":model,"appium:udid":actual["udid"],"appium:platformVersion":version,"kobiton:deviceGroup":"KOBITON","kobiton:app":app_source,"kobiton:runtime":"appium2","kobiton:sessionName":"VideoJob Build 11 employer and disposable account deletion","kobiton:sessionDescription":"Exact Publisher IPA; no rebuild; read-only demo workflows","appium:newCommandTimeout":75}
               r=requests.post(hub+"/session",auth=auth,json={"capabilities":{"alwaysMatch":caps,"firstMatch":[{}]}},timeout=150)
               print("Appium session creation HTTP "+str(r.status_code),flush=True)
               if not r.ok:
@@ -249,7 +261,7 @@ jobs:
                   if not el(["E-Mail","Jobs","Stellen","Vacancies"],8): raise RuntimeError("VideoJob UI not observed after explicit launch")
                   print("Actual VideoJob UI observed after install",flush=True)
                   time.sleep(3)
-                  journey(candidate)
+                  # The candidate workflow was already authentically recorded in session 9180165.
                   journey(employer)
                   record_deletion()
               finally:

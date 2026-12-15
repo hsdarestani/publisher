@@ -10,7 +10,7 @@ jobs:
   iphone:
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: 13
+    timeout-minutes: 17
     steps:
       - run: |
           python -m pip install --quiet requests cryptography
@@ -238,7 +238,18 @@ jobs:
               model=str(actual.get("deviceName") or ""); version=str(actual.get("platformVersion") or "")
               if not (model.startswith("iPhone") and version=="27.0" and actual.get("isEmulator") is not True and actual.get("udid")):
                   raise RuntimeError("The previously working physical iPhone could not be identified from Kobiton metadata")
-              print("Using the previously working physical "+model+" on iOS "+version,flush=True)
+              print("Waiting for the previously working physical "+model+" on iOS "+version,flush=True)
+              device_api="https://api.kobiton.com/v1/devices/"+actual["udid"]
+              for attempt in range(13):
+                  try:
+                      st=requests.get(device_api,auth=auth,timeout=12)
+                      if st.ok:
+                          d=st.json()
+                          if d.get("isOnline") is True and d.get("isBooked") is False:
+                              print("Pinned real iPhone is online and available",flush=True);break
+                  except requests.exceptions.RequestException: pass
+                  if attempt==12: raise RuntimeError("The working iPhone remained booked or offline during the availability window")
+                  time.sleep(20)
               caps={"platformName":"iOS","appium:automationName":"XCUITest","appium:deviceName":model,"appium:udid":actual["udid"],"appium:platformVersion":version,"kobiton:deviceGroup":"KOBITON","kobiton:app":app_source,"kobiton:runtime":"appium2","kobiton:sessionName":"VideoJob Build 11 employer and disposable account deletion","kobiton:sessionDescription":"Exact Publisher IPA; no rebuild; read-only demo workflows","appium:newCommandTimeout":75}
               r=requests.post(hub+"/session",auth=auth,json={"capabilities":{"alwaysMatch":caps,"firstMatch":[{}]}},timeout=150)
               print("Appium session creation HTTP "+str(r.status_code),flush=True)

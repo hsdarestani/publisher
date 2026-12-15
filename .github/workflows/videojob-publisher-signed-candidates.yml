@@ -7,7 +7,7 @@ permissions: {contents: read}
 jobs:
   prepare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 24
     environment: production
     steps:
       - name: Require CI for the exact release source
@@ -15,9 +15,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          for i in {1..60}; do
-            state=$(gh api 'repos/hsdarestani/videojob/actions/runs?event=push&head_sha=a92bdb9526fff1cd756123d408c2a94cea115782' --jq '.workflow_runs[] | select(.name=="VideoJob verification") | .conclusion' | head -1)
-            if [ "$state" = success ]; then exit 0; fi
+          for i in {1..100}; do
+            state=$(gh api 'repos/hsdarestani/videojob/actions/runs?event=push&head_sha=56c441bc37b8ed561cf203b21a4df8304a4c3a6f' --jq '.workflow_runs[] | select(.name=="VideoJob verification") | .conclusion' | head -1)
+            if [ "$state" = success ] && [ "$(gh api repos/hsdarestani/videojob/git/ref/heads/main --jq .object.sha)" = "56c441bc37b8ed561cf203b21a4df8304a4c3a6f" ]; then exit 0; fi
             if [ "$state" = failure ] || [ "$state" = cancelled ]; then exit 1; fi
             sleep 10
           done
@@ -79,7 +79,7 @@ jobs:
                                       bundle_id="de.aplussolution.videojob", apple_app_id="6846818536",
                                       google_app_id="4973566133089573823",
                                       repository_url="https://github.com/hsdarestani/videojob")
-          version, number, revision = "1.0", 7, "a92bdb9526fff1cd756123d408c2a94cea115782"
+          version, number, revision = "1.0", 8, "56c441bc37b8ed561cf203b21a4df8304a4c3a6f"
           apple = AppleStoreClient(app.apple_account)
           versions = apple.request("GET", f"/apps/{app.apple_app_id}/appStoreVersions")["data"]
           assert any(v["attributes"].get("versionString") == version

@@ -1,0 +1,104 @@
+name: Verify VideoJob Build 8 internal TestFlight
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build8-testflight.yml]
+permissions: {contents: read}
+concurrency: videojob-testflight-8
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    environment: production
+    steps:
+      - name: Verify the processed build and enable existing internal beta access
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import json
+          import time
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.publisher.models import MobileApp, Release
+
+          app = MobileApp.objects.get(pk=6, slug="videojob", bundle_id="de.aplussolution.videojob",
+                                      apple_app_id="6846818536", repository_url="https://github.com/hsdarestani/videojob")
+          client = AppleStoreClient(app.apple_account)
+          build_id = None
+          for _ in range(150):
+              release = Release.objects.filter(app=app, version_name="1.0", build_number=8,
+                                               auto_submit=False, source_commit="56c441bc37b8ed561cf203b21a4df8304a4c3a6f").first()
+              if release:
+                  upload = release.jobs.filter(type="upload_apple").order_by("-pk").first()
+                  if upload and upload.status in {"failed", "cancelled"}:
+                      raise SystemExit("Publisher could not upload the signed IPA")
+                  signed = release.builds.filter(platform="ios", status="succeeded").first()
+                  if signed and signed.external_build_id:
+                      build_id = signed.external_build_id
+                      record = client.request("GET", f"/builds/{build_id}")["data"]
+                      status = record["attributes"]["processingState"]
+                      assert record["attributes"]["version"] == "8"
+                      if status == "VALID":
+                          break
+                      if status in {"FAILED", "INVALID"}:
+                          raise SystemExit(f"Apple processing state: {status}")
+              time.sleep(20)
+          else:
+              raise SystemExit("Build 8 has not completed App Store Connect processing")
+          print("VIDEOJOB_APP_STORE_CONNECT_BUILD_8_VALID", flush=True)
+
+          groups = client.request("GET", f"/apps/{app.apple_app_id}/betaGroups")["data"]
+          internal = [g for g in groups if g["attributes"].get("isInternalGroup")]
+          if len(internal) != 1:
+              raise SystemExit(f"Select the intended internal TestFlight group; {len(internal)} found")
+          group_path = f"/betaGroups/{internal[0]['id']}/relationships/builds"
+          linked = client.request("GET", group_path)["data"]
+          if not any(row["id"] == build_id for row in linked):
+              client.request("POST", group_path, data=json.dumps({"data": [{"type": "builds", "id": build_id}]}))
+          assert any(row["id"] == build_id for row in client.request("GET", group_path)["data"])
+          detail = client.request("GET", f"/builds/{build_id}/buildBetaDetail")["data"]["attributes"]
+          print("VIDEOJOB_BUILD_8_TESTFLIGHT_INTERNAL_STATE", detail.get("internalBuildState"), flush=True)
+          assert detail.get("internalBuildState") in {"READY_FOR_BETA_TESTING", "IN_BETA_TESTING"}, "Internal testing is pending Apple processing or metadata"
+          PY
+          REMOTE

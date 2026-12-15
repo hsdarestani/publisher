@@ -1,0 +1,256 @@
+name: VideoJob Build 11 — record verified reviewers and disposable deletion
+on:
+  push:
+    branches: [videojob-kobiton-build11]
+    paths: ['.github/workflows/videojob-review-recording-build11.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  iphone:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 13
+    steps:
+      - run: |
+          python -m pip install --quiet requests cryptography
+          command -v sshpass >/dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y sshpass; }
+      - name: Install existing IPA and record authentic workflows
+        env:
+          KOBITON_USERNAME: ${{ secrets.KOBITON_USERNAME }}
+          KOBITON_API_KEY: ${{ secrets.KOBITON_API_KEY }}
+          PUBLISHER_USER: ${{ secrets.ADMIN_EMAIL }}
+          PUBLISHER_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          PUBLISHER_HOST: ${{ secrets.HOST }}
+          SSHPASS: ${{ secrets.PASS }}
+          VIDEOJOB_REVIEW_CANDIDATE_EMAIL: ${{ secrets.VIDEOJOB_REVIEW_CANDIDATE_EMAIL }}
+          VIDEOJOB_REVIEW_CANDIDATE_PASSWORD: ${{ secrets.VIDEOJOB_REVIEW_CANDIDATE_PASSWORD }}
+          VIDEOJOB_REVIEW_EMPLOYER_EMAIL: ${{ secrets.VIDEOJOB_REVIEW_EMPLOYER_EMAIL }}
+          VIDEOJOB_REVIEW_EMPLOYER_PASSWORD: ${{ secrets.VIDEOJOB_REVIEW_EMPLOYER_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os,sys,time,base64,requests
+          from requests.auth import HTTPBasicAuth
+          def encrypt(data, filename):
+              from cryptography.hazmat.primitives import hashes, serialization
+              from cryptography.hazmat.primitives.asymmetric import padding
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              key=os.urandom(32); nonce=os.urandom(12)
+              pub=serialization.load_pem_public_key("-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsMJAFgV5hvilsbyuEeOR\nI5nJN+Hh9jjRsXTVZ9LQ4nTSXjvBmI1gMn5ISg5nH7E6gJnV0SfZgKeKtt45rxWg\nvtNauzU77HOLAsf4mBiE1vTJBe6niAgOWs1om9LjCNPSCLFU9IyOPYBpdm0vGjJp\nGHrTgvRm+b4aWCPUVC58elBCgu2OX5opsGeH5CA8v4qtkefjoyL83/eAN6cPQVo3\nQxtz8fDpxA+k1JTEFOkQwp1TEgd0Ks8rLXDOHC7ZqsIHfKQef+b0cJyD/4ow48o2\nSsNXQjkKGo/0aiFP5IOSO582sIWuw4EROzB8eD0QOZlIzb3+Jg3V/r5B8i5nutbq\nNwIDAQAB\n-----END PUBLIC KEY-----\n".encode())
+              wrapped=pub.encrypt(key,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              with open(filename,"wb") as f: f.write(len(wrapped).to_bytes(2,"big")+wrapped+nonce+AESGCM(key).encrypt(nonce,data,None))
+          
+          prod="https://videojob.smarbiz.sbs/api/"
+          def api_login(account):
+              s=requests.Session()
+              c=s.get(prod+"csrf/",timeout=20);c.raise_for_status()
+              r=s.post(prod+"auth/login/",headers={"Referer":prod,"X-CSRFToken":c.json()["csrf"]},json={"email":account[0],"password":account[1],"device":True},timeout=25)
+              if not r.ok: raise RuntimeError("Reviewer API login rejected: HTTP "+str(r.status_code))
+              t=r.json()["token"]
+              m=s.get(prod+"me/",headers={"Authorization":"Bearer "+t},timeout=20);m.raise_for_status()
+              return s,t,m.json()["role"]
+          def verify_reviewer(account,role):
+              if not account: raise RuntimeError("Protected "+role+" credentials unavailable")
+              s,t,seen=api_login(account)
+              try:
+                  if seen!=role: raise RuntimeError("Unexpected "+role+" reviewer role")
+                  print("Verified "+role+" reviewer login using protected credentials",flush=True)
+              finally:
+                  s.post(prod+"me/",headers={"Authorization":"Bearer "+t},timeout=20)
+          def direct_build_url():
+              import hashlib,re,urllib.parse
+              b="https://publisher.smarbiz.sbs"
+              release=b+"/apps/releases/87/";login=b+"/accounts/login/"
+              s=requests.Session();g=s.get(login,timeout=25);g.raise_for_status()
+              csrf=re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"',g.text)
+              if not csrf: raise RuntimeError("Publisher login form unavailable")
+              r=s.post(login,data={"csrfmiddlewaretoken":csrf[1],"username":os.environ["PUBLISHER_USER"],"password":os.environ["PUBLISHER_PASSWORD"],"next":"/apps/releases/87/"},headers={"Referer":login},timeout=45);r.raise_for_status()
+              page=s.get(release,timeout=25);page.raise_for_status()
+              links=set(re.findall(r'href="(/media/builds/[^"]+\.ipa)"',page.text))
+              if len(links)!=1: raise RuntimeError("Exact Publisher IPA link not found")
+              url=urllib.parse.urljoin(b,links.pop())
+              raw=requests.get(url,timeout=60);raw.raise_for_status()
+              if hashlib.sha256(raw.content).hexdigest()!="9ed7a115c602756a917f6365d4ad886c848583d824b275e14ec7a18d08590ee9":
+                  raise RuntimeError("Direct IPA hash different; session not launched")
+              print("Verified exact Build 11 IPA for supported direct-link install",flush=True)
+              return url
+          def provision_disposable():
+              import secrets, subprocess, tempfile
+              from pathlib import Path
+              host="143.20.60.195";port="9011"
+              if os.getenv("PUBLISHER_HOST")!=host or not os.getenv("SSHPASS"):
+                  raise RuntimeError("Publisher protected host is not the pinned VideoJob controller")
+              valid={"SHA256:iXAcK9yt/pL3uvxkQpFz11MadTzjLwPfcu2byjt2yOQ","SHA256:vlwJf+xlwTXyfow8YD9rKBVz6g1q2jLFrQRuyX3XRaE"}
+              scanned=subprocess.run(["ssh-keyscan","-T","10","-p",port,"-t","rsa,ecdsa,ed25519",host],capture_output=True,text=True,timeout=20)
+              lines=[]
+              for line in scanned.stdout.splitlines():
+                  p=subprocess.run(["ssh-keygen","-lf","-"],input=line+"\n",capture_output=True,text=True,timeout=5).stdout.split()
+                  if len(p)>1 and p[1] in valid: lines.append(line)
+              if not lines: raise RuntimeError("No matching pinned VideoJob controller key")
+              email="store-delete-"+secrets.token_hex(10)+"@videojob.smarbiz.sbs";password=secrets.token_urlsafe(36)
+              code="from django.db import transaction\nfrom jobs.models import User, Profile\nwith transaction.atomic():\n e="+repr(email)+"\n if User.objects.filter(username=e).exists(): raise ValueError('collision')\n u=User.objects.create_user(username=e,email=e,password="+repr(password)+",is_active=True)\n Profile.objects.create(user=u,role='candidate',adult=True,consent_version='store-review-disposable',visibility='private')\n print('DISPOSABLE_PROVISIONED')\n"
+              command='cd /opt/videojob-staging && r=$(cat current) && [[ "$r" =~ ^[0-9a-f]{40}$ ]] && test "$(cat "releases/$r/mode")" = public && docker compose -p videojob-staging --env-file .env -f "releases/$r/compose.yml" -f "releases/$r/public.yml" exec -T api python manage.py shell'
+              with tempfile.TemporaryDirectory() as tmp:
+                  f=Path(tmp)/"known_hosts";f.write_text("\n".join(lines)+"\n")
+                  reply=subprocess.run(["sshpass","-e","ssh","-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile="+str(f),"-o","ConnectTimeout=12","-p",port,"root@"+host,command],input=code,capture_output=True,text=True,timeout=45)
+              if reply.returncode!=0 or "DISPOSABLE_PROVISIONED" not in reply.stdout: raise RuntimeError("Disposable account provisioning did not confirm")
+              print("Provisioned a new synthetic private candidate for deletion only",flush=True)
+              return email,password
+          def record_deletion():
+              account=provision_disposable()
+              if not account[0].startswith("store-delete-"): raise RuntimeError("Refusing deletion for a non-disposable account")
+              privacy(True)
+              value(["E-Mail"],account[0]);value(["Passwort","Password"],account[1])
+              tap(["Weiter","Continue"],True);time.sleep(4)
+              if not el(["Jobs"],5): raise RuntimeError("Disposable candidate interface not verified")
+              privacy(False)
+              tap(["Mehr","More"],True);tap(["Konto löschen","Delete account"],True)
+              privacy(True);value(["Aktuelles Passwort","Current password"],account[1])
+              # Never reveal secrets in the recording; this is a secure masked input.
+              privacy(False);tap(["Löschung bestätigen","Confirm deletion"],True)
+              tap(["Konto löschen","Delete account"],True)
+              if not el(["Konto gelöscht","Account deleted"],7): raise RuntimeError("Native deletion confirmation not observed")
+              print("Native deletion confirmed for the disposable account only",flush=True)
+              time.sleep(3)
+              try:
+                  s,t,_=api_login(account)
+                  s.post(prod+"me/",headers={"Authorization":"Bearer "+t},timeout=20)
+                  raise RuntimeError("Disposable account unexpectedly still logs in")
+              except RuntimeError as e:
+                  if not str(e).startswith("Reviewer API login rejected: HTTP "): raise
+                  print("Deleted disposable account can no longer authenticate",flush=True)
+          def make_account(role):
+              a=os.getenv("VIDEOJOB_REVIEW_"+role+"_EMAIL");b=os.getenv("VIDEOJOB_REVIEW_"+role+"_PASSWORD")
+              return (a,b) if a and b else None
+          auth=HTTPBasicAuth(os.environ["KOBITON_USERNAME"],os.environ["KOBITON_API_KEY"])
+          hub="https://api.kobiton.com/wd/hub"; session=None; kid=None; steps=[]
+          def cmd(method,path,json=None,timeout=25):
+              r=requests.request(method,hub+"/session/"+session+path,auth=auth,json=json,timeout=timeout)
+              try: v=r.json().get("value")
+              except ValueError: v=None
+              if not r.ok or (isinstance(v,dict) and v.get("error")): raise RuntimeError("WebDriver command failed: HTTP "+str(r.status_code))
+              return v
+          def el(labels,tries=1):
+              for _ in range(tries):
+                  for label in labels:
+                      try:
+                          v=cmd("POST","/element",{"using":"accessibility id","value":label})
+                          return v.get("element-6066-11e4-a52e-4f735466cecf",v.get("ELEMENT"))
+                      except Exception: pass
+                  time.sleep(.7)
+              return None
+          def tap(labels,required=False):
+              e=el(labels,3)
+              if not e:
+                  if required: raise RuntimeError("Expected UI element was not found")
+                  return False
+              cmd("POST","/element/"+e+"/click",{})
+              time.sleep(2.5)
+              steps.append(labels[0]);print("Observed UI action: "+labels[0],flush=True)
+              return True
+          def value(labels,text):
+              e=el(labels,5)
+              if not e: raise RuntimeError("Login field unavailable")
+              cmd("POST","/element/"+e+"/click",{})
+              cmd("POST","/element/"+e+"/value",{"text":text,"value":list(text)})
+          def privacy(on):
+              cmd("POST","/appium/settings",{"settings":{"kobiton:privateMode":on}})
+          def journey(account):
+              privacy(True)
+              value(["E-Mail"],account[0])
+              value(["Passwort","Password"],account[1])
+              tap(["Weiter","Continue"],True)
+              time.sleep(5)
+              cand=bool(el(["Jobs"],4))
+              emp=bool(el(["Stellen","Vacancies"],2))
+              if not (cand or emp): raise RuntimeError("Authenticated app tabs not observed; login not verified")
+              privacy(False)
+              print("Verified authenticated "+("candidate" if cand else "employer")+" interface on physical device",flush=True)
+              if cand:
+                  tap(["Jobs"]); time.sleep(5)
+                  tap(["Suche","Search"]); tap(["Bewerbungen","Applications"]); tap(["Profil","Profile"])
+                  if tap(["Mehr","More"]): tap(["Datenschutz","Privacy"])
+              else:
+                  tap(["Stellen","Vacancies"]); tap(["Bewerbungen","Applications"]); tap(["Kalender","Calendar"])
+                  if tap(["Mehr","More"]): tap(["Jobvideos","Job videos"])
+              tap(["Mehr","More"],True);tap(["Abmelden","Sign out"],True)
+              if not el(["E-Mail"],5): raise RuntimeError("Sign-out not verified before next account")
+              return True
+          def run():
+              global session,kid
+              candidate=make_account("CANDIDATE")
+              employer=make_account("EMPLOYER")
+              verify_reviewer(candidate,"candidate");verify_reviewer(employer,"employer")
+              app_source="kobiton-store:v791904"
+              # Resolve metadata for the existing app version, never create another upload.
+              try:
+                  meta=requests.get("https://api.kobiton.com/v1/app/versions/791904",auth=auth,timeout=25)
+                  print("Existing app version metadata HTTP "+str(meta.status_code),flush=True)
+                  if meta.ok:
+                      z=meta.json(); app_state=z.get("state")
+                      print("Existing app state: "+str(app_state),flush=True)
+                      if app_state not in ("OK","READY"): app_source=direct_build_url()
+                  else: app_source=direct_build_url()
+              except requests.exceptions.RequestException as e:
+                  print("App repository metadata unavailable: "+type(e).__name__,flush=True)
+                  app_source=direct_build_url()
+              caps={"platformName":"iOS","appium:automationName":"XCUITest","appium:deviceName":"iPhone 18 Pro","appium:platformVersion":"27.0","kobiton:deviceGroup":"KOBITON","kobiton:app":app_source,"kobiton:runtime":"appium2","kobiton:sessionName":"VideoJob 1.0 Build 11 genuine iPhone workflow","kobiton:sessionDescription":"Exact Publisher IPA; no rebuild; read-only demo workflows","appium:newCommandTimeout":75}
+              r=requests.post(hub+"/session",auth=auth,json={"capabilities":{"alwaysMatch":caps,"firstMatch":[{}]}},timeout=150)
+              print("Appium session creation HTTP "+str(r.status_code),flush=True)
+              if not r.ok:
+                  try:
+                      v=r.json().get("value",{})
+                      msg=str(v.get("message",""))
+                      # Do not expose URLs, credential values or remote traceback.
+                      import re
+                      msg=re.sub(r'https?://\S+','[URL removed]',msg)
+                      for k in ("KOBITON_USERNAME","KOBITON_API_KEY"):
+                          if os.getenv(k): msg=msg.replace(os.environ[k],"[redacted]")
+                      print("Appium rejected: "+str(v.get("error","unknown"))+" — "+msg.split("\\n")[0][:300],flush=True)
+                  except Exception: pass
+                  return False
+              b=r.json();v=b.get("value") or {};session=v.get("sessionId") or b.get("sessionId");c=v.get("capabilities") or {}
+              kid=c.get("kobitonSessionId") or c.get("kobiton:sessionId")
+              if not session: raise RuntimeError("No WebDriver session ID returned")
+              print("Kobiton session ID: "+str(kid),flush=True)
+              try:
+                  if not el(["E-Mail","Jobs","Stellen","Vacancies"],8): raise RuntimeError("VideoJob UI not observed")
+                  print("Actual VideoJob UI observed after install",flush=True)
+                  time.sleep(3)
+                  journey(candidate)
+                  journey(employer)
+                  record_deletion()
+              finally:
+                  try: cmd("DELETE","",timeout=45);print("Device released",flush=True)
+                  except Exception: print("Device release request not confirmed; idle timeout applies",flush=True)
+              return True
+          ok=False
+          try: ok=run()
+          except Exception as e: print("Session stopped: "+(str(e) if isinstance(e,RuntimeError) else type(e).__name__),flush=True)
+          if kid:
+              for _ in range(5):
+                  try:
+                      rr=requests.get("https://api.kobiton.com/v1/sessions/"+str(kid),auth=auth,timeout=25)
+                      if rr.ok:
+                          d=rr.json()
+                          actual=d.get("actual") or {}
+                          print("Session metadata: device="+str(actual.get("deviceName"))+" OS="+str(actual.get("platformVersion"))+" emulator="+str(actual.get("isEmulator")),flush=True)
+                          path=(d.get("video") or {}).get("path")
+                          if path and path.startswith("https://"):
+                              data=requests.get(path,timeout=60); data.raise_for_status()
+                              if len(data.content)>1024:
+                                  encrypt(data.content,"VideoJob-Kobiton-recording.enc")
+                                  print("Authentic session video retrieved and encrypted for private transfer",flush=True)
+                                  break
+                  except Exception as e: print("Session recording query: "+type(e).__name__,flush=True)
+                  time.sleep(5)
+          if not ok: sys.exit(1)
+          PY
+      - name: Upload encrypted recording only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: videojob-authentic-recording-encrypted
+          path: VideoJob-Kobiton-recording.enc
+          if-no-files-found: ignore
+          retention-days: 1

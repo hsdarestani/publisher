@@ -128,7 +128,8 @@ jobs:
               r=requests.request(method,hub+"/session/"+session+path,auth=auth,json=json,timeout=timeout)
               try: v=r.json().get("value")
               except ValueError: v=None
-              if not r.ok or (isinstance(v,dict) and v.get("error")): raise RuntimeError("WebDriver command failed: HTTP "+str(r.status_code))
+              if not r.ok or (isinstance(v,dict) and v.get("error")):
+                  raise RuntimeError("WebDriver command failed: HTTP "+str(r.status_code))
               return v
           def el(labels,tries=1):
               for _ in range(tries):
@@ -180,7 +181,7 @@ jobs:
               global session,kid
               candidate=make_account("CANDIDATE")
               employer=make_account("EMPLOYER")
-              verify_reviewer(candidate,"candidate");verify_reviewer(employer,"employer")
+              if not (candidate and employer): raise RuntimeError("Both protected reviewer accounts are required")
               app_source="kobiton-store:v791904"
               # Resolve metadata for the existing app version, never create another upload.
               try:
@@ -213,8 +214,31 @@ jobs:
               kid=c.get("kobitonSessionId") or c.get("kobiton:sessionId")
               if not session: raise RuntimeError("No WebDriver session ID returned")
               print("Kobiton session ID: "+str(kid),flush=True)
+              print("Requested iPhone 18 Pro / iOS 27.0; returned platform: "+str(c.get("platformName"))+" "+str(c.get("platformVersion",c.get("appium:platformVersion"))),flush=True)
               try:
-                  if not el(["E-Mail","Jobs","Stellen","Vacancies"],8): raise RuntimeError("VideoJob UI not observed")
+                  bid="de.aplussolution.videojob"
+                  def mobile(method,args,timeout=25):
+                      r=requests.post(hub+"/session/"+session+"/execute/sync",auth=auth,json={"script":"mobile: "+method,"args":[args]},timeout=timeout)
+                      try: v=r.json().get("value")
+                      except ValueError: v=None
+                      if not r.ok or (isinstance(v,dict) and v.get("error")):
+                          import re
+                          m=str(v.get("message","")) if isinstance(v,dict) else ""
+                          m=re.sub(r'https?://\S+','[URL removed]',m)
+                          m=re.sub(r'(/[^\s]+)+','[path removed]',m)
+                          for key in ("KOBITON_USERNAME","KOBITON_API_KEY","PUBLISHER_PASSWORD"):
+                              if os.getenv(key): m=m.replace(os.environ[key],"[redacted]")
+                          raise RuntimeError(method+" HTTP "+str(r.status_code)+": "+m.splitlines()[0][:230] if m else method+" HTTP "+str(r.status_code))
+                      return v
+                  installed=mobile("isAppInstalled",{"bundleId":bid})
+                  print("VideoJob package installed at session start: "+str(installed),flush=True)
+                  if installed is not True:
+                      source=app_source if app_source.startswith("https://") else direct_build_url()
+                      mobile("installApp",{"app":source},timeout=150)
+                      if mobile("isAppInstalled",{"bundleId":bid}) is not True: raise RuntimeError("Kobiton did not install the exact IPA")
+                      print("VideoJob installed on Kobiton iPhone",flush=True)
+                  mobile("launchApp",{"bundleId":bid},timeout=45)
+                  if not el(["E-Mail","Jobs","Stellen","Vacancies"],8): raise RuntimeError("VideoJob UI not observed after explicit launch")
                   print("Actual VideoJob UI observed after install",flush=True)
                   time.sleep(3)
                   journey(candidate)

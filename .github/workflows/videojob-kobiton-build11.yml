@@ -1,0 +1,71 @@
+name: VideoJob Build 11 — Kobiton IPA import (no build)
+on:
+  push:
+    branches: [videojob-kobiton-build11]
+    paths: ['.github/workflows/videojob-kobiton-build11.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 8
+    steps:
+      - name: Import the exact existing Publisher IPA
+        env:
+          KOBITON_USERNAME: ${{ secrets.KOBITON_USERNAME }}
+          KOBITON_API_KEY: ${{ secrets.KOBITON_API_KEY }}
+          PUBLISHER_USER: ${{ secrets.ADMIN_EMAIL }}
+          PUBLISHER_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, os, re, sys, time
+          import requests
+          from requests.auth import HTTPBasicAuth
+          def checked(r, stage):
+              if not r.ok:
+                  raise RuntimeError(f"{stage}: HTTP {r.status_code}")
+              return r
+          def main():
+              for key in ("KOBITON_USERNAME", "KOBITON_API_KEY", "PUBLISHER_USER", "PUBLISHER_PASSWORD"):
+                  if not os.getenv(key): raise RuntimeError(f"Missing protected secret: {key}")
+              base="https://publisher.smarbiz.sbs"
+              artifact="/apps/jobs/1662/artifact/"
+              login=base+"/accounts/login/"
+              s=requests.Session()
+              html=checked(s.get(login,timeout=30),"Publisher login page").text
+              match=re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"',html)
+              if not match: raise RuntimeError("Publisher sign-in token absent")
+              r=s.post(login,data={"csrfmiddlewaretoken":match[1],"username":os.environ["PUBLISHER_USER"],"password":os.environ["PUBLISHER_PASSWORD"],"next":artifact},headers={"Referer":login},timeout=45)
+              checked(r,"Publisher sign in")
+              data=checked(s.get(base+artifact,timeout=90),"Existing IPA download").content
+              digest=hashlib.sha256(data).hexdigest()
+              if digest!="9ed7a115c602756a917f6365d4ad886c848583d824b275e14ec7a18d08590ee9":
+                  raise RuntimeError("Publisher download does not match Build 11; nothing uploaded")
+              print("Exact Build 11 IPA SHA-256 verified",flush=True)
+              auth=HTTPBasicAuth(os.environ["KOBITON_USERNAME"],os.environ["KOBITON_API_KEY"])
+              api="https://api.kobiton.com/v2/apps"
+              name="VideoJob-Build11.ipa"
+              req=checked(requests.post(api+"/upload-url",auth=auth,json={"file_name":name},timeout=45),"Kobiton upload URL").json()
+              signed_url=req["url"]
+              if not signed_url.startswith("https://"): raise RuntimeError("Non-HTTPS upload URL")
+              checked(requests.put(signed_url,headers={"Content-Type":"application/octet-stream","x-amz-tagging":"unsaved=true"},data=data,timeout=120),"Kobiton private storage PUT")
+              app=checked(requests.post(api,auth=auth,json={"file_name":name,"app_path":req["app_path"]},timeout=45),"Kobiton create app").json()
+              v=app["version_id"]
+              print(f"Kobiton app version ID: {v}",flush=True)
+              for _ in range(20):
+                  state=checked(requests.get(api+"/parsing-status",params={"appVersionId":v},auth=auth,timeout=20),"Kobiton parsing status").json()
+                  if state["state"]=="OK":
+                      print(f"Kobiton app ready: app ID {state['app_id']}; version ID {v}",flush=True)
+                      return
+                  if state["state"]!="PARSING": raise RuntimeError("Kobiton parsing failed")
+                  time.sleep(5)
+              raise RuntimeError("Parsing did not finish in time")
+          try: main()
+          except RuntimeError as e:
+              print(str(e),file=sys.stderr); sys.exit(1)
+          except Exception as e:
+              print(f"Import stopped: {type(e).__name__} (private details withheld)",file=sys.stderr); sys.exit(1)
+          PY

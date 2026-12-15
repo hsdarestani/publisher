@@ -1,0 +1,82 @@
+name: VideoJob Build 11 — attach verified iPhone evidence
+on:
+  push:
+    branches: [videojob-kobiton-build11]
+    paths: ['.github/workflows/videojob-apple-attach-build11.yml']
+permissions:
+  contents: read
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 8
+    steps:
+      - run: python -m pip install --quiet requests 'PyJWT[crypto]'
+      - name: Attach authentic candidate recording to the existing Apple Build 11
+        env:
+          KOBITON_USERNAME: ${{ secrets.KOBITON_USERNAME }}
+          KOBITON_API_KEY: ${{ secrets.KOBITON_API_KEY }}
+          APPLE_ISSUER_ID: ${{ secrets.APPLE_ISSUER_ID }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
+          APPLE_PRIVATE_KEY_P8: ${{ secrets.APPLE_PRIVATE_KEY_P8 }}
+        run: |
+          python - <<'PY'
+          import base64,hashlib,os,sys,time,jwt,requests
+          from requests.auth import HTTPBasicAuth
+          def work():
+              k=os.environ["APPLE_PRIVATE_KEY_P8"].replace("\\n","\n")
+              if "BEGIN PRIVATE KEY" not in k: k=base64.b64decode(k).decode()
+              now=int(time.time())
+              tok=jwt.encode({"iss":os.environ["APPLE_ISSUER_ID"],"iat":now,"exp":now+900,"aud":"appstoreconnect-v1"},k,algorithm="ES256",headers={"kid":os.environ["APPLE_KEY_ID"]})
+              apple=requests.Session();apple.headers["Authorization"]="Bearer "+tok
+              auth=HTTPBasicAuth(os.environ["KOBITON_USERNAME"],os.environ["KOBITON_API_KEY"])
+              base="https://api.appstoreconnect.apple.com/v1"
+              def req(method,path,**kwargs):
+                  r=apple.request(method,base+path,timeout=40,**kwargs)
+                  if not r.ok:
+                      try: errs="; ".join(str(e.get("code")) for e in r.json().get("errors",[]))
+                      except Exception: errs=""
+                      raise RuntimeError("Apple "+method+" HTTP "+str(r.status_code)+" "+errs[:140])
+                  return r.json()["data"]
+              versions=req("GET","/apps/6846818536/appStoreVersions",params={"filter[platform]":"IOS","filter[versionString]":"1.0"})
+              if len(versions)!=1: raise RuntimeError("Could not identify exact iOS 1.0 version")
+              vid=versions[0]["id"]
+              b=req("GET","/appStoreVersions/"+vid+"/build")
+              if not b or str(b["attributes"]["version"])!="11": raise RuntimeError("App Store version is not attached to Build 11")
+              review=req("GET","/appStoreVersions/"+vid+"/appStoreReviewDetail")
+              rid=review["id"]
+              def attach(sid,name,sha):
+                  r=requests.get("https://api.kobiton.com/v1/sessions/"+str(sid),auth=auth,timeout=30);r.raise_for_status()
+                  d=r.json();actual=d.get("executionData",{}).get("actual") or d.get("actual") or {}
+                  if not str(actual.get("deviceName") or "").startswith("iPhone") or actual.get("isEmulator") is True: raise RuntimeError("Kobiton metadata does not identify a real iPhone")
+                  url=(d.get("video") or {}).get("path") or ""
+                  if not url.startswith("https://"): raise RuntimeError("No complete Kobiton recording")
+                  video=requests.get(url,timeout=80);video.raise_for_status()
+                  data=video.content
+                  if hashlib.sha256(data).hexdigest()!=sha or b"ftyp" not in data[:16]:
+                      raise RuntimeError("Recording does not match the reviewed video")
+                  old=req("GET","/appStoreReviewDetails/"+rid+"/appStoreReviewAttachments")
+                  for a in old:
+                      if a["attributes"].get("fileName")==name and a["attributes"].get("assetDeliveryState",{}).get("state")=="COMPLETE":
+                          print("Verified existing Apple attachment: "+name,flush=True);return
+                  a=req("POST","/appStoreReviewAttachments",json={"data":{"type":"appStoreReviewAttachments","attributes":{"fileName":name,"fileSize":len(data)},"relationships":{"appStoreReviewDetail":{"data":{"type":"appStoreReviewDetails","id":rid}}}}})
+                  aid=a["id"]
+                  for op in a["attributes"]["uploadOperations"]:
+                      h={x["name"]:x["value"] for x in op.get("requestHeaders",[])}
+                      at=op["offset"];n=op["length"]
+                      p=requests.request(op["method"],op["url"],headers=h,data=data[at:at+n],timeout=120)
+                      if not p.ok: raise RuntimeError("Apple attachment chunk upload HTTP "+str(p.status_code))
+                  req("PATCH","/appStoreReviewAttachments/"+aid,json={"data":{"type":"appStoreReviewAttachments","id":aid,"attributes":{"sourceFileChecksum":hashlib.md5(data).hexdigest(),"uploaded":True}}})
+                  for _ in range(12):
+                      a=req("GET","/appStoreReviewAttachments/"+aid)
+                      state=a["attributes"].get("assetDeliveryState",{}).get("state")
+                      if state=="COMPLETE":
+                          print("Apple review attachment verified COMPLETE: "+name,flush=True);return
+                      if state=="FAILED": raise RuntimeError("Apple attachment processing FAILED")
+                      time.sleep(5)
+                  raise RuntimeError("Apple attachment submitted but processing not confirmed")
+              attach(9180165,"VideoJob-Build11-iPhone-Candidate.mp4","c23474b4b70ad71eee77faad7dc49c5bfa5434bd5f5a1f5889811b7e37c9f736")
+          try: work()
+          except Exception as e:
+              print("Attachment stopped: "+(str(e) if isinstance(e,RuntimeError) else type(e).__name__),flush=True);sys.exit(1)
+          PY

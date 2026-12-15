@@ -1,0 +1,218 @@
+name: VideoJob Build 11 — real iPhone session and Play APK
+on:
+  push:
+    branches: [videojob-kobiton-build11]
+    paths: ['.github/workflows/videojob-device-recording-build11.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  iphone:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - run: python -m pip install --quiet requests 'PyJWT[crypto]'
+      - name: Install existing IPA and record authentic workflows
+        env:
+          KOBITON_USERNAME: ${{ secrets.KOBITON_USERNAME }}
+          KOBITON_API_KEY: ${{ secrets.KOBITON_API_KEY }}
+          APPLE_ISSUER_ID: ${{ secrets.APPLE_ISSUER_ID }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
+          APPLE_PRIVATE_KEY_P8: ${{ secrets.APPLE_PRIVATE_KEY_P8 }}
+          VIDEOJOB_REVIEW_CANDIDATE_EMAIL: ${{ secrets.VIDEOJOB_REVIEW_CANDIDATE_EMAIL }}
+          VIDEOJOB_REVIEW_CANDIDATE_PASSWORD: ${{ secrets.VIDEOJOB_REVIEW_CANDIDATE_PASSWORD }}
+          VIDEOJOB_REVIEW_EMPLOYER_EMAIL: ${{ secrets.VIDEOJOB_REVIEW_EMPLOYER_EMAIL }}
+          VIDEOJOB_REVIEW_EMPLOYER_PASSWORD: ${{ secrets.VIDEOJOB_REVIEW_EMPLOYER_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os,sys,time,base64,requests
+          from requests.auth import HTTPBasicAuth
+          def encrypt(data, filename):
+              from cryptography.hazmat.primitives import hashes, serialization
+              from cryptography.hazmat.primitives.asymmetric import padding
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              key=os.urandom(32); nonce=os.urandom(12)
+              pub=serialization.load_pem_public_key("-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsMJAFgV5hvilsbyuEeOR\nI5nJN+Hh9jjRsXTVZ9LQ4nTSXjvBmI1gMn5ISg5nH7E6gJnV0SfZgKeKtt45rxWg\nvtNauzU77HOLAsf4mBiE1vTJBe6niAgOWs1om9LjCNPSCLFU9IyOPYBpdm0vGjJp\nGHrTgvRm+b4aWCPUVC58elBCgu2OX5opsGeH5CA8v4qtkefjoyL83/eAN6cPQVo3\nQxtz8fDpxA+k1JTEFOkQwp1TEgd0Ks8rLXDOHC7ZqsIHfKQef+b0cJyD/4ow48o2\nSsNXQjkKGo/0aiFP5IOSO582sIWuw4EROzB8eD0QOZlIzb3+Jg3V/r5B8i5nutbq\nNwIDAQAB\n-----END PUBLIC KEY-----\n".encode())
+              wrapped=pub.encrypt(key,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              with open(filename,"wb") as f: f.write(len(wrapped).to_bytes(2,"big")+wrapped+nonce+AESGCM(key).encrypt(nonce,data,None))
+          
+          def apple_account():
+              try:
+                  import jwt
+                  k=os.environ["APPLE_PRIVATE_KEY_P8"].replace("\\n","\n")
+                  if "BEGIN PRIVATE KEY" not in k: k=base64.b64decode(k).decode()
+                  token=jwt.encode({"iss":os.environ["APPLE_ISSUER_ID"],"iat":int(time.time()),"exp":int(time.time())+600,"aud":"appstoreconnect-v1"},k,algorithm="ES256",headers={"kid":os.environ["APPLE_KEY_ID"]})
+                  headers={"Authorization":"Bearer "+token}
+                  base="https://api.appstoreconnect.apple.com/v1"
+                  r=requests.get(base+"/apps/6846818536/appStoreVersions",params={"filter[versionString]":"1.0","filter[platform]":"IOS"},headers=headers,timeout=25)
+                  r.raise_for_status()
+                  versions=r.json()["data"]
+                  if len(versions)!=1: return None
+                  r=requests.get(base+"/appStoreVersions/"+versions[0]["id"]+"/appStoreReviewDetail",headers=headers,timeout=25);r.raise_for_status()
+                  attrs=r.json()["data"]["attributes"]
+                  if attrs.get("demoAccountName") and attrs.get("demoAccountPassword"):
+                      return (attrs["demoAccountName"],attrs["demoAccountPassword"])
+              except Exception: print("Apple reviewer details unavailable via read-only API; using protected demo secrets if present",flush=True)
+              return None
+          def make_account(role):
+              a=os.getenv("VIDEOJOB_REVIEW_"+role+"_EMAIL");b=os.getenv("VIDEOJOB_REVIEW_"+role+"_PASSWORD")
+              return (a,b) if a and b else None
+          auth=HTTPBasicAuth(os.environ["KOBITON_USERNAME"],os.environ["KOBITON_API_KEY"])
+          hub="https://api.kobiton.com/wd/hub"; session=None; kid=None; steps=[]
+          def cmd(method,path,json=None,timeout=25):
+              r=requests.request(method,hub+"/session/"+session+path,auth=auth,json=json,timeout=timeout)
+              try: v=r.json().get("value")
+              except ValueError: v=None
+              if not r.ok or (isinstance(v,dict) and v.get("error")): raise RuntimeError("WebDriver command failed: HTTP "+str(r.status_code))
+              return v
+          def el(labels,tries=1):
+              for _ in range(tries):
+                  for label in labels:
+                      try:
+                          v=cmd("POST","/element",{"using":"accessibility id","value":label})
+                          return v.get("element-6066-11e4-a52e-4f735466cecf",v.get("ELEMENT"))
+                      except Exception: pass
+                  time.sleep(.7)
+              return None
+          def tap(labels,required=False):
+              e=el(labels,3)
+              if not e:
+                  if required: raise RuntimeError("Expected UI element was not found")
+                  return False
+              cmd("POST","/element/"+e+"/click",{})
+              time.sleep(2.5)
+              steps.append(labels[0]);print("Observed UI action: "+labels[0],flush=True)
+              return True
+          def value(labels,text):
+              e=el(labels,5)
+              if not e: raise RuntimeError("Login field unavailable")
+              cmd("POST","/element/"+e+"/click",{})
+              cmd("POST","/element/"+e+"/value",{"text":text,"value":list(text)})
+          def privacy(on):
+              cmd("POST","/appium/settings",{"settings":{"kobiton:privateMode":on}})
+          def journey(account):
+              privacy(True)
+              value(["E-Mail"],account[0])
+              value(["Passwort","Password"],account[1])
+              tap(["Weiter","Continue"],True)
+              time.sleep(5)
+              cand=bool(el(["Jobs"],4))
+              emp=bool(el(["Stellen","Vacancies"],2))
+              if not (cand or emp): raise RuntimeError("Authenticated app tabs not observed; login not verified")
+              privacy(False)
+              print("Verified authenticated "+("candidate" if cand else "employer")+" interface on physical device",flush=True)
+              if cand:
+                  tap(["Jobs"]); time.sleep(5)
+                  tap(["Suche","Search"]); tap(["Bewerbungen","Applications"]); tap(["Profil","Profile"])
+                  if tap(["Mehr","More"]): tap(["Datenschutz","Privacy"])
+              else:
+                  tap(["Stellen","Vacancies"]); tap(["Bewerbungen","Applications"]); tap(["Kalender","Calendar"])
+                  if tap(["Mehr","More"]): tap(["Jobvideos","Job videos"])
+              if tap(["Mehr","More"]): tap(["Konto löschen","Delete account"])
+              time.sleep(2)
+              if tap(["Mehr","More"]): tap(["Abmelden","Sign out"])
+              return True
+          def run():
+              global session,kid
+              candidate=make_account("CANDIDATE") or apple_account()
+              employer=make_account("EMPLOYER")
+              caps={"platformName":"iOS","appium:automationName":"XCUITest","appium:deviceName":"iPhone 18 Pro","appium:platformVersion":"27.0","kobiton:runtime":"appium2","kobiton:deviceGroup":"KOBITON","kobiton:app":"kobiton-store:v791904","kobiton:sessionName":"VideoJob 1.0 Build 11 genuine iPhone workflow","kobiton:sessionDescription":"Exact Publisher IPA; no rebuild; read-only demo workflows","appium:newCommandTimeout":75,"appium:bundleId":"de.aplussolution.videojob"}
+              r=requests.post(hub+"/session",auth=auth,json={"capabilities":{"alwaysMatch":caps,"firstMatch":[{}]}},timeout=150)
+              print("Appium session creation HTTP "+str(r.status_code),flush=True)
+              if not r.ok:
+                  try: print("Appium error category: "+str(r.json().get("value",{}).get("error","unknown"))[:100],flush=True)
+                  except Exception: pass
+                  return False
+              b=r.json();v=b.get("value") or {};session=v.get("sessionId") or b.get("sessionId");c=v.get("capabilities") or {}
+              kid=c.get("kobitonSessionId") or c.get("kobiton:sessionId")
+              if not session: raise RuntimeError("No WebDriver session ID returned")
+              print("Kobiton session ID: "+str(kid),flush=True)
+              try:
+                  if not el(["E-Mail","Jobs","Stellen","Vacancies"],8): raise RuntimeError("VideoJob UI not observed")
+                  print("Actual VideoJob UI observed after install",flush=True)
+                  time.sleep(3)
+                  if not candidate and not employer: print("Reviewer account unavailable; no authenticated workflows claimed",flush=True)
+                  for a in [candidate,employer]:
+                      if a:
+                          journey(a)
+              finally:
+                  try: cmd("DELETE","",timeout=45);print("Device released",flush=True)
+                  except Exception: print("Device release request not confirmed; idle timeout applies",flush=True)
+              return True
+          ok=False
+          try: ok=run()
+          except Exception as e: print("Session stopped: "+(str(e) if isinstance(e,RuntimeError) else type(e).__name__),flush=True)
+          if kid:
+              for _ in range(5):
+                  try:
+                      rr=requests.get("https://api.kobiton.com/v1/sessions/"+str(kid),auth=auth,timeout=25)
+                      if rr.ok:
+                          d=rr.json()
+                          actual=d.get("actual") or {}
+                          print("Session metadata: device="+str(actual.get("deviceName"))+" OS="+str(actual.get("platformVersion"))+" emulator="+str(actual.get("isEmulator")),flush=True)
+                          path=(d.get("video") or {}).get("path")
+                          if path and path.startswith("https://"):
+                              data=requests.get(path,timeout=60); data.raise_for_status()
+                              if len(data.content)>1024:
+                                  encrypt(data.content,"VideoJob-Kobiton-recording.enc")
+                                  print("Authentic session video retrieved and encrypted for private transfer",flush=True)
+                                  break
+                  except Exception as e: print("Session recording query: "+type(e).__name__,flush=True)
+                  time.sleep(5)
+          if not ok: sys.exit(1)
+          PY
+      - name: Upload encrypted recording only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: videojob-authentic-recording-encrypted
+          path: VideoJob-Kobiton-recording.enc
+          if-no-files-found: ignore
+          retention-days: 1
+  play-apk:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet google-auth requests cryptography
+      - name: Retrieve already generated Play APK
+        env:
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          python - <<'PY'
+          import os,json,requests,sys
+          def encrypt(data, filename):
+              from cryptography.hazmat.primitives import hashes, serialization
+              from cryptography.hazmat.primitives.asymmetric import padding
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              key=os.urandom(32); nonce=os.urandom(12)
+              pub=serialization.load_pem_public_key("-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsMJAFgV5hvilsbyuEeOR\nI5nJN+Hh9jjRsXTVZ9LQ4nTSXjvBmI1gMn5ISg5nH7E6gJnV0SfZgKeKtt45rxWg\nvtNauzU77HOLAsf4mBiE1vTJBe6niAgOWs1om9LjCNPSCLFU9IyOPYBpdm0vGjJp\nGHrTgvRm+b4aWCPUVC58elBCgu2OX5opsGeH5CA8v4qtkefjoyL83/eAN6cPQVo3\nQxtz8fDpxA+k1JTEFOkQwp1TEgd0Ks8rLXDOHC7ZqsIHfKQef+b0cJyD/4ow48o2\nSsNXQjkKGo/0aiFP5IOSO582sIWuw4EROzB8eD0QOZlIzb3+Jg3V/r5B8i5nutbq\nNwIDAQAB\n-----END PUBLIC KEY-----\n".encode())
+              wrapped=pub.encrypt(key,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              with open(filename,"wb") as f: f.write(len(wrapped).to_bytes(2,"big")+wrapped+nonce+AESGCM(key).encrypt(nonce,data,None))
+          
+          from google.oauth2 import service_account
+          from google.auth.transport.requests import AuthorizedSession
+          try:
+              cred=service_account.Credentials.from_service_account_info(json.loads(os.environ["GOOGLE_PLAY_SERVICE_ACCOUNT_JSON"]),scopes=["https://www.googleapis.com/auth/androidpublisher"])
+              s=AuthorizedSession(cred)
+              base="https://androidpublisher.googleapis.com/androidpublisher/v3/applications/de.aplussolution.videojob/generatedApks/11"
+              res=s.get(base,timeout=60)
+              print("Google generated APK metadata HTTP "+str(res.status_code),flush=True)
+              res.raise_for_status()
+              groups=res.json().get("generatedApks",[])
+              chosen=next((g["generatedUniversalApk"]["downloadId"] for g in groups if g.get("generatedUniversalApk",{}).get("downloadId")),None)
+              if not chosen: print("Play has not exposed a universal APK for version 11");sys.exit(0)
+              r=s.get(base+"/downloads/"+chosen+":download",timeout=120);r.raise_for_status()
+              if not r.content.startswith(b"PK"): raise RuntimeError("APK response is not a ZIP archive")
+              encrypt(r.content,"VideoJob-Build11-Play-signed.apk.enc")
+              print("Existing Play-generated universal APK retrieved (encrypted transfer)",flush=True)
+          except Exception as e: print("Play APK retrieval stopped: "+type(e).__name__,flush=True);sys.exit(1)
+          PY
+      - name: Upload encrypted APK only
+        uses: actions/upload-artifact@v4
+        with:
+          name: videojob-play-apk-encrypted
+          path: VideoJob-Build11-Play-signed.apk.enc
+          if-no-files-found: ignore
+          retention-days: 1

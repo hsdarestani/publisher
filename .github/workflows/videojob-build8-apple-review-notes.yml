@@ -1,0 +1,130 @@
+name: Prepare VideoJob Build 8 App Review Information
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build8-apple-review-notes.yml]
+permissions: {contents: read}
+concurrency: videojob-store-upload-81
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Save draft review notes and transfer both verified accounts directly to Apple
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          sealed="$(gh run view 49183475228 --repo hsdarestani/beonmeet --job 151301595911 --log \
+            | sed -nE 's/^.*VJ REVIEW_SEALED ([A-Za-z0-9+/]{512})[[:space:]]*$/\1/p')"
+          [[ "$sealed" =~ ^[A-Za-z0-9+/]{512}$ ]]
+          echo "::add-mask::$sealed"
+          program="$(cat <<'PY'
+          import json
+          import re
+          import sys
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.publisher.models import Release
+
+          def prepare_notes():
+              passwords = json.load(sys.stdin)
+              assert set(passwords) == {"candidate", "employer"}
+              assert all(isinstance(value, str) and 40 <= len(value) <= 64 for value in passwords.values())
+              release = Release.objects.select_related("app__apple_account").get(
+                  pk=84, app_id=6, app__slug="videojob", app__bundle_id="de.aplussolution.videojob",
+                  app__apple_app_id="6846818536", version_name="1.0", build_number=8,
+                  source_commit="56c441bc37b8ed561cf203b21a4df8304a4c3a6f")
+              app = release.app
+              client = AppleStoreClient(app.apple_account)
+              version, = [v for v in client.request("GET", f"/apps/{app.apple_app_id}/appStoreVersions")["data"]
+                          if v["attributes"]["versionString"] == "1.0" and v["attributes"]["platform"] == "IOS"]
+              attrs = version["attributes"]
+              assert (attrs.get("appVersionState") or attrs.get("appStoreState")) in {
+                  "REJECTED", "PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED"}
+              base = f"/appStoreVersions/{version['id']}"
+              build = release.builds.get(platform="ios", status="succeeded")
+              assert build.external_build_id and client.request("GET", base + "/relationships/build")["data"]["id"] == build.external_build_id
+              details = client.request("GET", base + "/appStoreReviewDetail")["data"]
+              username = "store-candidate@videojob.smarbiz.sbs"
+              assert details["attributes"].get("demoAccountName") in {None, "", username}
+              notes = (
+                  "VideoJob is a free video-first recruitment app for job seekers and employers. "
+                  "Candidates can find jobs and share introduction videos. Employers can publish listings, review applications, exchange messages and schedule interviews.\n\n"
+                  "Use the supplied candidate account to sign in and open a vacancy, view its video and apply. "
+                  "Under Profile → My documents, record or choose a video, preview it in the editor and upload it. "
+                  "Use the listing or conversation action menu to report content, and Profile → Privacy to block an employer.\n\n"
+                  "Employer sign-in: store-employer@videojob.smarbiz.sbs\n"
+                  "Employer password: " + passwords["employer"] + "\n"
+                  "Open the seeded company workspace, review applications and use the messages and interview controls. "
+                  "The two dedicated accounts use fictional content in an isolated reviewer workspace.\n\n"
+                  "Public enrollment starts with Registration link on the sign-in screen and continues by email verification. "
+                  "For an account deletion walkthrough, use a separate disposable candidate. In Profile → Account, request deletion and confirm with the current password. "
+                  "Please preserve both shared reviewer accounts.\n\n"
+                  "VideoJob serves German-speaking hiring workflows and offers German and English. "
+                  "The iOS app uses Expo and React Native and connects to the VideoJob HTTPS backend at videojob.smarbiz.sbs. "
+                  "The intended release has no in-app purchases, paid subscriptions or external checkout in the iOS app.\n\n"
+                  "Privacy: https://videojob.smarbiz.sbs/privacy\n"
+                  "Terms: https://videojob.smarbiz.sbs/terms\n"
+                  "Account deletion: https://videojob.smarbiz.sbs/account-deletion\n\n"
+                  "The physical-iPhone recording will be supplied with the App Review response."
+              )
+              path = f"/appStoreReviewDetails/{details['id']}"
+              values = {"notes": notes, "demoAccountName": username, "demoAccountPassword": passwords["candidate"], "demoAccountRequired": True}
+              client.request("PATCH", path, data=json.dumps({"data": {"type": "appStoreReviewDetails",
+                             "id": details["id"], "attributes": values}}))
+              saved = client.request("GET", base + "/appStoreReviewDetail")["data"]["attributes"]
+              assert saved["notes"] == notes and saved["demoAccountName"] == username and saved["demoAccountRequired"]
+              print("VIDEOJOB_APPLE_BUILD_8_NOTES_AND_BOTH_REVIEWER_ACCOUNTS_VERIFIED", flush=True)
+
+          try:
+              prepare_notes()
+          except Exception as exc:
+              status = re.search(r"Apple API (\d{3}):", str(exc))
+              raise SystemExit("VideoJob review notes stopped: " + type(exc).__name__ +
+                               (" HTTP " + status[1] if status else "")) from None
+          PY
+          )"
+          program_b64="$(printf '%s' "$program" | base64 -w0)"
+          printf '%s' "$sealed" | ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" \
+            "set -euo pipefail
+             cd /opt/aplus-publisher
+             base64 -d | openssl pkeyutl -decrypt -inkey .videojob-review-transfer/key.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 | docker compose exec -T web python manage.py shell -c \"\$(printf '%s' '$program_b64' | base64 -d)\""

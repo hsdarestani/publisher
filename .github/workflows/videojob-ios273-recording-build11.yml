@@ -260,7 +260,16 @@ jobs:
               if not e:
                   if required: raise RuntimeError("Expected UI element was not found")
                   return False
-              cmd("POST","/element/"+e+"/click",{})
+              try: cmd("POST","/element/"+e+"/click",{})
+              except RuntimeError:
+                  e=el(labels,2)
+                  if not e:
+                      if required: raise RuntimeError("The live control disappeared: "+labels[0])
+                      return False
+                  try: cmd("POST","/element/"+e+"/click",{})
+                  except RuntimeError:
+                      if required: raise RuntimeError("Native click could not be completed: "+labels[0])
+                      return False
               time.sleep(2.5)
               steps.append(labels[0]);print("Observed UI action: "+labels[0],flush=True)
               return True
@@ -273,7 +282,13 @@ jobs:
               cmd("POST","/appium/settings",{"settings":{"kobiton:privateMode":on}})
           def menu_pick(labels):
               import xml.etree.ElementTree as ET
-              tap(["Mehr","More"],True)
+              if not tap(["Mehr","More"]):
+                  data=ET.fromstring(cmd("GET","/source"))
+                  tab=next((x for x in data.iter() if x.attrib.get("visible")!="false" and (x.attrib.get("name") in ("Mehr","More") or x.attrib.get("label") in ("Mehr","More")) and float(x.attrib.get("y","0"))>300 and float(x.attrib.get("height","0"))<100),None)
+                  if tab is None: raise RuntimeError("Native More tab unavailable")
+                  x,y,width,height=(float(tab.attrib[k]) for k in ("x","y","width","height"))
+                  cmd("POST","/execute/sync",{"script":"mobile: tap","args":[{"x":x+width/2,"y":y+height/2}]})
+                  time.sleep(2)
               for _ in range(2):
                   root=ET.fromstring(cmd("GET","/source",timeout=25))
                   candidates=[]
@@ -296,7 +311,9 @@ jobs:
                   cmd("POST","/execute/sync",{"script":"mobile: scroll","args":[{"direction":"down"}]})
               raise RuntimeError("The live menu did not expose "+labels[0])
           def signed_out():
-              if el(["E-Mail"],2): return
+              try:
+                  if cmd("POST","/element",{"using":"-ios predicate string","value":"type == 'XCUIElementTypeTextField' AND (name == 'E-Mail' OR label == 'E-Mail') AND visible == 1"},timeout=8): return
+              except Exception: pass
               if not el(["Jobs","Stellen","Vacancies"],3): raise RuntimeError("Neither login nor an authenticated account was visible")
               menu_pick(["Abmelden","Sign out"])
               if not el(["E-Mail"],7): raise RuntimeError("Sign-out did not return to native login")
@@ -348,7 +365,7 @@ jobs:
                   if candidates: break
                   time.sleep(20)
               if not candidates: raise RuntimeError("No online unbooked physical iPhone on iOS 27.3")
-              candidates.sort(key=lambda x: ("iPhone Air","iPhone 16e","iPhone 14").index(x["deviceName"]) if x["deviceName"] in ("iPhone Air","iPhone 16e","iPhone 14") else 4)
+              candidates.sort(key=lambda x: ("iPhone 16e","iPhone 14","iPhone Air").index(x["deviceName"]) if x["deviceName"] in ("iPhone 16e","iPhone 14","iPhone Air") else 4)
               for actual in candidates[:3]:
                   model=actual["deviceName"];version="27.3"
                   print("Requesting physical "+model+" on iOS 27.3",flush=True)
@@ -399,7 +416,7 @@ jobs:
                   time.sleep(3)
                   cand=make_account("CANDIDATE");emp=make_account("EMPLOYER")
                   if not (cand and emp): raise RuntimeError("Protected reviewer accounts unavailable")
-                  journey(cand)
+                  # Candidate is already captured on iOS 27.3 in session 9180205.
                   journey(emp)
                   disposable_flow()
               finally:

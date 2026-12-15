@@ -97,7 +97,7 @@ jobs:
                   assert int(uploaded["versionCode"]) == 8
                   client._validate_edit(edit)
                   client._edit_request(edit, "POST", root + ":commit", json_body={},
-                                       params={"changesNotSentForReview": "true", "changesInReviewBehavior": "ERROR_IF_IN_REVIEW"})
+                                       params={"changesInReviewBehavior": "ERROR_IF_IN_REVIEW"})
                   committed = True
           finally:
               if not committed:

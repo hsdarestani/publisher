@@ -1,0 +1,50 @@
+name: VideoJob Build 11 — save the seven factual Guideline 2.1 answers as draft
+on:
+  push:
+    branches: [videojob-kobiton-build11]
+    paths: ['.github/workflows/videojob-apple-review-answers-build11.yml']
+permissions: {contents: read}
+jobs:
+  answers:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet requests 'PyJWT[crypto]'
+      - name: Save review notes without submitting an incomplete evidence package
+        env:
+          APPLE_ISSUER_ID: ${{ secrets.APPLE_ISSUER_ID }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
+          APPLE_PRIVATE_KEY_P8: ${{ secrets.APPLE_PRIVATE_KEY_P8 }}
+        run: |
+          python - <<'PY'
+          import base64,os,sys,time,jwt,requests
+          def work():
+              k=os.environ["APPLE_PRIVATE_KEY_P8"].replace("\\n","\n")
+              if "BEGIN PRIVATE KEY" not in k: k=base64.b64decode(k).decode()
+              now=int(time.time())
+              tok=jwt.encode({"iss":os.environ["APPLE_ISSUER_ID"],"iat":now,"exp":now+600,"aud":"appstoreconnect-v1"},k,algorithm="ES256",headers={"kid":os.environ["APPLE_KEY_ID"]})
+              s=requests.Session();s.headers["Authorization"]="Bearer "+tok
+              base="https://api.appstoreconnect.apple.com/v1"
+              def req(method,path,**kwargs):
+                  r=s.request(method,base+path,timeout=35,**kwargs)
+                  if not r.ok: raise RuntimeError("Apple "+method+" HTTP "+str(r.status_code))
+                  return r.json()["data"]
+              versions=req("GET","/apps/6846818536/appStoreVersions",params={"filter[platform]":"IOS","filter[versionString]":"1.0"})
+              if len(versions)!=1: raise RuntimeError("Expected one iOS 1.0 version")
+              v=versions[0];vid=v["id"]
+              if str(req("GET","/appStoreVersions/"+vid+"/build")["attributes"]["version"])!="11": raise RuntimeError("Expected existing Build 11")
+              review=req("GET","/appStoreVersions/"+vid+"/appStoreReviewDetail")
+              old=review["attributes"].get("notes") or ""
+              new="Guideline 2.1 — VideoJob 1.0 (Build 11)\n1. Evidence: The supplemental candidate and employer videos were captured on a physical iPhone 18 Pro running iOS 27.0 (Kobiton 9180165 and 9180186). They show native launch and the signed-in workflows. The requested iOS 27.3 and disposable-account registration, reporting, blocking and deletion evidence is not represented by these supplemental clips.\n2. VideoJob is a video-first recruiting service for applicants 16+ and authorized adult employers in Germany, Austria and Switzerland. Applicants discover video vacancies, manage profiles and CVs, apply and track applications/interviews. Employers manage vacancies, applications and interviews. Employers and applicants make hiring decisions.\n3. Launch VideoJob and sign in with the candidate demo credentials in the dedicated fields. Open Jobs, Search, Applications and Profile. For the employer, sign out, use the employer demo in these notes, and open Vacancies, Applications, Calendar and More > Job videos. These are isolated synthetic presentation accounts; please do not delete them. The native Registration Link sends an email link; complete verification and registration in the browser, then sign in in the app.\n4. Production uses VideoJob's HTTPS backend, media storage/processing, and transactional email for verification/recovery. The app can export or subscribe to interview calendars via standard calendar files/links. The production provider endpoint lists no Apple/Google sign-in; production AI and live checkout were disabled in the review accounts. No third-party account is required.\n5. The same core workflows are offered across the DACH markets; German/English UI, vacancy locations, localized currencies (EUR/CHF), and applicable local terms can differ. Access is gated by account role, age and authorization rather than a different country-specific app workflow.\n6. VideoJob provides recruiting tools, not licensed healthcare, financial or other regulated services, and does not issue professional qualifications or distribute a licensed media catalog. Employers remain responsible for applicable hiring rules; uploaders must have rights to shared material. Reporting and candidate-side company blocking are provided.\n7. No Apple in-app purchases or App Store subscriptions are configured for this app. Candidate basic access is free. The native Plans and invoices page shows account/entitlement/invoice information; production checkout was disabled, and no purchase is needed to review Build 11."
+              marker="Guideline 2.1 — VideoJob 1.0 (Build 11)"
+              if marker in old: result=old.split(marker,1)[0].rstrip()+"\n\n"+new
+              else: result=old.rstrip()+"\n\n"+new
+              if len(result)>4000: raise RuntimeError("Preserved notes plus seven answers exceed Apple's notes length; no notes replaced")
+              if result!=old:
+                  got=req("PATCH","/appStoreReviewDetails/"+review["id"],json={"data":{"type":"appStoreReviewDetails","id":review["id"],"attributes":{"notes":result}}})
+                  if got["attributes"].get("notes")!=result: raise RuntimeError("Apple did not confirm notes")
+              print("Saved seven Guideline 2.1 answers in private App Review notes; #1 accurately identifies supplemental clips and outstanding evidence",flush=True)
+          try:work()
+          except Exception as e: print("Apple answers stopped: "+(str(e) if isinstance(e,RuntimeError) else type(e).__name__),flush=True);sys.exit(1)
+          PY

@@ -117,11 +117,30 @@ jobs:
               global session,kid
               candidate=make_account("CANDIDATE") or apple_account()
               employer=make_account("EMPLOYER")
-              caps={"platformName":"iOS","appium:automationName":"XCUITest","appium:deviceName":"iPhone 18 Pro","appium:platformVersion":"27.0","kobiton:runtime":"appium2","kobiton:deviceGroup":"KOBITON","kobiton:app":"kobiton-store:v791904","kobiton:sessionName":"VideoJob 1.0 Build 11 genuine iPhone workflow","kobiton:sessionDescription":"Exact Publisher IPA; no rebuild; read-only demo workflows","appium:newCommandTimeout":75,"appium:bundleId":"de.aplussolution.videojob"}
+              # Resolve metadata for the existing app version, never create another upload.
+              try:
+                  meta=requests.get("https://api.kobiton.com/v1/app/versions/791904",auth=auth,timeout=25)
+                  print("Existing app version metadata HTTP "+str(meta.status_code),flush=True)
+                  if meta.ok:
+                      z=meta.json(); app_state=z.get("state")
+                      print("Existing app state: "+str(app_state),flush=True)
+                      if app_state and app_state not in ("OK","READY"): return False
+                  elif meta.status_code in (401,403,404): return False
+              except requests.exceptions.RequestException as e:
+                  print("App metadata unavailable: "+type(e).__name__,flush=True)
+              caps={"platformName":"iOS","appium:automationName":"XCUITest","appium:deviceName":"iPhone 18 Pro","appium:platformVersion":"27.0","kobiton:deviceGroup":"KOBITON","kobiton:app":"kobiton-store:v791904","kobiton:sessionName":"VideoJob 1.0 Build 11 genuine iPhone workflow","kobiton:sessionDescription":"Exact Publisher IPA; no rebuild; read-only demo workflows","appium:newCommandTimeout":75}
               r=requests.post(hub+"/session",auth=auth,json={"capabilities":{"alwaysMatch":caps,"firstMatch":[{}]}},timeout=150)
               print("Appium session creation HTTP "+str(r.status_code),flush=True)
               if not r.ok:
-                  try: print("Appium error category: "+str(r.json().get("value",{}).get("error","unknown"))[:100],flush=True)
+                  try:
+                      v=r.json().get("value",{})
+                      msg=str(v.get("message",""))
+                      # Do not expose URLs, credential values or remote traceback.
+                      import re
+                      msg=re.sub(r'https?://\S+','[URL removed]',msg)
+                      for k in ("KOBITON_USERNAME","KOBITON_API_KEY"):
+                          if os.getenv(k): msg=msg.replace(os.environ[k],"[redacted]")
+                      print("Appium rejected: "+str(v.get("error","unknown"))+" — "+msg.split("\\n")[0][:300],flush=True)
                   except Exception: pass
                   return False
               b=r.json();v=b.get("value") or {};session=v.get("sessionId") or b.get("sessionId");c=v.get("capabilities") or {}
@@ -175,7 +194,7 @@ jobs:
     environment: production
     timeout-minutes: 5
     steps:
-      - run: python -m pip install --quiet google-auth requests cryptography
+      - run: python -m pip install --quiet google-auth google-api-python-client requests cryptography
       - name: Retrieve already generated Play APK
         env:
           GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
@@ -203,9 +222,17 @@ jobs:
               groups=res.json().get("generatedApks",[])
               chosen=next((g["generatedUniversalApk"]["downloadId"] for g in groups if g.get("generatedUniversalApk",{}).get("downloadId")),None)
               if not chosen: print("Play has not exposed a universal APK for version 11");sys.exit(0)
-              r=s.get(base+"/downloads/"+chosen+":download",timeout=120);r.raise_for_status()
-              if not r.content.startswith(b"PK"): raise RuntimeError("APK response is not a ZIP archive")
-              encrypt(r.content,"VideoJob-Build11-Play-signed.apk.enc")
+              from googleapiclient.discovery import build
+              from googleapiclient.http import MediaIoBaseDownload
+              import io
+              service=build("androidpublisher","v3",credentials=cred,cache_discovery=False)
+              req=service.generatedapks().download_media(packageName="de.aplussolution.videojob",versionCode=11,downloadId=chosen)
+              buf=io.BytesIO(); reader=MediaIoBaseDownload(buf,req)
+              done=False
+              while not done: _,done=reader.next_chunk()
+              data=buf.getvalue()
+              if not data.startswith(b"PK"): raise RuntimeError("APK media response is not a ZIP archive")
+              encrypt(data,"VideoJob-Build11-Play-signed.apk.enc")
               print("Existing Play-generated universal APK retrieved (encrypted transfer)",flush=True)
           except Exception as e: print("Play APK retrieval stopped: "+type(e).__name__,flush=True);sys.exit(1)
           PY

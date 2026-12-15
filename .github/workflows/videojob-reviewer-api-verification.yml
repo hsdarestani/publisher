@@ -56,6 +56,7 @@ jobs:
           [[ "$sealed" =~ ^[A-Za-z0-9+/]{512}$ ]]
           echo "::add-mask::$sealed"
           program="$(cat <<'PY'
+          import http.cookiejar
           import json
           import sys
           import urllib.error
@@ -63,17 +64,23 @@ jobs:
 
           passwords = json.load(sys.stdin)
           assert set(passwords) == {"candidate", "employer"}
-          root = "https://videojob.smarbiz.sbs/api/"
+          origin = "https://videojob.smarbiz.sbs"
+          root = origin + "/api/"
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
           def request(path, data=None, token=None):
               headers = {"Accept": "application/json"}
               if token:
                   headers["Authorization"] = "Bearer " + token
               if data is not None:
+                  if not token:
+                      with opener.open(root + "csrf/", timeout=15) as result:
+                          headers["X-CSRFToken"] = json.load(result)["csrf"]
+                      headers["Origin"] = origin
                   headers["Content-Type"] = "application/json"
                   data = json.dumps(data).encode()
               req = urllib.request.Request(root + path, data=data, headers=headers)
-              with urllib.request.urlopen(req, timeout=15) as result:
+              with opener.open(req, timeout=15) as result:
                   return result.status, result.read()
 
           for role in ("candidate", "employer"):

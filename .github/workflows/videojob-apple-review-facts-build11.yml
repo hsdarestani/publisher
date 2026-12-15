@@ -1,0 +1,71 @@
+name: VideoJob Build 11 — verify live review facts and iOS 27.3 inventory
+on:
+  push:
+    branches: [videojob-kobiton-build11]
+    paths: ['.github/workflows/videojob-apple-review-facts-build11.yml']
+permissions: {contents: read}
+jobs:
+  facts:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet requests 'PyJWT[crypto]'
+      - name: Read current iPhone inventory and production review facts only
+        env:
+          KOBITON_USERNAME: ${{ secrets.KOBITON_USERNAME }}
+          KOBITON_API_KEY: ${{ secrets.KOBITON_API_KEY }}
+          APPLE_ISSUER_ID: ${{ secrets.APPLE_ISSUER_ID }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
+          APPLE_PRIVATE_KEY_P8: ${{ secrets.APPLE_PRIVATE_KEY_P8 }}
+          CANDIDATE_EMAIL: ${{ secrets.VIDEOJOB_REVIEW_CANDIDATE_EMAIL }}
+          CANDIDATE_PASSWORD: ${{ secrets.VIDEOJOB_REVIEW_CANDIDATE_PASSWORD }}
+          EMPLOYER_EMAIL: ${{ secrets.VIDEOJOB_REVIEW_EMPLOYER_EMAIL }}
+          EMPLOYER_PASSWORD: ${{ secrets.VIDEOJOB_REVIEW_EMPLOYER_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import base64,collections,json,os,time,jwt,requests
+          from requests.auth import HTTPBasicAuth
+          def out(x): print(json.dumps(x,ensure_ascii=False),flush=True)
+          def phones():
+              auth=HTTPBasicAuth(os.environ["KOBITON_USERNAME"],os.environ["KOBITON_API_KEY"])
+              for version in (None,"27.3"):
+                  r=requests.get("https://api.kobiton.com/v1/devices",params={"platformName":"iOS",**({"platformVersion":version} if version else {})},auth=auth,timeout=35)
+                  r.raise_for_status()
+                  d=r.json()
+                  rows=d.get("cloudDevices",[]) + d.get("privateDevices",[]) + d.get("favoriteDevices",[]) if isinstance(d,dict) else d
+                  phones={x["id"]:x for x in rows if isinstance(x,dict) and str(x.get("deviceName","")).startswith("iPhone") and x.get("isEmulator") is not True}
+                  tally=collections.Counter(str(x.get("platformVersion")) for x in phones.values())
+                  latest=[{"name":x["deviceName"],"online":x.get("isOnline"),"booked":x.get("isBooked")} for x in phones.values() if str(x.get("platformVersion"))=="27.3"]
+                  out({"Kobiton_device_query":version or "all iOS","iPhone_OS_inventory":dict(tally),"iOS_27_3_iPhones":latest})
+          def apple():
+              k=os.environ["APPLE_PRIVATE_KEY_P8"].replace("\\n","\n")
+              if "BEGIN PRIVATE KEY" not in k: k=base64.b64decode(k).decode()
+              m=int(time.time())
+              tok=jwt.encode({"iss":os.environ["APPLE_ISSUER_ID"],"iat":m,"exp":m+600,"aud":"appstoreconnect-v1"},k,algorithm="ES256",headers={"kid":os.environ["APPLE_KEY_ID"]})
+              s=requests.Session();s.headers["Authorization"]="Bearer "+tok
+              for path in ("inAppPurchasesV2","subscriptionGroups"):
+                  r=s.get("https://api.appstoreconnect.apple.com/v1/apps/6846818536/"+path,params={"limit":5},timeout=30)
+                  out({"Apple_collection":path,"http":r.status_code,"returned_records":len(r.json().get("data",[])) if r.ok else None})
+          def production(role):
+              base="https://videojob.smarbiz.sbs/api/"
+              s=requests.Session();c=s.get(base+"csrf/",timeout=15);c.raise_for_status()
+              r=s.post(base+"auth/login/",headers={"Referer":base,"X-CSRFToken":c.json()["csrf"]},json={"email":os.environ[role.upper()+"_EMAIL"],"password":os.environ[role.upper()+"_PASSWORD"],"device":True},timeout=20);r.raise_for_status()
+              h={"Authorization":"Bearer "+r.json()["token"]}
+              try:
+                  company=None
+                  if role=="employer":
+                      org=s.get(base+"companies/",headers=h,timeout=20);org.raise_for_status()
+                      company=next((x.get("id") for x in org.json() if x.get("owner") and x.get("approved")),None)
+                  params={"company":company} if company else {}
+                  b=s.get(base+"billing/",params=params,headers=h,timeout=20)
+                  p=s.get(base+"plan/",params=params,headers=h,timeout=20)
+                  ai=s.get(base+"ai/options/",headers=h,timeout=20)
+                  a=ai.json() if ai.ok and ai.content else {}
+                  out({"role":role,"billing_http":b.status_code,"checkout_enabled_for_role":bool(b.json().get("available")) if b.ok and b.content else False,"posting_purchase_enabled":bool(p.json().get("purchase")) if p.ok and p.content else False,"ai_enabled":a.get("enabled"),"ai_provider_labels":a.get("providers",[])})
+              finally:
+                  s.post(base+"me/",headers=h,timeout=15)
+          for f in (phones,apple,lambda:production("candidate"),lambda:production("employer")):
+              try:f()
+              except Exception as e:out({"probe_error":type(e).__name__})
+          PY

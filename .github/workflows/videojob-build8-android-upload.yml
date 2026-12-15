@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 45
     environment: production
     steps:
-      - name: Stage the verified VideoJob AAB in an internal Play draft
+      - name: Upload the verified VideoJob AAB without modifying Play tracks
         env:
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
@@ -88,26 +88,17 @@ jobs:
               production = client._edit_request(edit, "GET", root + "/tracks/production")
               assert any(row["status"] == "completed" and row["versionCodes"] == ["5"]
                          for row in production.get("releases", []))
-              path = root + "/tracks/internal"
-              internal = client._edit_request(edit, "GET", path).get("releases", [])
-              draft = {"name": "1.0 (8)", "versionCodes": ["8"], "status": "draft"}
               bundles = client._edit_request(edit, "GET", root + "/bundles").get("bundles", [])
               codes = {int(row["versionCode"]) for row in bundles}
               assert all(code <= 8 for code in codes), "A newer Play bundle already exists"
-              is_our_draft = len(internal) == 1 and all(internal[0].get(key) == value for key, value in draft.items())
-              assert not internal or is_our_draft, "An unrelated internal Play release already exists"
-              if not is_our_draft:
-                  if 8 not in codes:
-                      with build.artifact.open("rb") as artifact:
-                          uploaded = client._upload_request(edit, root + "/bundles", artifact.read(), "application/octet-stream")
-                      assert int(uploaded["versionCode"]) == 8
-                  client._edit_request(edit, "PUT", path, json_body={"track": "internal", "releases": [draft]})
+              if 8 not in codes:
+                  with build.artifact.open("rb") as artifact:
+                      uploaded = client._upload_request(edit, root + "/bundles", artifact.read(), "application/octet-stream")
+                  assert int(uploaded["versionCode"]) == 8
                   client._validate_edit(edit)
                   client._edit_request(edit, "POST", root + ":commit", json_body={},
                                        params={"changesNotSentForReview": "true", "changesInReviewBehavior": "ERROR_IF_IN_REVIEW"})
                   committed = True
-              else:
-                  assert 8 in codes
           finally:
               if not committed:
                   client._safe_delete_edit(edit)
@@ -115,9 +106,9 @@ jobs:
           verify = client._open_edit(app.package_name)
           try:
               root = f"/applications/{app.package_name}/edits/{verify.edit_id}"
-              rows = client._edit_request(verify, "GET", root + "/tracks/internal").get("releases", [])
-              assert len(rows) == 1 and all(rows[0].get(key) == value for key, value in draft.items())
-              print("VIDEOJOB_GOOGLE_BUILD_8_INTERNAL_DRAFT_VERIFIED", flush=True)
+              bundles = client._edit_request(verify, "GET", root + "/bundles").get("bundles", [])
+              assert any(int(row["versionCode"]) == 8 for row in bundles), "Build 8 is not visible after committing the upload"
+              print("VIDEOJOB_GOOGLE_BUILD_8_BUNDLE_VERIFIED", flush=True)
           finally:
               client._safe_delete_edit(verify)
           PY

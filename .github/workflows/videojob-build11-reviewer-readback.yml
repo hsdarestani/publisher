@@ -1,4 +1,4 @@
-name: Verify VideoJob production review access and read-only journeys
+name: Verify VideoJob production reviewer journeys
 on:
   push:
     branches: [ops/videojob-internal-20261213]
@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 10
     environment: production
     steps:
-      - name: Check current enrollment, reviewer login, jobs, video, applications and messages without modifying reviewer data
+      - name: Verify existing isolated reviewer accounts and seed one synthetic application and conversation if empty
         env:
           GH_TOKEN: ${{ github.token }}
           HOST: ${{ secrets.HOST }}
@@ -93,6 +93,7 @@ jobs:
                   assert result.status == 200
           print("VIDEOJOB_PUBLIC_LEGAL_SUPPORT_PAGES_HTTP_200", flush=True)
 
+          seeded_id = None
           for role in ("candidate", "employer"):
               token = None
               try:
@@ -108,12 +109,35 @@ jobs:
                   _, raw = request("applications/", token=token)
                   apps = json.loads(raw)
                   assert isinstance(apps, list)
+                  if role == "candidate" and not apps:
+                      assert len(jobs) >= 3 and all(job.get("organization", {}).get("name") == "Kern Studio" for job in jobs)
+                      # Only the already-verified isolated synthetic reviewer tenant.
+                      selected = next(job for job in jobs if not job.get("questions"))
+                      status, raw = request(f"jobs/{selected['id']}/apply/", {
+                          "consent": True, "anonymous": False, "share_identity": True,
+                          "message": "Fictional application for VideoJob App Review only.",
+                          "documents": [], "answers": []}, token=token)
+                      assert status == 201
+                      seeded_id = json.loads(raw)["id"]
+                      status, raw = request(f"applications/{seeded_id}/messages/", {
+                          "kind": "chat", "text": "Synthetic review message — thank you for reviewing this example.",
+                          "request_id": "77d3ceea-dafe-4858-bbb2-0f4560e6ca20"}, token=token)
+                      assert status == 201
+                      _, raw = request("applications/", token=token)
+                      apps = json.loads(raw)
+                      assert any(row["id"] == seeded_id for row in apps)
+                      print("VIDEOJOB_SYNTHETIC_REVIEW_APPLICATION_AND_MESSAGE_SENT", flush=True)
+                  if role == "employer" and seeded_id is not None:
+                      assert any(row["id"] == seeded_id for row in apps)
+                      _, raw = request(f"applications/{seeded_id}/messages/", token=token)
+                      assert any(row.get("text") == "Synthetic review message — thank you for reviewing this example." for row in json.loads(raw))
+                      print("VIDEOJOB_EMPLOYER_SYNTHETIC_APPLICATION_AND_MESSAGE_VERIFIED", flush=True)
                   if apps:
                       _, raw = request(f"applications/{apps[0]['id']}/messages/", token=token)
                       assert isinstance(json.loads(raw), list)
                   print(f"VIDEOJOB_REVIEWER_READBACK {role} jobs={len(jobs)} applications={len(apps)} conversation_read={bool(apps)}", flush=True)
                   if role == "candidate":
-                      _, raw = request("privacy/companies/", token=token)
+                      _, raw = request("privacy/", token=token)
                       assert isinstance(json.loads(raw), (list, dict))
                       clips = [clip for job in jobs for clip in job.get("videos", [])]
                       if clips:

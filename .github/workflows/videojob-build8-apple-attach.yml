@@ -1,0 +1,144 @@
+name: VideoJob Build 8 Apple draft attachment
+on:
+  push:
+    branches: [ops/videojob-internal-20261213]
+    paths: [.github/workflows/videojob-build8-apple-attach.yml]
+permissions: {contents: read}
+concurrency:
+  group: videojob-ios-build-8-attachment
+  cancel-in-progress: true
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: production
+    steps:
+      - name: Verify export compliance and attach the existing signed Build 8
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$DEPLOY_KEY"
+          port="${SSH_PORT:-22}"
+          address="$(getent ahostsv4 "$HOST" | awk '{print $1}' | sort -u)"
+          expected="$(getent ahostsv4 reimflow.smarbiz.sbs | awk '{print $1}' | sort -u)"
+          test -n "$address" && test "$address" = "$expected"
+          curl --silent --show-error --fail --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 12 \
+            --resolve "reimflow.smarbiz.sbs:443:$address" -o /dev/null https://reimflow.smarbiz.sbs/
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/publisher-memory.XXXXXXXX")"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -rf "$temp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$temp/key"
+          chmod 600 "$temp/key"
+          unset DEPLOY_KEY
+          if [ -n "${DEPLOY_PASSPHRASE:-}" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_PASSPHRASE"' > "$temp/askpass"
+            chmod 700 "$temp/askpass"
+            SSH_ASKPASS="$temp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$temp/key" </dev/null
+          fi
+          unset DEPLOY_PASSPHRASE
+          ssh-keyscan -T 8 -t ed25519 -p "$port" "$address" > "$temp/scanned" 2>/dev/null
+          while read -r _ keytype keydata; do
+            [ "$keytype" = ssh-ed25519 ] || continue
+            printf 'publisher-strato %s %s\n' "$keytype" "$keydata" > "$temp/candidate"
+            actual="$(ssh-keygen -E sha256 -lf "$temp/candidate" | awk '{print $2}')"
+            if [ "$actual" = 'SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg' ]; then
+              mv "$temp/candidate" "$temp/known_hosts"
+              break
+            fi
+          done < "$temp/scanned"
+          test -s "$temp/known_hosts"
+          ssh -i "$temp/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=publisher-strato -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$temp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR -o ConnectTimeout=10 -p "$port" root@"$address" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          docker compose exec -T web python manage.py shell <<'PY'
+          import hashlib
+          import json
+          import plistlib
+          import re
+          import time
+          import zipfile
+          from apps.integrations.apple_compliance import ensure_build_encryption_declaration
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.publisher.models import Release
+
+          def attach():
+              release = Release.objects.select_related("app__apple_account").get(
+                  pk=84, app_id=6, app__slug="videojob", app__bundle_id="de.aplussolution.videojob",
+                  app__apple_app_id="6846818536", version_name="1.0", build_number=8,
+                  source_commit="56c441bc37b8ed561cf203b21a4df8304a4c3a6f",
+              )
+              client = AppleStoreClient(release.app.apple_account)
+              for _ in range(54):
+                  job = release.jobs.filter(type="upload_apple").order_by("-pk").first()
+                  if job is not None and job.status in {"failed", "cancelled"}:
+                      raise RuntimeError("The existing Publisher upload failed")
+                  matches = client.list_builds(release.app.apple_app_id, 8)
+                  assert len(matches) <= 1
+                  if matches and matches[0]["attributes"]["processingState"] != "PROCESSING":
+                      break
+                  time.sleep(20)
+              assert len(matches) == 1 and matches[0]["attributes"]["processingState"] == "VALID"
+              item = matches[0]
+              build = release.builds.get(platform="ios", status="succeeded")
+              release.jobs.get(pk=1655, build=build, type="build_ios", status="succeeded")
+              assert build.external_build_id == item["id"]
+              assert (build.metadata or {}).get("commit") == release.source_commit
+              assert not build.commit_sha or build.commit_sha == release.source_commit
+
+              # Build 5's encryption inspection applies to the unchanged dependency set.
+              # Confirm the current signed binary still embeds the encryption declaration.
+              with build.artifact.open("rb") as stream:
+                  assert hashlib.file_digest(stream, "sha256").hexdigest() == build.artifact_checksum
+                  stream.seek(0)
+                  with zipfile.ZipFile(stream) as archive:
+                      names = archive.namelist()
+                      info_name, = [name for name in names if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", name)]
+                      info = plistlib.loads(archive.read(info_name))
+                      assert info["CFBundleIdentifier"] == release.app.bundle_id
+                      assert info["CFBundleShortVersionString"] == "1.0" and info["CFBundleVersion"] == "8"
+                      assert info["ITSAppUsesNonExemptEncryption"] is False
+                      base = info_name.removesuffix("Info.plist")
+                      assert b"https://videojob.smarbiz.sbs/api" in archive.read(base + "main.jsbundle")
+                      frameworks = {name.removeprefix(base + "Frameworks/").split("/")[0] for name in names
+                                    if name.startswith(base + "Frameworks/") and ".framework/" in name}
+                      assert frameworks <= {"React.framework", "ReactNativeDependencies.framework", "hermesvm.framework",
+                                            "hermes.framework", "ReactNative.framework"}
+                      print("VIDEOJOB_SIGNED_BUILD8_INFO", json.dumps({
+                          "targeted_device_families": info.get("UIDeviceFamily", []),
+                          "embedded_non_exempt_encryption": False, "frameworks": sorted(frameworks),
+                      }))
+
+              versions = client.request("GET", f"/apps/{release.app.apple_app_id}/appStoreVersions")["data"]
+              version, = [v for v in versions if v["attributes"]["versionString"] == "1.0" and
+                          v["attributes"]["platform"] == "IOS"]
+              attrs = version["attributes"]
+              if (attrs.get("appVersionState") or attrs.get("appStoreState")) not in {"PREPARE_FOR_SUBMISSION", "REJECTED", "DEVELOPER_REJECTED"}:
+                  raise RuntimeError("The existing 1.0 version is no longer an editable draft")
+              relation = f"/appStoreVersions/{version['id']}/relationships/build"
+              existing = client.request("GET", relation).get("data")
+              if existing is not None and existing["id"] != item["id"]:
+                  previous = client.list_builds(release.app.apple_app_id, 6)
+                  assert len(previous) == 1 and existing["id"] == previous[0]["id"]
+              ensure_build_encryption_declaration(client, item["id"], False)
+              assert client.request("GET", f"/builds/{item['id']}")["data"]["attributes"]["usesNonExemptEncryption"] is False
+              if existing is None or existing["id"] != item["id"]:
+                  client.attach_build(version["id"], item["id"])
+              assert client.request("GET", relation)["data"]["id"] == item["id"]
+              print("VIDEOJOB_BUILD8_ATTACHED version=1.0 processing=VALID usesNonExemptEncryption=false")
+
+          try:
+              attach()
+          except Exception as exc:
+              code = re.search(r"Apple API (\d{3}):", str(exc))
+              raise SystemExit("VideoJob Build 8 attachment stopped: " + type(exc).__name__ +
+                               (" HTTP " + code[1] if code else "")) from None
+          PY
+          REMOTE

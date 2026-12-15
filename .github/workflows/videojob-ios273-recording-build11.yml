@@ -114,51 +114,126 @@ jobs:
               v=cmd("POST","/element",{"using":"css selector","value":css})
               return v.get("element-6066-11e4-a52e-4f735466cecf",v.get("ELEMENT"))
           def signup_web(link,pwd):
+              # Keep the one-time link and password out of the recording and logs.
               privacy(True)
-              appcmd("mobile: deepLink",{"url":link,"bundleId":"com.apple.mobilesafari"},45)
-              mode=None
-              for _ in range(10):
-                  time.sleep(1.5)
-                  try:
-                      for ctx in (cmd("GET","/contexts") or []):
-                          if not str(ctx).startswith("WEBVIEW"): continue
-                          cmd("POST","/context",{"name":ctx})
-                          if cmd("POST","/execute/sync",{"script":"return location.origin === 'https://videojob.smarbiz.sbs' && location.hash === '' && !!document.querySelector('input[name=password]') && !!document.querySelector('select[name=role]')","args":[]}):
-                              mode="web";break
-                          cmd("POST","/context",{"name":"NATIVE_APP"})
-                      if mode: break
-                  except Exception:
-                      try: cmd("POST","/context",{"name":"NATIVE_APP"})
+              from urllib.parse import urlsplit
+              u=urlsplit(link)
+              if u.scheme!="https" or u.hostname!="videojob.smarbiz.sbs" or u.path!="/" or not u.fragment.startswith("verify="):
+                  raise RuntimeError("Unexpected verification link origin")
+              safari="com.apple.mobilesafari"
+              def native_context():
+                  try: cmd("POST","/context",{"name":"NATIVE_APP"})
+                  except Exception: pass
+              def find_web(navigate=False):
+                  for _ in range(8):
+                      try:
+                          native_context()
+                          contexts=cmd("GET","/contexts") or []
+                          for ctx in contexts:
+                              if not str(ctx).startswith("WEBVIEW"): continue
+                              try:
+                                  cmd("POST","/context",{"name":ctx},timeout=12)
+                                  if navigate:
+                                      cmd("POST","/url",{"url":link},timeout=25)
+                                      time.sleep(2)
+                                  if cmd("POST","/execute/sync",{"script":"return location.origin === 'https://videojob.smarbiz.sbs' && !!document.querySelector('dialog[open] input[name=password]') && !!document.querySelector('dialog[open] select[name=role]')","args":[]},timeout=12):
+                                      return True
+                              except Exception: pass
+                              finally:
+                                  # Keep the selected web context on successful return.
+                                  pass
+                              native_context()
                       except Exception: pass
-              if mode!="web":
-                  cmd("POST","/context",{"name":"NATIVE_APP"})
-                  if not el(["Neues Passwort","New password"],5): raise RuntimeError("Verified registration form not accessible on the device")
-                  # No raw verification link has been logged. The app removes the token before rendering.
-                  value(["Neues Passwort","New password"],pwd)
+                      time.sleep(1.5)
+                  native_context()
+                  return False
+              def native_field(kind):
+                  for _ in range(6):
+                      try:
+                          v=cmd("POST","/element",{"using":"-ios predicate string","value":"visible == 1 AND type == '"+kind+"'"},timeout=7)
+                          e=v.get("element-6066-11e4-a52e-4f735466cecf",v.get("ELEMENT"))
+                          if e: return e
+                      except Exception: pass
+                      time.sleep(1)
+                  return None
+              native_context()
+              try:
+                  appcmd("mobile: deepLink",{"url":link,"bundleId":safari},45)
+                  print("Opened verification link in Safari on device",flush=True)
+              except Exception:
+                  print("Safari deep link command did not complete; trying browser navigation",flush=True)
+              time.sleep(3)
+              try:
+                  buttons=appcmd("mobile: alert",{"action":"getButtons"})
+                  if any(x in (buttons or []) for x in ("Open","Öffnen","Continue","Fortfahren")):
+                      button_alert(["Open","Öffnen","Continue","Fortfahren"])
+              except Exception: pass
+              mode="web" if find_web() else None
+              if not mode:
+                  native_context()
+                  try: appcmd("mobile: activateApp",{"bundleId":safari},20)
+                  except Exception:
+                      try: appcmd("mobile: launchApp",{"bundleId":safari},25)
+                      except Exception: pass
+                  time.sleep(2)
+                  mode="web" if find_web(navigate=True) else None
+              if not mode:
+                  # Safari may not expose a WebView in an app-oriented XCUITest session.
+                  # Drive its actual visible address bar instead, without printing its value.
+                  native_context()
+                  field=el(["Address","URL","Search or enter website name","Website suchen oder Namen eingeben","Adressleiste","Search or enter a website"],2)
+                  if field:
+                      try:
+                          cmd("POST","/element/"+field+"/click",{})
+                          field=native_field("XCUIElementTypeTextField") or field
+                          try: cmd("POST","/element/"+field+"/clear",{})
+                          except Exception: pass
+                          cmd("POST","/element/"+field+"/value",{"text":link,"value":list(link)})
+                          if not tap(["Go","Öffnen","Los"]):
+                              cmd("POST","/element/"+field+"/value",{"text":"\\n","value":["\\n"]})
+                          time.sleep(4)
+                          print("Navigated via native Safari address field",flush=True)
+                      except Exception:
+                          print("Native Safari address navigation did not complete",flush=True)
+                  mode="web" if find_web() else None
+              if mode=="web":
+                  print("Verified registration dialog is present in Safari web context",flush=True)
+                  p=web_el("dialog[open] input[name=password]")
+                  cmd("POST","/element/"+p+"/value",{"text":pwd,"value":list(pwd)})
+                  privacy(False)
+                  for key,v in (("role","candidate"),("age","adult")):
+                      cmd("POST","/execute/sync",{"script":"const e=document.querySelector('dialog[open] select[name='+arguments[0]+']');e.value=arguments[1];e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));","args":[key,v]})
+                  c=web_el("dialog[open] input[name=consent]");cmd("POST","/element/"+c+"/click",{})
+                  submit=web_el("dialog[open] button.primary");cmd("POST","/element/"+submit+"/click",{})
+                  time.sleep(4)
+                  native_context()
+              else:
+                  native_context()
+                  field=native_field("XCUIElementTypeSecureTextField")
+                  if not field or not el(["E-Mail bestätigen","Verify email"],2):
+                      # Never dump page source: it can contain a private link or mailbox.
+                      try:
+                          state=appcmd("mobile: queryAppState",{"bundleId":safari})
+                          print("Safari app state: "+str(state),flush=True)
+                      except Exception: pass
+                      raise RuntimeError("Registration dialog not observable through Safari web or native accessibility")
+                  print("Verified registration dialog visible in native Safari accessibility",flush=True)
+                  cmd("POST","/element/"+field+"/click",{})
+                  cmd("POST","/element/"+field+"/value",{"text":pwd,"value":list(pwd)})
                   privacy(False)
                   tap(["Rolle","Role"],True);tap(["Ich suche Arbeit","I want a job"],True)
                   tap(["Alter","Age"],True);tap(["18+"],True)
                   tap(["Ich akzeptiere die Nutzungsbedingungen und habe die Datenschutzerklärung gelesen.","I accept the terms of use and have read the privacy policy."],True)
                   tap(["Bestätigen","Confirm"],True)
-              else:
-                  p=web_el("input[name=password]")
-                  cmd("POST","/element/"+p+"/value",{"text":pwd,"value":list(pwd)})
-                  privacy(False)
-                  print("Verified email registration form visible on physical iPhone Safari",flush=True)
-                  for key,v in (("role","candidate"),("age","adult")):
-                      cmd("POST","/execute/sync",{"script":"const e=document.querySelector('select[name='+arguments[0]+']');e.value=arguments[1];e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));","args":[key,v]})
-                      time.sleep(2)
-                  c=web_el("input[name=consent]");cmd("POST","/element/"+c+"/click",{})
-                  time.sleep(2)
-                  submit=web_el("dialog button.primary");cmd("POST","/element/"+submit+"/click",{})
-                  time.sleep(4)
-                  cmd("POST","/context",{"name":"NATIVE_APP"})
               time.sleep(3)
           def disposable_flow():
               import re,xml.etree.ElementTree as ET
               signed_out()
               mx,email,mail_id,mail_auth,pwd=email_fixture()
               account=(email,pwd)
+              protected={a[0].casefold() for a in (make_account("CANDIDATE"),make_account("EMPLOYER")) if a}
+              if email.casefold() in protected or email.casefold().endswith("@vj-praesentation.invalid"):
+                  raise RuntimeError("Disposable identity overlaps a protected presentation account")
               created=False;deleted=False
               try:
                   # The address is a new synthetic mailbox, not a presentation account.
@@ -181,33 +256,37 @@ jobs:
                   if not el(["Jobs"],7): raise RuntimeError("Disposable candidate could not sign in natively")
                   privacy(False);time.sleep(3)
                   print("Disposable candidate signed in on physical iPhone",flush=True)
-                  # Only a job visibly and explicitly marked Demo is used, not real/employer-owned presentation data.
-                  n=ET.fromstring(cmd("GET","/source"))
-                  labeled=[(x.attrib.get("label") or x.attrib.get("name") or "") for x in n.iter() if x.attrib.get("visible")!="false"]
-                  title=next((t for t in labeled if re.search(r"·\s*Demo\s*›",t,re.I) and len(t)<130),None)
-                  if not title: raise RuntimeError("No explicitly labeled synthetic demo vacancy was visible; no report or block performed")
-                  tap([title],True);time.sleep(2)
-                  def scroll_until(labels):
-                      for _ in range(6):
-                          e=el(labels,1)
-                          if e: return e
-                          appcmd("mobile: scroll",{"direction":"down"});time.sleep(1)
-                      raise RuntimeError("Requested live control not found: "+labels[0])
-                  scroll_until(["Meldegrund","Report reason"])
-                  value(["Meldegrund","Report reason"],"Synthetic demo vacancy: Apple review QA report; no moderation action requested.")
-                  scroll_until(["Stelle melden","Report job"])
-                  tap(["Stelle melden","Report job"],True);button_alert(["Melden","Report"])
-                  if not el(["Gemeldet","Reported"],5): raise RuntimeError("Successful report was not confirmed in native UI")
-                  print("Native report success observed on synthetic demo vacancy",flush=True)
-                  button_alert(["OK"])
-                  scroll_until(["Unternehmen blockieren","Block company"])
-                  tap(["Unternehmen blockieren","Block company"],True);button_alert(["Blockieren","Block"])
-                  menu_pick(["Datenschutz","Privacy"])
-                  if not el(["Blockierte Unternehmen","Blocked companies"],4):
-                      scroll_until(["Blockierte Unternehmen","Blocked companies"])
-                  print("Disposable account displayed its blocked-companies settings",flush=True)
-                  time.sleep(3)
-                  menu_pick(["Abos und Rechnungen","Plans and invoices"]);time.sleep(5)
+                  # Safety capture is independent from account deletion. Only exercise
+                  # explicitly synthetic vacancies; never mutate presentation accounts.
+                  try:
+                      # Only a job visibly and explicitly marked Demo is used, not real/employer-owned presentation data.
+                      n=ET.fromstring(cmd("GET","/source"))
+                      labeled=[(x.attrib.get("label") or x.attrib.get("name") or "") for x in n.iter() if x.attrib.get("visible")!="false"]
+                      title=next((t for t in labeled if re.search(r"·\s*Demo\s*›",t,re.I) and len(t)<130),None)
+                      if not title: raise RuntimeError("No explicitly labeled synthetic demo vacancy was visible; no report or block performed")
+                      tap([title],True);time.sleep(2)
+                      def scroll_until(labels):
+                          for _ in range(6):
+                              e=el(labels,1)
+                              if e: return e
+                              appcmd("mobile: scroll",{"direction":"down"});time.sleep(1)
+                          raise RuntimeError("Requested live control not found: "+labels[0])
+                      scroll_until(["Meldegrund","Report reason"])
+                      value(["Meldegrund","Report reason"],"Synthetic demo vacancy: Apple review QA report; no moderation action requested.")
+                      scroll_until(["Stelle melden","Report job"])
+                      tap(["Stelle melden","Report job"],True);button_alert(["Melden","Report"])
+                      if not el(["Gemeldet","Reported"],5): raise RuntimeError("Successful report was not confirmed in native UI")
+                      print("Native report success observed on synthetic demo vacancy",flush=True)
+                      button_alert(["OK"])
+                      scroll_until(["Unternehmen blockieren","Block company"])
+                      tap(["Unternehmen blockieren","Block company"],True);button_alert(["Blockieren","Block"])
+                      menu_pick(["Datenschutz","Privacy"])
+                      if not el(["Blockierte Unternehmen","Blocked companies"],4):
+                          scroll_until(["Blockierte Unternehmen","Blocked companies"])
+                      print("Disposable account displayed its blocked-companies settings",flush=True)
+                      time.sleep(3)
+                  except Exception:
+                      print("Synthetic report/block evidence not completed; continuing with disposable deletion only",flush=True)
                   menu_pick(["Konto löschen","Delete account"])
                   privacy(True);value(["Aktuelles Passwort","Current password"],pwd)
                   privacy(False);tap(["Löschung bestätigen","Confirm deletion"],True)
@@ -416,8 +495,7 @@ jobs:
                   time.sleep(3)
                   cand=make_account("CANDIDATE");emp=make_account("EMPLOYER")
                   if not (cand and emp): raise RuntimeError("Protected reviewer accounts unavailable")
-                  # Candidate is already captured on iOS 27.3 in session 9180205.
-                  journey(emp)
+                  # Candidate and employer footage already exists. Only record missing evidence.
                   disposable_flow()
               finally:
                   try: cmd("DELETE","",timeout=45);print("Device released",flush=True)

@@ -1,0 +1,329 @@
+name: Publish A+ notification updates to both stores
+on:
+  push:
+    branches: [ops/notification-updates-store-release]
+    paths: ['.github/workflows/notification-updates-store-release.yml']
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: aplus-notification-store-updates
+  cancel-in-progress: false
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: a-plus-solution
+            repository: aplussolution
+            branch: main
+            source: 3e8e7bdbc6785d125163ce906be23b2b5023365c
+            deployment: 49926724990
+            deploy_sha: f10ab818f0aafc8b133db429a265ccb489dcfeb2
+            origin: https://app.aplus-solution.de
+            endpoint: /api/push/summaries/
+          - app: a-esthetic
+            repository: a_esthetic
+            branch: release/esthetic-notification-summaries-20261217
+            source: 682e66ed2e8d4e9014e70390956432249c8c3d7d
+            deployment: 49927000156
+            deploy_sha: 2bdecad9c72cca2e4d376f758b22de09d3c08f90
+            origin: https://app.a-esthetic.de
+            endpoint: /api/mobile/notifications/push-summaries/
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 175
+    env:
+      RELEASE_APP: ${{ matrix.app }}
+      RELEASE_BRANCH: ${{ matrix.branch }}
+      RELEASE_SOURCE: ${{ matrix.source }}
+    steps:
+      - name: Require exact reviewed source and the guarded production release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_REPOSITORY: hsdarestani/${{ matrix.repository }}
+          DEPLOY_RUN: ${{ matrix.deployment }}
+          DEPLOY_SHA: ${{ matrix.deploy_sha }}
+          ORIGIN: ${{ matrix.origin }}
+          ENDPOINT: ${{ matrix.endpoint }}
+        run: |
+          set -euo pipefail
+          branch=$(jq -rn --arg name "$RELEASE_BRANCH" '$name|@uri')
+          test "$(gh api "repos/$APP_REPOSITORY/branches/$branch" --jq .commit.sha)" = "$RELEASE_SOURCE"
+          for attempt in $(seq 1 45); do
+            state=$(gh api "repos/$APP_REPOSITORY/actions/runs/$DEPLOY_RUN" --jq '[.head_sha,.status,(.conclusion // "")]|join("/")')
+            case "$state" in
+              "$DEPLOY_SHA/completed/success") deployed=1; break ;;
+              "$DEPLOY_SHA/completed/"*) echo "$state"; exit 1 ;;
+              "$DEPLOY_SHA/"*) sleep 12 ;;
+              *) echo "Unexpected deploy revision"; exit 1 ;;
+            esac
+          done
+          test "${deployed:-0}" = 1
+          test "$(curl -sS --max-time 12 -o /dev/null -w '%{http_code}' "$ORIGIN$ENDPOINT")" = 401
+          curl -fsS --max-time 12 https://publisher.smarbiz.sbs/healthz/ >/dev/null
+      - name: Queue pinned signed builds through Publisher
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          port: ${{ secrets.SSH_PORT }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          envs: RELEASE_APP,RELEASE_BRANCH,RELEASE_SOURCE
+          command_timeout: 7m
+          script: |
+            set -eu
+            cd /opt/aplus-publisher
+            docker compose exec -T -e RELEASE_APP -e RELEASE_BRANCH -e RELEASE_SOURCE web python manage.py shell <<'PY'
+            import os
+            from django.db import transaction
+            from django.db.models import Max
+            from apps.integrations.apple_store import AppleStoreClient
+            from apps.integrations.google_play import GooglePlayClient
+            from apps.publisher.models import Build, Job, MobileApp, Release
+            from apps.publisher.tasks import enqueue_job
+            from apps.signing.models import AndroidSigningCredential, IOSProvisioningProfile
+
+            slug, branch, source = (os.environ[name] for name in ("RELEASE_APP", "RELEASE_BRANCH", "RELEASE_SOURCE"))
+            app = MobileApp.objects.get(slug=slug)
+            targets = {
+                "a-plus-solution": ("de.aplussolution.workforce", "aplussolution"),
+                "a-esthetic": ("de.aplusesthetic.app", "a_esthetic"),
+            }
+            identifier, repository = targets[slug]
+            assert app.package_name == app.bundle_id == identifier
+            assert app.repository_url.removesuffix(".git").endswith("/hsdarestani/" + repository)
+            assert app.apple_account.configured and app.google_account.configured
+            assert app.review_username and app.get_review_password()
+            assert AndroidSigningCredential.objects.filter(app=app).exclude(certificate_sha256="").exists()
+            assert IOSProvisioningProfile.objects.filter(app=app, distribution_credential__store_account=app.apple_account).exists()
+            for platform in ("android", "ios"):
+                assert app.build_config.get(f"{platform}_command") and app.build_config.get(f"{platform}_artifact")
+
+            def number(value):
+                return int(value) if str(value).isdigit() else 0
+
+            def version_key(value):
+                return tuple((list(map(int, value.split("."))) + [0, 0, 0])[:3])
+
+            apple = AppleStoreClient(app.apple_account)
+            apple_id = apple.find_app(app.bundle_id)["id"]
+            versions = [row["attributes"] for row in apple.list_versions(apple_id)]
+            current = max(versions, key=lambda version: version_key(version["versionString"]))
+            state = current.get("appStoreState") or current.get("appVersionState")
+            editable = {"PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "DEVELOPER_REJECTED", "METADATA_REJECTED",
+                        "REJECTED", "INVALID_BINARY", "WAITING_FOR_REVIEW", "IN_REVIEW"}
+            major, minor, patch = version_key(current["versionString"])
+            version = current["versionString"] if state in editable else f"{major}.{minor}.{patch + 1}"
+            apple_max = max((number(row["attributes"].get("version")) for row in apple.list_builds(apple_id)), default=0)
+
+            google = GooglePlayClient(app.google_account)
+            edit = google._open_edit(app.package_name)
+            try:
+                root = f"/applications/{google._q(app.package_name)}/edits/{edit.edit_id}"
+                tracks = google._edit_request(edit, "GET", root + "/tracks").get("tracks", [])
+                bundles = google._edit_request(edit, "GET", root + "/bundles").get("bundles", [])
+            finally:
+                google._safe_delete_edit(edit)
+            google_max = max([number(code) for track in tracks for release in track.get("releases", [])
+                              for code in release.get("versionCodes", [])] +
+                             [number(bundle.get("versionCode")) for bundle in bundles], default=0)
+
+            notes_de = "Einzelne Push-Nachrichten zeigen alle Details. Bei drei oder mehr Benachrichtigungen erscheint eine Übersicht mit allen Details beim Öffnen der App."
+            with transaction.atomic():
+                app = MobileApp.objects.select_for_update().get(pk=app.pk)
+                latest_build = Release.objects.filter(app=app).aggregate(highest=Max("build_number"))["highest"] or 0
+                release = Release.objects.filter(app=app, source_commit=source).first()
+                if release is None:
+                    release = Release.objects.create(
+                        app=app, source_branch=branch, source_commit=source, version_name=version,
+                        build_number=max(latest_build, apple_max, google_max) + 1, android_track="production",
+                        android_rollout=1, ios_release_type="manual" if slug == "a-esthetic" else "automatic",
+                        auto_submit=False, status="building", release_notes=notes_de,
+                    )
+                assert release.source_branch == branch and release.android_track == "production"
+                assert not Release.objects.filter(app=app, build_number__gt=release.build_number).exists()
+                print("PUBLISHER_RELEASE", app.pk, slug, release.pk, release.version_name, release.build_number,
+                      source, "APPLE_PREVIOUS_STATE", state, flush=True)
+                for platform, runner in (("android", "linux"), ("ios", "macos")):
+                    build, _ = Build.objects.get_or_create(release=release, platform=platform, defaults={"commit_sha": source})
+                    assert build.commit_sha == source
+                    kind = f"build_{platform}"
+                    job = Job.objects.filter(release=release, build=build, type=kind).order_by("-pk").first()
+                    if job is None:
+                        job = enqueue_job(kind, app=app, release=release, build=build, agent=True, platform=runner)
+                    print("PUBLISHER_BUILD_JOB", platform, job.pk, job.status, flush=True)
+            PY
+      - name: Wake existing Publisher build agents
+        uses: actions/github-script@v7
+        with:
+          script: |
+            for (const workflow_id of ['cloud-linux.yml', 'cloud-macos.yml']) {
+              await github.rest.actions.createWorkflowDispatch({owner: context.repo.owner, repo: context.repo.repo, workflow_id, ref: 'main'});
+            }
+      - name: Check both signed bundles and queue the store jobs
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          port: ${{ secrets.SSH_PORT }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          envs: RELEASE_APP,RELEASE_SOURCE
+          command_timeout: 85m
+          script: |
+            set -eu
+            cd /opt/aplus-publisher
+            docker compose exec -T -e RELEASE_APP -e RELEASE_SOURCE web python manage.py shell <<'PY'
+            import hashlib
+            import os
+            from time import monotonic, sleep
+            from zipfile import ZipFile
+            from django.db import close_old_connections, transaction
+            from apps.publisher.models import Job, Release
+            from apps.publisher.tasks import enqueue_job
+
+            source = os.environ["RELEASE_SOURCE"]
+            release = Release.objects.get(app__slug=os.environ["RELEASE_APP"], source_commit=source)
+            app = release.app
+            deadline = monotonic() + 4650
+            last = None
+            while monotonic() < deadline:
+                close_old_connections()
+                builds = {item.platform: item for item in release.builds.all()}
+                jobs = {p: release.jobs.filter(type=f"build_{p}").latest("pk") for p in ("android", "ios")}
+                states = [(p, job.pk, job.status) for p, job in jobs.items()]
+                if states != last:
+                    print("PUBLISHER_BUILD_STATUS", app.slug, states, flush=True)
+                    last = states
+                if all(jobs[p].status in {"succeeded", "failed", "cancelled"} for p in jobs):
+                    break
+                sleep(20)
+            else:
+                raise RuntimeError("Publisher build deadline expired")
+
+            notes = release.release_notes
+            failures = []
+            verified = {}
+            for platform, job in jobs.items():
+                if job.status != "succeeded":
+                    failures.append((platform, job.pk, job.status, (job.error or "")[:250]))
+                    continue
+                build = builds[platform]
+                assert build.commit_sha == source and build.artifact and build.artifact_size and build.artifact_checksum
+                with build.artifact.open("rb") as artifact:
+                    assert hashlib.file_digest(artifact, "sha256").hexdigest() == build.artifact_checksum
+                    artifact.seek(0)
+                    with ZipFile(artifact) as bundle:
+                        assets = [path for path in bundle.namelist()
+                                  if "/public/" in path and path.endswith(".js") and "/node_modules/" not in path]
+                        assert any(b"push/summaries/" in bundle.read(path) or b"notifications/push-summaries/" in bundle.read(path)
+                                   for path in assets), f"Notification summary missing from {platform} bundle"
+                verified[platform] = build
+                print("PUBLISHER_SIGNED_BUNDLE", app.slug, platform, build.pk, build.artifact_size, flush=True)
+
+            with transaction.atomic():
+                release = Release.objects.select_for_update().get(pk=release.pk)
+                assert not Release.objects.filter(app=app, build_number__gt=release.build_number).exists()
+                if verified:
+                    release.auto_submit = True
+                    release.save(update_fields=["auto_submit", "updated_at"])
+                    app.localizations.filter(locale="de-DE").update(release_notes=notes)
+                    app.localizations.filter(locale__in=["en-US", "en-GB"]).update(
+                        release_notes="Individual pushes show full details. When three or more notifications are grouped, the app shows all the details when opened."
+                    )
+                for platform, build in verified.items():
+                    kind = "upload_apple" if platform == "ios" else "submit_google"
+                    job = Job.objects.filter(release=release, type=kind).order_by("-pk").first()
+                    if job is None:
+                        job = enqueue_job(kind, app=app, release=release, build=build,
+                                          agent=platform == "ios", platform="macos" if platform == "ios" else "")
+                    print("PUBLISHER_STORE_JOB", app.slug, platform, job.pk, job.status, flush=True)
+            if failures:
+                print("PUBLISHER_BUILD_FAILURES", app.slug, failures, flush=True)
+            PY
+      - name: Wake Publisher macOS for App Store Connect upload
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({owner: context.repo.owner, repo: context.repo.repo, workflow_id: 'cloud-macos.yml', ref: 'main'});
+      - name: Verify the exact submitted build with Apple and Google
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          port: ${{ secrets.SSH_PORT }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          envs: RELEASE_APP,RELEASE_SOURCE
+          command_timeout: 68m
+          script: |
+            set -eu
+            cd /opt/aplus-publisher
+            docker compose exec -T -e RELEASE_APP -e RELEASE_SOURCE web python manage.py shell <<'PY'
+            import os
+            from time import monotonic, sleep
+            from django.db import close_old_connections
+            from apps.integrations.apple_store import AppleStoreClient
+            from apps.integrations.google_play import GooglePlayClient
+            from apps.publisher.models import Release
+
+            release = Release.objects.get(app__slug=os.environ["RELEASE_APP"], source_commit=os.environ["RELEASE_SOURCE"])
+            app = release.app
+            kinds = {"android": ("build_android", "submit_google"), "ios": ("build_ios", "upload_apple", "submit_apple")}
+            review_started = {"in_review", "approved", "live"}
+            terminal = review_started | {"ready_for_review", "rejected"}
+            deadline = monotonic() + 3750
+            last = None
+            while monotonic() < deadline:
+                close_old_connections()
+                jobs = {kind: release.jobs.filter(type=kind).order_by("-pk").first()
+                        for group in kinds.values() for kind in group}
+                submissions = dict(release.submissions.values_list("platform", "state"))
+                statuses = {kind: job.status for kind, job in jobs.items() if job}
+                errors = {kind: (job.pk, (job.error or "")[:290]) for kind, job in jobs.items()
+                          if job and job.status in {"failed", "cancelled"}}
+                current = (statuses, submissions, errors)
+                if current != last:
+                    print("PUBLISHER_STORE_STATUS", app.slug, release.pk, release.version_name, release.build_number, current, flush=True)
+                    last = current
+                if all(submissions.get(platform) in terminal or any(kind in errors for kind in group)
+                       for platform, group in kinds.items()):
+                    break
+                sleep(20)
+
+            confirmed = set()
+            if submissions.get("android") in terminal:
+                google = GooglePlayClient(app.google_account)
+                edit = google._open_edit(app.package_name)
+                try:
+                    root = f"/applications/{google._q(app.package_name)}/edits/{edit.edit_id}"
+                    track = google._edit_request(edit, "GET", root + "/tracks/production")
+                finally:
+                    google._safe_delete_edit(edit)
+                matches = [item["status"] for item in track.get("releases", [])
+                           if str(release.build_number) in map(str, item.get("versionCodes", []))]
+                print("GOOGLE_PLAY_RESULT", app.slug, release.version_name, release.build_number,
+                      submissions["android"], matches, flush=True)
+                if submissions["android"] in review_started and any(status != "draft" for status in matches):
+                    confirmed.add("android")
+            if submissions.get("ios") in terminal:
+                apple = AppleStoreClient(app.apple_account)
+                apple_id = apple.find_app(app.bundle_id)["id"]
+                version = apple.find_editable_version(apple_id, release.version_name)
+                attrs = version["attributes"]
+                state = attrs.get("appStoreState") or attrs.get("appVersionState")
+                attached = apple.request("GET", f"/appStoreVersions/{version['id']}/build")["data"]
+                uploaded = release.builds.get(platform="ios").external_build_id
+                assert attached["id"] == uploaded and int(attached["attributes"]["version"]) == release.build_number
+                print("APP_STORE_RESULT", app.slug, release.version_name, release.build_number, state, attached["id"], flush=True)
+                if state in {"WAITING_FOR_REVIEW", "IN_REVIEW", "PENDING_DEVELOPER_RELEASE", "PENDING_APPLE_RELEASE",
+                             "PROCESSING_FOR_APP_STORE", "READY_FOR_SALE", "READY_FOR_DISTRIBUTION"}:
+                    confirmed.add("ios")
+            assert confirmed == {"ios", "android"}, f"Actual status: {last}"
+            PY

@@ -19,16 +19,16 @@ jobs:
             repository: aplussolution
             branch: main
             source: 3e8e7bdbc6785d125163ce906be23b2b5023365c
-            deployment: 49926724990
-            deploy_sha: f10ab818f0aafc8b133db429a265ccb489dcfeb2
+            deployment: 49927579430
+            deploy_sha: 351d08dc271512823fb1302ce2e12a0ab086c488
             origin: https://app.aplus-solution.de
             endpoint: /api/push/summaries/
           - app: a-esthetic
             repository: a_esthetic
             branch: release/esthetic-notification-summaries-20261217
             source: 682e66ed2e8d4e9014e70390956432249c8c3d7d
-            deployment: 49927000156
-            deploy_sha: 2bdecad9c72cca2e4d376f758b22de09d3c08f90
+            deployment: 49927564476
+            deploy_sha: d3c6a3774ace8b208ad365f46cfcde5ab6a7bdc9
             origin: https://app.a-esthetic.de
             endpoint: /api/mobile/notifications/push-summaries/
     runs-on: ubuntu-latest

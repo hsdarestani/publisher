@@ -1,0 +1,22 @@
+name: Wake the existing Solution-only macOS runner
+on:
+  push:
+    branches: [ops/notification-updates-store-release]
+    paths: ['.github/workflows/notification-solution-ios-upload-runner.yml']
+permissions:
+  contents: read
+  actions: write
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'run-aplus-ios-rebuild-agent.yml',
+              ref: 'main'
+            });

@@ -771,3 +771,4 @@ jobs:
           cd reimflow-src
           node tests/ecosystem-browser.test.mjs
           node tests/studio-design.test.mjs
+          node tests/studio-motion.test.mjs

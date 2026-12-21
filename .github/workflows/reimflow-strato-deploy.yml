@@ -57,6 +57,26 @@ jobs:
           node tests/ecosystem-browser.test.mjs
           node tests/rhyme-browser.test.mjs
           node tests/rhyme-async-browser.test.mjs
+          PYTHONPATH="$PWD/rhyme-g2p:$PWD" python3 - <<'PY'
+          import json, sqlite3, pathlib, hashlib
+          from rhyme_lexicon import syllables
+          studio = pathlib.Path('assets/studio')
+          db = sqlite3.connect('file:rhyme-lexicon.sqlite?mode=ro', uri=True)
+          rows = db.execute("SELECT word,tail,ipa FROM lex WHERE tail<>'' ORDER BY rank,word")
+          groups, seen = {}, set()
+          with (studio/'words.json').open('w',encoding='utf8') as out:
+              out.write('[')
+              for word,tail,ipa in rows:
+                  if word.lower() in seen: continue
+                  if seen: out.write(',')
+                  seen.add(word.lower())
+                  json.dump([word,groups.setdefault(tail,len(groups)),max(1,syllables(ipa))],out,ensure_ascii=False,separators=(',',':'))
+              out.write(']')
+          assert len(seen)>1000 and 'nacht' in seen
+          print('Studio offline words',len(seen))
+          sw = studio/'sw.js'
+          sw.write_text(sw.read_text().replace('rf-studio-1','rf-studio-'+hashlib.sha256(b''.join(p.read_bytes() for p in sorted(studio.iterdir()) if p.is_file())).hexdigest()[:16]))
+          PY
           cp docs/RHYME_LEXICON.md rhyme-lexicon-notice.txt
           cd ..
           cd reimflow-src

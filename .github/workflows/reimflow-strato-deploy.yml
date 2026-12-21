@@ -61,7 +61,7 @@ jobs:
           import json, sqlite3, pathlib, hashlib
           from rhyme_lexicon import syllables
           studio = pathlib.Path('assets/studio')
-          assert 'id="searchtools"' in (studio/'index.html').read_text()
+          assert all(marker in (studio/'index.html').read_text() for marker in ('id="searchtools"', 'id="tools"', 'id="preview"'))
           db = sqlite3.connect('file:rhyme-lexicon.sqlite?mode=ro', uri=True)
           rows = db.execute("SELECT word,tail,ipa FROM lex WHERE tail<>'' ORDER BY rank,word")
           groups, seen = {}, set()

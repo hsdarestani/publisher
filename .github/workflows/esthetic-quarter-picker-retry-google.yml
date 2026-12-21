@@ -1,0 +1,48 @@
+name: Retry interrupted Google edit for Esthetic 79
+on:
+  push:
+    branches: [ops/esthetic-quarter-picker-20261221]
+    paths: ['.github/workflows/esthetic-quarter-picker-retry-google.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 15
+    steps:
+      - name: Retry once after deleted edit using signed Android 79
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          command_timeout: 12m
+          script: |
+            set -euo pipefail
+            cd /opt/aplus-publisher
+            docker compose exec -T web python manage.py shell <<'PY'
+            from django.db import transaction
+            from apps.publisher.models import Release,Job
+            from apps.publisher.tasks import enqueue_job
+            from time import sleep
+            with transaction.atomic():
+                r=Release.objects.select_for_update().get(pk=91,app__slug='a-esthetic',source_commit='ca2990015628d58691f72c37ba8a3d1a56c3ec46',build_number=79,android_track='production')
+                assert not Release.objects.filter(app=r.app,build_number__gt=79).exists()
+                b=r.builds.get(platform='android',status='succeeded',commit_sha=r.source_commit)
+                prior=r.jobs.filter(type='submit_google').latest('pk')
+                assert prior.pk==1764 and prior.status=='failed' and 'This Edit has been deleted' in prior.error
+                assert not r.submissions.filter(platform='android').exists()
+                job=enqueue_job('submit_google',app=r.app,release=r,build=b)
+                print('RETRY_JOB',job.pk,flush=True)
+            for _ in range(60):
+                sleep(10)
+                job.refresh_from_db()
+                if job.status in ['failed','succeeded','cancelled']: break
+            print('RETRY_RESULT',job.status,(job.error or '')[:320],flush=True)
+            assert job.status=='succeeded'
+            print('GOOGLE_PLAY_RESULT',list(r.submissions.filter(platform='android').values_list('state',flat=True)))
+            PY

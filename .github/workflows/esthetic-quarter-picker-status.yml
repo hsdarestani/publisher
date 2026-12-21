@@ -33,7 +33,7 @@ jobs:
             assert app.bundle_id == app.package_name == 'de.aplusesthetic.app'
             print('PUBLISHER_APP_ID', app.pk)
             for release in Release.objects.filter(app=app, source_commit='ca2990015628d58691f72c37ba8a3d1a56c3ec46'):
-                print('BUILD_JOBS',list(release.jobs.values_list('pk','type','status')))
+                print('BUILD_JOBS',[(j.pk,j.type,j.status, (j.error or '')[:320] if j.status=='failed' else '') for j in release.jobs.all()])
                 print('PUBLISHER_RELEASE', release.pk, release.version_name, release.build_number, release.source_commit, release.status)
                 print('PUBLISHER_BUILDS', list(release.builds.values_list('platform', 'status')))
                 print('PUBLISHER_SUBMISSIONS', list(Submission.objects.filter(release=release).values_list('platform', 'state')))
@@ -55,4 +55,4 @@ jobs:
             finally:
                 google._safe_delete_edit(edit)
             PY
-# status check 1797846275908
+# status check 1797846315966

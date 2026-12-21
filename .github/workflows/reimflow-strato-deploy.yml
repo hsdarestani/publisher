@@ -124,6 +124,8 @@ jobs:
           assert len(seen)>320000 and 'nacht' in seen
           from studio_rap_lexicon import extend
           final_count=extend(studio/'words.json',groups,studio/'rap-vocabulary.tsv',phonemize,tail,syllables)
+          from studio_rap_lexicon import RAP_IPA
+          assert all(tail(ipa) for ipa in RAP_IPA.values())
           from rhyme_lexicon import near_key
           buckets={}
           for ipa_tail,gid in groups.items():

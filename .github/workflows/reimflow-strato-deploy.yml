@@ -63,6 +63,7 @@ jobs:
           import json, sqlite3, pathlib, hashlib
           from rhyme_lexicon import syllables
           studio = pathlib.Path('assets/studio')
+          assert (studio/'index.html').read_text().count('>SadiQ</span>') == 2
           assert all(marker in (studio/'index.html').read_text() for marker in ('id="searchtools"', 'id="tools"', 'id="preview"', 'function cleanLabels()', 'studioSilben', 'askEmpty', 'rfInstall'))
           import base64
           (studio/'rf180.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAMAAAAKE/YAAAAAJFBMVEUbGxswMyZKUTIgIR6Zq1i50GjD223a9nhaYzpnckA9QSx7iUpKlfNJAAAC4UlEQVR42u2c67ajIAxGy1WQ93/fmXo6SrB1LAokM9/+6zq6T4x0JQYfDwAAAAAAAAAAAOxRWiszWuI7tHV+8jZI0o5++sGq0SrnnacVKyXWs9+kpzja5iQpc56cjAQxLpf2erTPKVSeHdMURvvUSMtIakhDGtIMgDSkIc0ASEMa0gzgLT1Ha6PelducpZVd5PyutcFYWq3lqytKV77Sym5aRZeAr3TMvZIMaWNzLxpqttJUjDZk2Epr4jV9KT2od11Iky7S36TnpXftYvcm3wXpMKx3XZ8eYTvau6FaLa3ylmr66prjpMn63jnU1dJkfe/cBq59EGnDvXN+1EZaQRrSkIa0eOnT6zSkIS1EmtmDaJ71XE/p3xe8WD+a5yySd3Y3/tBKWqXL9ePa3fCp+OcbSes/h9182Xl/+jYPor6hfgzZ6YsBmSaRJm2ryokt2vqy7aXzINWOEdGL0/vVRNp+/rvTUDE/fz52T07TO1vc2rMEKkai2UTa9ZW+JT0gDWlG0iIfxHt+xpEeC16k9NEvIqR75bTIB1Hkkvf/pgciDel/bp2+o9zS5wvbe9Zpe3DsLPQCtA/RpBqPn895HrIHi74RbiJNDta2mPKTFA2fNr28LNT1W77m9RLlQEmbXp5Z762/MPn0mnJ0qbxXjd4EmLAc9/ba1joVUgr79GrWVFc6pjfzq7fA+/UFpHlJi3wlJ1JaZHpAGtIH0iIfRJHSSA92kTZ3vODsHWlawnX+IkX1KDIp8Tt/ZqV+vD4NC/QF6W3/lO/95Y8L+1xMvKUO7Cu91J22VR14RCEmYxsU/ZEQsuHscTAqxFc6D3WxdPGVzrczlYsaX+lHeMXalVacpR8qWufsfsKStfRzmPXdLCtz6fdAGtKQZgCkIQ1pBkAa0pBmAKS7SdPGuYwPDNOeiJfxKWfa6KubVOuP+fw1LMZsPWgnJKMX6/TqQVdv4ByjPagHDQAAAAAAAAAA8OcXbJqQn++o/qMAAAAASUVORK5CYII='))
@@ -133,7 +134,7 @@ jobs:
           with (studio/'studio.js').open('a',encoding='utf8') as js:
               print(';window.rfNearIPA='+json.dumps(links,separators=(',',':'))+';',file=js)
           print('Studio IPA slant groups',len(links))
-          print('Studio offline words' ,final_count)
+          print('Studio offline words',final_count)
           sw = studio/'sw.js'
           sw.write_text(sw.read_text().replace('rf-studio-1','rf-studio-'+hashlib.sha256(b''.join(p.read_bytes() for p in sorted(studio.iterdir()) if p.is_file())).hexdigest()[:16]))
           PY

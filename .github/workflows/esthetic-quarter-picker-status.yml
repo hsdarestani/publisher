@@ -1,0 +1,57 @@
+name: Inspect A+ Esthetic booking release status
+on:
+  push:
+    branches: [ops/esthetic-quarter-picker-20261221]
+    paths: ['.github/workflows/esthetic-quarter-picker-status.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - name: Read current A+ Esthetic release and store state
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          command_timeout: 3m
+          script: |
+            set -euo pipefail
+            cd /opt/aplus-publisher
+            docker compose exec -T web python manage.py shell <<'PY'
+            from apps.publisher.models import MobileApp, Release, Submission
+            from apps.integrations.apple_store import AppleStoreClient
+            from apps.integrations.google_play import GooglePlayClient
+
+            app = MobileApp.objects.get(slug='a-esthetic')
+            assert app.bundle_id == app.package_name == 'de.aplusesthetic.app'
+            print('PUBLISHER_APP_ID', app.pk)
+            for release in Release.objects.filter(app=app, source_commit='ca2990015628d58691f72c37ba8a3d1a56c3ec46'):
+                print('BUILD_JOBS',list(release.jobs.values_list('pk','type','status')))
+                print('PUBLISHER_RELEASE', release.pk, release.version_name, release.build_number, release.source_commit, release.status)
+                print('PUBLISHER_BUILDS', list(release.builds.values_list('platform', 'status')))
+                print('PUBLISHER_SUBMISSIONS', list(Submission.objects.filter(release=release).values_list('platform', 'state')))
+            apple = AppleStoreClient(app.apple_account)
+            apple_id = apple.find_app(app.bundle_id)['id']
+            for row in apple.list_versions(apple_id)[:5]:
+                data = row['attributes']
+                print('APPLE_VERSION', data.get('versionString'), data.get('appStoreState') or data.get('appVersionState'))
+            print('APPLE_BUILDS', [row['attributes'].get('version') for row in apple.list_builds(apple_id, limit=5)])
+            google = GooglePlayClient(app.google_account)
+            edit = google._open_edit(app.package_name)
+            try:
+                prefix = f'/applications/{google._q(app.package_name)}/edits/{edit.edit_id}'
+                tracks = google._edit_request(edit, 'GET', prefix + '/tracks').get('tracks', [])
+                for track in tracks:
+                    print('PLAY_TRACK', track['track'], [(r.get('versionCodes'), r.get('status')) for r in track.get('releases', [])])
+                bundles = google._edit_request(edit, 'GET', prefix + '/bundles').get('bundles', [])
+                print('PLAY_MAX_BUNDLE', max((int(row['versionCode']) for row in bundles), default=0))
+            finally:
+                google._safe_delete_edit(edit)
+            PY

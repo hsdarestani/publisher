@@ -123,7 +123,17 @@ jobs:
           assert len(seen)>320000 and 'nacht' in seen
           from studio_rap_lexicon import extend
           final_count=extend(studio/'words.json',groups,studio/'rap-vocabulary.tsv',phonemize,tail,syllables)
-          print('Studio offline words',final_count)
+          from rhyme_lexicon import near_key
+          buckets={}
+          for ipa_tail,gid in groups.items():
+              key=near_key(ipa_tail)
+              if key: buckets.setdefault(key,[]).append(gid)
+          links={i:[j for j in ids if j!=i][:12] for ids in buckets.values() if len(ids)>1 for i in ids}
+          assert links and all(i not in ids for i,ids in links.items())
+          with (studio/'studio.js').open('a',encoding='utf8') as js:
+              print(';window.rfNearIPA='+json.dumps(links,separators=(',',':'))+';',file=js)
+          print('Studio IPA slant groups',len(links))
+          print('Studio offline words' ,final_count)
           sw = studio/'sw.js'
           sw.write_text(sw.read_text().replace('rf-studio-1','rf-studio-'+hashlib.sha256(b''.join(p.read_bytes() for p in sorted(studio.iterdir()) if p.is_file())).hexdigest()[:16]))
           PY

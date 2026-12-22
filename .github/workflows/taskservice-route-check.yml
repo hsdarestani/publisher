@@ -74,7 +74,11 @@ jobs:
           assert servers(out)[k]['listen']==servers(c)[k]['listen']
           servers(out)[k]['routes'].insert(0,route)
           assert hosts(out)==hosts(a)|{name}
-          assert a.get('apps',{}).get('tls')==c.get('apps',{}).get('tls'), 'TLS policy mismatch'
+          def tls(x):return x['apps'].get('tls',{})
+          print('ROUTE tls keys',list(tls(a)),list(tls(b)),list(tls(c)))
+          assert tls(b)==tls(c), 'Site requires explicit TLS configuration'
+          assert servers(b)[k].get('tls_connection_policies')==servers(c)[k].get('tls_connection_policies')
+          print('ROUTE using existing live TLS policies')
           json.dump(out,open('candidate','w'))
           print('ROUTE validated current configuration and host list')
           PY

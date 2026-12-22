@@ -29,8 +29,11 @@ jobs:
           id=$(docker compose ps -q caddy)
           test -n "$id"
           echo "ROUTE disk=$(grep -cF taskservice.smarbiz.sbs Caddyfile || true)"
-          docker exec "$id" wget -qO- http://localhost:2019/config/ | python3 -c 'import json,sys; print("ROUTE live=",json.dumps(json.load(sys.stdin)).count("taskservice.smarbiz.sbs"))'
+          docker exec "$id" wget -qO- http://127.0.0.1:2019/config/ | python3 -c 'import json,sys; print("ROUTE live=",json.dumps(json.load(sys.stdin)).count("taskservice.smarbiz.sbs"))'
           docker exec "$id" wget -qO- --header="Host: taskservice.smarbiz.sbs" http://taskservice-demo-api:8080/health/ready >/dev/null && echo "ROUTE upstream ready" || echo "ROUTE upstream check failed"
           find /opt -maxdepth 5 -type f -iname 'Caddyfile*' -exec grep -lF 'taskservice.smarbiz.sbs' {} + 2>/dev/null | head -8 | sed 's/^/ROUTE backup /'
           docker exec "$id" sh -c 'find /data -name "taskservice.smarbiz.sbs.crt"' | sed 's/^/ROUTE certificate /'
+          docker exec "$id" grep -cF taskservice.smarbiz.sbs /etc/caddy/Caddyfile | sed 's/^/ROUTE mounted /'
+          docker inspect -f '{{range .NetworkSettings.Networks}}{{.Aliases}}{{end}}' taskservice-api-1 | sed 's/^/ROUTE aliases /'
+          find /opt -maxdepth 5 -type f -iname 'Caddyfile*' -exec grep -h -A 9 '^taskservice.smarbiz.sbs {' {} + 2>/dev/null | grep -E '^taskservice|^[[:space:]]+(reverse_proxy |tls /|encode )' | head -8 | sed 's/^/ROUTE config /'
           SCRIPT

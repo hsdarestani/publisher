@@ -71,6 +71,7 @@ jobs:
           (studio/'rf512.png').write_bytes(base64.b64decode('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'))
           db = sqlite3.connect('file:rhyme-lexicon.sqlite?mode=ro', uri=True)
           rows = db.execute("SELECT word,tail,ipa FROM lex WHERE tail<>'' ORDER BY rank,word")
+          from rhyme_lexicon import vowel_chain
           groups, seen = {}, set()
           with (studio/'words.json').open('w',encoding='utf8') as out:
               out.write('[')
@@ -78,7 +79,7 @@ jobs:
                   if word.lower() in seen: continue
                   if seen: out.write(',')
                   seen.add(word.lower())
-                  json.dump([word,groups.setdefault(tail,len(groups)),max(1,syllables(ipa))],out,ensure_ascii=False,separators=(',',':'))
+                  json.dump([word,groups.setdefault(tail,len(groups)),max(1,syllables(ipa)),0,None,vowel_chain(ipa)],out,ensure_ascii=False,separators=(',',':'))
               import os,csv,re
               from rhyme_lexicon import tail
               from rhyme_pronunciation import phonemize
@@ -111,7 +112,7 @@ jobs:
                   if not key: continue
                   seen.add(word.lower())
                   out.write(',')
-                  json.dump([word,groups.setdefault(key,len(groups)),max(1,syllables(ipa)),1],out,ensure_ascii=False,separators=(',',':'))
+                  json.dump([word,groups.setdefault(key,len(groups)),max(1,syllables(ipa)),1,None,vowel_chain(ipa)],out,ensure_ascii=False,separators=(',',':'))
               for word in sorted(names.union("Karim Hakim Selim Salim Rahim Ibrahim Achim Joachim Amin Yasmin Aylin Nadine Ronaldo Rivaldo Fernando Armando Leonardo Ricardo Benzema Mbappé Messi Neymar Lewandowski".split())):
                   if word.lower() in seen: continue
                   ipa=phonemize(word)
@@ -119,7 +120,7 @@ jobs:
                   if not key: continue
                   seen.add(word.lower())
                   out.write(',')
-                  json.dump([word,groups.setdefault(key,len(groups)),max(1,syllables(ipa)),1],out,ensure_ascii=False,separators=(',',':'))
+                  json.dump([word,groups.setdefault(key,len(groups)),max(1,syllables(ipa)),1,None,vowel_chain(ipa)],out,ensure_ascii=False,separators=(',',':'))
               out.write(']')
           assert len(seen)>320000 and 'nacht' in seen
           from studio_rap_lexicon import extend

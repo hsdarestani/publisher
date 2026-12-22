@@ -1,5 +1,6 @@
 {
   "source_pr": "74",
   "tested_sha": "53674a9ace297ff0433fb7751eb60ab7a4340be0",
-  "synthetic_presenter": true
+  "synthetic_presenter": true,
+  "customer_header": "glass"
 }

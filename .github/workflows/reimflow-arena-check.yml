@@ -1,0 +1,71 @@
+name: Reimflow Arena • TLS and browser checks
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/reimflow-arena-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reimflow-strato
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 38
+    steps:
+      - name: Checkout current Reimflow
+        uses: actions/checkout@v4
+        with:
+          repository: hsdarestani/Reimflow
+          ref: main
+          path: reimflow-src
+      - name: Verify Arena Caddy host and TLS status
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.HOST }}
+          DEPLOY_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_KEY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          EXPECTED_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test "$DEPLOY_HOST" = "82.165.187.14" || { echo "::error::Publisher HOST must point to the new STRATO 82.165.187.14"; exit 1; }
+          test -n "$DEPLOY_KEY" || { echo "::error::Missing production SSH_PRIVATE_KEY in Publisher"; exit 1; }
+          PORT="$DEPLOY_PORT"
+          if [ -z "$PORT" ]; then PORT=22; fi
+          umask 077
+          KEY="$RUNNER_TEMP/reimflow-deploy-key"
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$KEY"
+          chmod 600 "$KEY"
+          if [ -n "$DEPLOY_KEY_PASSPHRASE" ]; then
+            eval "$(ssh-agent -s)" > /dev/null
+            ASKPASS="$RUNNER_TEMP/reimflow-askpass"
+            printf '%s\n' '#!/bin/sh' 'printf "%s" "$DEPLOY_KEY_PASSPHRASE"' > "$ASKPASS"
+            chmod 700 "$ASKPASS"
+            DISPLAY=:0 SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$KEY" < /dev/null
+          fi
+          mkdir -p "$HOME/.ssh"
+          ssh-keyscan -T 10 -p "$PORT" -H "$DEPLOY_HOST" > "$HOME/.ssh/known_hosts" 2>/dev/null
+          test -s "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          if [ -n "$EXPECTED_FINGERPRINT" ]; then
+            ssh-keygen -lf "$HOME/.ssh/known_hosts" | grep -F -- "$EXPECTED_FINGERPRINT" >/dev/null
+          fi
+          ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -p "$PORT" root@"$DEPLOY_HOST" 'bash -se' <<'REMOTE'
+          cd /opt/aplus-publisher
+          ID="$(docker compose ps -q caddy)"
+          grep -nF 'sadiq.smarbiz.sbs' Caddyfile || echo ARENA_HOST_MISSING
+          docker logs --since 45m "$ID" 2>&1 | grep -F 'sadiq.smarbiz.sbs' | tail -10 | cut -c1-420
+          docker exec "$ID" wget -qO- http://reimflow-web/assets/arena/index.html | grep -o 'Beat SadiQ'
+          REMOTE
+          curl -fsS --retry 3 --retry-all-errors https://sadiq.smarbiz.sbs/ | grep -q 'Beat SadiQ'
+          cd reimflow-src
+          npm install --no-save playwright@1.58.2
+          npx playwright install chromium
+          ARENA_URL=https://sadiq.smarbiz.sbs node tests/arena.mjs

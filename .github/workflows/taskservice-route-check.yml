@@ -1,0 +1,36 @@
+name: TaskService demo route check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/taskservice-route-check.yml']
+permissions:
+  contents: read
+jobs:
+  route:
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check TaskService origin route
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec bash -euc "$script"' <<'SCRIPT'
+          cd /opt/aplus-publisher
+          id=$(docker compose ps -q caddy)
+          test -n "$id"
+          echo "ROUTE disk=$(grep -cF taskservice.smarbiz.sbs Caddyfile || true)"
+          docker exec "$id" wget -qO- http://localhost:2019/config/ | python3 -c 'import json,sys; print("ROUTE live=",json.dumps(json.load(sys.stdin)).count("taskservice.smarbiz.sbs"))'
+          docker exec "$id" wget -qO- --header="Host: taskservice.smarbiz.sbs" http://taskservice-demo-api:8080/health/ready >/dev/null && echo "ROUTE upstream ready" || echo "ROUTE upstream check failed"
+          find /opt -maxdepth 5 -type f -iname 'Caddyfile*' -exec grep -lF 'taskservice.smarbiz.sbs' {} + 2>/dev/null | head -8 | sed 's/^/ROUTE backup /'
+          docker exec "$id" sh -c 'find /data -name "taskservice.smarbiz.sbs.crt"' | sed 's/^/ROUTE certificate /'
+          SCRIPT

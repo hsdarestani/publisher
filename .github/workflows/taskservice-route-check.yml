@@ -76,9 +76,16 @@ jobs:
           assert hosts(out)==hosts(a)|{name}
           def tls(x):return x['apps'].get('tls',{})
           print('ROUTE tls keys',list(tls(a)),list(tls(b)),list(tls(c)))
-          assert tls(b)==tls(c), 'Site requires explicit TLS configuration'
-          assert servers(b)[k].get('tls_connection_policies')==servers(c)[k].get('tls_connection_policies')
-          print('ROUTE using existing live TLS policies')
+          assert not tls(a) and not tls(b)
+          cert=tls(c)['certificates']
+          assert list(cert)==['load_files'] and len(cert['load_files'])==1
+          out['apps']['tls']=tls(c)
+          def policies(x):return servers(x)[k].get('tls_connection_policies',[])
+          assert policies(a)==policies(b)
+          new=[p for p in policies(c) if p not in policies(b) and p.get('match',{}).get('sni')==[name]]
+          assert len(new)==1
+          servers(out)[k]['tls_connection_policies']=new+(policies(a) or [{}])
+          print('ROUTE restoring original TaskService SNI certificate')
           json.dump(out,open('candidate','w'))
           print('ROUTE validated current configuration and host list')
           PY

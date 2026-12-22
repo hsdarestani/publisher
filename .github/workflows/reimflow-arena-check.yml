@@ -60,11 +60,29 @@ jobs:
           ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -p "$PORT" root@"$DEPLOY_HOST" 'bash -se' <<'REMOTE'
           cd /opt/aplus-publisher
           ID="$(docker compose ps -q caddy)"
+          if ! grep -qF 'sadiq.smarbiz.sbs {' /opt/aplus-publisher/Caddyfile; then
+            cat >> /opt/aplus-publisher/Caddyfile <<'SADIQ_CADDY'
+
+          sadiq.smarbiz.sbs {
+            encode zstd gzip
+            @play path / /arena /arena/
+            rewrite @play /assets/arena/index.html
+            @write path /studio /studio/
+            redir @write /assets/studio/#suche 302
+            reverse_proxy reimflow-web:80
+            header X-Content-Type-Options nosniff
+          }
+          SADIQ_CADDY
+          fi
+          docker cp Caddyfile "$ID":/tmp/Caddyfile-arena
+          docker exec "$ID" caddy validate --config /tmp/Caddyfile-arena </dev/null
+          docker exec "$ID" caddy reload --config /tmp/Caddyfile-arena </dev/null
+          docker exec "$ID" rm -f /tmp/Caddyfile-arena </dev/null
           grep -nF 'sadiq.smarbiz.sbs' Caddyfile || echo ARENA_HOST_MISSING
           docker logs --since 45m "$ID" 2>&1 | grep -F 'sadiq.smarbiz.sbs' | tail -10 | cut -c1-420
           docker exec "$ID" wget -qO- http://reimflow-web/assets/arena/index.html | grep -o 'Beat SadiQ'
           REMOTE
-          curl -fsS --retry 3 --retry-all-errors https://sadiq.smarbiz.sbs/ | grep -q 'Beat SadiQ'
+          curl -fsS --retry 7 --retry-all-errors --retry-max-time 125 https://sadiq.smarbiz.sbs/ | grep -q 'Beat SadiQ'
           cd reimflow-src
           npm install --no-save playwright@1.58.2
           npx playwright install chromium

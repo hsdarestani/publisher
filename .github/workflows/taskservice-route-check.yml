@@ -25,15 +25,62 @@ jobs:
           set -euo pipefail
           source ops/taskservice/publisher-ssh.sh
           "${SSH[@]}" root@"$HOST" 'script=$(cat); exec bash -euc "$script"' <<'SCRIPT'
+          set -o pipefail
           cd /opt/aplus-publisher
           id=$(docker compose ps -q caddy)
           test -n "$id"
-          echo "ROUTE disk=$(grep -cF taskservice.smarbiz.sbs Caddyfile || true)"
-          docker exec "$id" wget -qO- http://127.0.0.1:2019/config/ | python3 -c 'import json,sys; print("ROUTE live=",json.dumps(json.load(sys.stdin)).count("taskservice.smarbiz.sbs"))'
-          docker exec "$id" wget -qO- --header="Host: taskservice.smarbiz.sbs" http://taskservice-demo-api:8080/health/ready >/dev/null && echo "ROUTE upstream ready" || echo "ROUTE upstream check failed"
-          find /opt -maxdepth 5 -type f -iname 'Caddyfile*' -exec grep -lF 'taskservice.smarbiz.sbs' {} + 2>/dev/null | head -8 | sed 's/^/ROUTE backup /'
-          docker exec "$id" sh -c 'find /data -name "taskservice.smarbiz.sbs.crt"' | sed 's/^/ROUTE certificate /'
-          docker exec "$id" grep -cF taskservice.smarbiz.sbs /etc/caddy/Caddyfile | sed 's/^/ROUTE mounted /'
-          docker inspect -f '{{range .NetworkSettings.Networks}}{{.Aliases}}{{end}}' taskservice-api-1 | sed 's/^/ROUTE aliases /'
-          find /opt -maxdepth 5 -type f -iname 'Caddyfile*' -exec grep -h -A 9 '^taskservice.smarbiz.sbs {' {} + 2>/dev/null | grep -E '^taskservice|^[[:space:]]+(reverse_proxy |tls /|encode )' | head -8 | sed 's/^/ROUTE config /'
+          exec 9>/run/lock/taskservice-release.lock
+          flock -w 15 9
+          umask 077
+          dir=$(mktemp -d)
+          tmp=/tmp/Caddyfile-taskservice-restore
+          trap 'docker exec "$id" rm -f "$tmp" "$tmp.before" 2>/dev/null || true; rm -rf "$dir"' EXIT
+          docker exec "$id" wget -qO- --header="Host: taskservice.smarbiz.sbs" http://taskservice-demo-api:8080/health/ready >/dev/null
+          docker exec "$id" wget -qO- http://127.0.0.1:2019/config/ >"$dir/live"
+          docker exec "$id" cat /etc/caddy/Caddyfile >"$dir/old"
+          cp Caddyfile "$dir/current"
+          cd "$dir"
+          python3 - <<'PY'
+          import re,pathlib
+          read=lambda n:pathlib.Path(n).read_text()
+          assert 'taskservice.smarbiz.sbs' not in read('current')+read('live')
+          block=re.findall(r'(?ms)^taskservice\.smarbiz\.sbs[ \t]*\{.*?^\}[ \t]*$',read('old'))
+          assert len(block)==1,'Expected one previous TaskService site'
+          assert 'taskservice-demo-api:8080' in block[0]
+          print('ROUTE recovered original TaskService block')
+          pathlib.Path('next').write_text(read('current')+'\n'+block[0]+'\n')
+          PY
+          docker cp current "$id:$tmp.before"
+          docker cp next "$id:$tmp"
+          docker exec "$id" caddy adapt --adapter caddyfile --config "$tmp.before" > before 2>err
+          docker exec "$id" caddy adapt --adapter caddyfile --config "$tmp" --validate > after 2>err || { echo "ROUTE validation failed"; exit 1; }
+          python3 - <<'PY'
+          import json
+          a,b,c=[json.load(open(k)) for k in ('live','before','after')]
+          if a!=b:
+           print('ROUTE live differs from disk', [k for k in set(a)|set(b) if a.get(k)!=b.get(k)])
+           raise SystemExit(1)
+          def hosts(o):
+           if isinstance(o,list):return set().union(*(hosts(v) for v in o))
+           if isinstance(o,dict):return set().union(*(set(v) if k=='host' and isinstance(v,list) else hosts(v) for k,v in o.items()))
+           return set()
+          assert hosts(c)==hosts(a)|{'taskservice.smarbiz.sbs'}
+          print('ROUTE validated current configuration and host list')
+          PY
+          target=/opt/aplus-publisher/Caddyfile
+          cmp current "$target"
+          cp -p "$target" "/opt/taskservice/Caddyfile-before-route-$(date +%s)"
+          rollback() { cat current >"$target"; docker exec "$id" caddy reload --adapter caddyfile --config "$tmp.before" >/dev/null 2>&1; echo 'ROUTE rolled back'; }
+          trap rollback ERR
+          cat next >"$target"
+          docker exec "$id" caddy reload --adapter caddyfile --config "$tmp" >/dev/null 2>&1
+          for i in {1..20}; do
+           if curl -fsS --max-time 8 https://taskservice.smarbiz.sbs/api/v1/session 2>/dev/null | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s["demo"] and not s["signedIn"]' 2>/dev/null; then
+             trap - ERR
+             echo 'ROUTE public demo verified'
+             exit 0
+           fi
+           sleep 3
+          done
+          false
           SCRIPT

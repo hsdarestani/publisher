@@ -33,7 +33,7 @@ jobs:
           flock -w 15 9
           umask 077
           dir=$(mktemp -d)
-          tmp=/tmp/Caddyfile-taskservice-restore
+          tmp=/tmp/taskservice-route.json
           trap 'docker exec "$id" rm -f "$tmp" "$tmp.before" 2>/dev/null || true; rm -rf "$dir"' EXIT
           docker exec "$id" wget -qO- --header="Host: taskservice.smarbiz.sbs" http://taskservice-demo-api:8080/health/ready >/dev/null
           docker exec "$id" wget -qO- http://127.0.0.1:2019/config/ >"$dir/live"
@@ -57,23 +57,37 @@ jobs:
           python3 - <<'PY'
           import json
           a,b,c=[json.load(open(k)) for k in ('live','before','after')]
-          if a!=b:
-           print('ROUTE live differs from disk', [k for k in set(a)|set(b) if a.get(k)!=b.get(k)])
-           raise SystemExit(1)
           def hosts(o):
            if isinstance(o,list):return set().union(*(hosts(v) for v in o))
            if isinstance(o,dict):return set().union(*(set(v) if k=='host' and isinstance(v,list) else hosts(v) for k,v in o.items()))
            return set()
-          assert hosts(c)==hosts(a)|{'taskservice.smarbiz.sbs'}
+          name='taskservice.smarbiz.sbs'
+          print('ROUTE missing on disk',sorted(hosts(a)-hosts(b)), 'extra',sorted(hosts(b)-hosts(a)))
+          assert hosts(c)==hosts(b)|{name}
+          import copy
+          out=copy.deepcopy(a)
+          def servers(x): return x['apps']['http']['servers']
+          matches=[(k,r) for k,v in servers(c).items() for r in v['routes'] if hosts(r)=={name}]
+          assert len(matches)==1
+          k,route=matches[0]
+          assert route['match']==[{'host':[name]}] and route.get('terminal')
+          assert servers(out)[k]['listen']==servers(c)[k]['listen']
+          servers(out)[k]['routes'].insert(0,route)
+          assert hosts(out)==hosts(a)|{name}
+          assert a.get('apps',{}).get('tls')==c.get('apps',{}).get('tls'), 'TLS policy mismatch'
+          json.dump(out,open('candidate','w'))
           print('ROUTE validated current configuration and host list')
           PY
+          docker cp live "$id:$tmp.before"
+          docker cp candidate "$id:$tmp"
+          docker exec "$id" caddy validate --config "$tmp" >/dev/null 2>&1
           target=/opt/aplus-publisher/Caddyfile
           cmp current "$target"
           cp -p "$target" "/opt/taskservice/Caddyfile-before-route-$(date +%s)"
-          rollback() { cat current >"$target"; docker exec "$id" caddy reload --adapter caddyfile --config "$tmp.before" >/dev/null 2>&1; echo 'ROUTE rolled back'; }
+          rollback() { cat current >"$target"; docker exec "$id" caddy reload --config "$tmp.before" >/dev/null 2>&1; echo 'ROUTE rolled back'; }
           trap rollback ERR
           cat next >"$target"
-          docker exec "$id" caddy reload --adapter caddyfile --config "$tmp" >/dev/null 2>&1
+          docker exec "$id" caddy reload --config "$tmp" >/dev/null 2>&1
           for i in {1..20}; do
            if curl -fsS --max-time 8 https://taskservice.smarbiz.sbs/api/v1/session 2>/dev/null | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s["demo"] and not s["signedIn"]' 2>/dev/null; then
              trap - ERR

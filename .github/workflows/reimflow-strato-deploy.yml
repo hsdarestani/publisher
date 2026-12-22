@@ -54,7 +54,7 @@ jobs:
           PYTHONPATH="$PWD/rhyme-g2p:$PWD" python3 -m unittest discover -s tests -p "test_phase2_holdout.py"
           docker run --rm --network none --memory 256m --cpus .6 -v "$PWD:/app:ro" -e PYTHONPATH=/app/rhyme-g2p:/app -w /app python:3.12-slim python -c 'import rhyme_lexicon as r; assert r.g2p.available(); assert r.pronunciation("Bahnhofsvorplatz"); assert r.retrieve_variants("Jude Bellingham",*r.pronunciation_info("Jude Bellingham")); print("Production runtime G2P and index verified offline")'
           node --check app.js
-          npm install --no-save playwright@1.58.2 motion@12.23.12 animate.css@4.1.1 vanilla-tilt@1.8.1 @phosphor-icons/web@2.1.1 @fontsource/anton@5 canvas-confetti@1.9.3 @fontsource/space-grotesk@5 @fontsource/barlow-condensed@5
+          npm install --no-save howler@2.2.4 playwright@1.58.2 motion@12.23.12 animate.css@4.1.1 vanilla-tilt@1.8.1 @phosphor-icons/web@2.1.1 @fontsource/anton@5 canvas-confetti@1.9.3 @fontsource/space-grotesk@5 @fontsource/barlow-condensed@5
           bash scripts/package-arena.sh
           node --check assets/studio/community.js
           node --check assets/arena/arena.js

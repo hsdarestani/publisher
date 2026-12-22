@@ -54,9 +54,18 @@ jobs:
           PYTHONPATH="$PWD/rhyme-g2p:$PWD" python3 -m unittest discover -s tests -p "test_phase2_holdout.py"
           docker run --rm --network none --memory 256m --cpus .6 -v "$PWD:/app:ro" -e PYTHONPATH=/app/rhyme-g2p:/app -w /app python:3.12-slim python -c 'import rhyme_lexicon as r; assert r.g2p.available(); assert r.pronunciation("Bahnhofsvorplatz"); assert r.retrieve_variants("Jude Bellingham",*r.pronunciation_info("Jude Bellingham")); print("Production runtime G2P and index verified offline")'
           node --check app.js
-          npm install --no-save playwright@1.58.2
+          npm install --no-save playwright@1.58.2 animejs@3.2.2 canvas-confetti@1.9.3 lucide@0.468.0 @fontsource/space-grotesk@5 @fontsource/barlow-condensed@5
+          bash scripts/package-arena.sh
+          python3 -m unittest discover -s tests -p test_arena.py
           npx playwright install chromium
           node tests/ecosystem-browser.test.mjs
+          PYTHONPATH="$PWD/rhyme-g2p:$PWD" python3 tests/arena_server.py &
+          arena_pid=$!
+          trap 'kill "$arena_pid" || true' EXIT
+          curl --retry 8 --retry-connrefused -fsS http://127.0.0.1:8129/api/arena >/dev/null
+          node tests/arena.mjs
+          kill "$arena_pid"
+          trap - EXIT
           node tests/rhyme-browser.test.mjs
           node tests/rhyme-async-browser.test.mjs
           PYTHONPATH="$PWD/rhyme-g2p:$PWD" python3 - <<'PY'
@@ -145,7 +154,7 @@ jobs:
           echo "Studio words.json: modified German nouns and UniMorph forms, pronunciation groups and syllable estimates generated with eSpeak NG. Adapted dataset CC BY-SA 4.0 https://creativecommons.org/licenses/by-sa/4.0/ . See source credits above." >> rhyme-lexicon-notice.txt
           cd ..
           cd reimflow-src
-          tar -czf "$RUNNER_TEMP/reimflow-strato.tar.gz" assets ecosystem.py ecosystem.js ecosystem.css index.html app.js platform.js rhyme-fallback.js rhyme-previews.js api.py rhyme_jobs.py rhyme_lexicon.py rhyme_pronunciation.py rhyme-g2p rhyme-lexicon.sqlite rhyme-lexicon-notice.txt platform_api.py role_admin.py rhyme-quality.py rhyme-intent.py styles.css themes.css platform.css ux-simple.css ai-engine.css sonic-atelier.css comic-flow.css comic-variants.css theme-engine.js sonic-atelier.js flow-scoring.js flow-challenge.js flow-challenge.css rap-audio.js rap-flow.js rap-flow.css rap-flow-analysis.py style_intelligence.py lyrics_import_lrclib.py lyrics_import_expanded.py
+          tar -czf "$RUNNER_TEMP/reimflow-strato.tar.gz" assets arena.py ecosystem.py ecosystem.js ecosystem.css index.html app.js platform.js rhyme-fallback.js rhyme-previews.js api.py rhyme_jobs.py rhyme_lexicon.py rhyme_pronunciation.py rhyme-g2p rhyme-lexicon.sqlite rhyme-lexicon-notice.txt platform_api.py role_admin.py rhyme-quality.py rhyme-intent.py styles.css themes.css platform.css ux-simple.css ai-engine.css sonic-atelier.css comic-flow.css comic-variants.css theme-engine.js sonic-atelier.js flow-scoring.js flow-challenge.js flow-challenge.css rap-audio.js rap-flow.js rap-flow.css rap-flow-analysis.py style_intelligence.py lyrics_import_lrclib.py lyrics_import_expanded.py
       - name: Verify scoped real model speed and creative quality before rollout
         if: contains(github.event.head_commit.message, '[reimflow-creative-benchmark]')
         env:
@@ -234,7 +243,7 @@ jobs:
             mkdir -p /opt/reimflow/source-backups
             BACKUP="/opt/reimflow/source-backups/before-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
             BACKUP_FILES=(site api.py rhyme_jobs.py style_intelligence.py docker-compose.yml)
-            for item in rhyme_lexicon.py rhyme_pronunciation.py rhyme-lexicon.sqlite rhyme-g2p ecosystem.py platform_api.py role_admin.py rap-flow-analysis.py rhyme-quality.py rhyme-intent.py lyrics_import_lrclib.py lyrics_import_expanded.py nginx.conf; do
+            for item in arena.py rhyme_lexicon.py rhyme_pronunciation.py rhyme-lexicon.sqlite rhyme-g2p ecosystem.py platform_api.py role_admin.py rap-flow-analysis.py rhyme-quality.py rhyme-intent.py lyrics_import_lrclib.py lyrics_import_expanded.py nginx.conf; do
               if [ -e "/opt/reimflow/$item" ]; then BACKUP_FILES+=("$item"); fi
             done
             tar -czf "$BACKUP" -C /opt/reimflow "${BACKUP_FILES[@]}"
@@ -259,6 +268,8 @@ jobs:
           ); fi
           rm -f /opt/reimflow/site/*.js /opt/reimflow/site/*.css /opt/reimflow/site/*.html
           tar -xzf /tmp/reimflow-strato.tar.gz -C /opt/reimflow/site
+          mv /opt/reimflow/site/arena.py /opt/reimflow/arena.py
+          chmod 644 /opt/reimflow/arena.py
           mv /opt/reimflow/site/api.py /opt/reimflow/api.py
           mv /opt/reimflow/site/rhyme_jobs.py /opt/reimflow/rhyme_jobs.py
           mv /opt/reimflow/site/rhyme_lexicon.py /opt/reimflow/rhyme_lexicon.py
@@ -362,6 +373,7 @@ jobs:
                 PYTHONPATH: /app/g2p:/app
               volumes:
                 - ./api.py:/app/api.py:ro
+                - ./arena.py:/app/arena.py:ro
                 - ./rhyme_jobs.py:/app/rhyme_jobs.py:ro
                 - ./rhyme_lexicon.py:/app/rhyme_lexicon.py:ro
                 - ./rhyme_pronunciation.py:/app/rhyme_pronunciation.py:ro
@@ -450,6 +462,20 @@ jobs:
             header X-Content-Type-Options nosniff
           }
           CADDY
+          fi
+          if ! grep -qF 'sadiq.smarbiz.sbs {' /opt/aplus-publisher/Caddyfile; then
+            cat >> /opt/aplus-publisher/Caddyfile <<'SADIQ_CADDY'
+
+          sadiq.smarbiz.sbs {
+            encode zstd gzip
+            @play path / /arena /arena/
+            rewrite @play /assets/arena/index.html
+            @write path /studio /studio/
+            redir @write /assets/studio/#suche 302
+            reverse_proxy reimflow-web:80
+            header X-Content-Type-Options nosniff
+          }
+          SADIQ_CADDY
           fi
           # Prevent future shared TLS regressions when Publisher has replaced
           # the Caddyfile inode. Restore PWYW alongside Publisher and Reimflow.
@@ -789,3 +815,5 @@ jobs:
           node tests/ecosystem-browser.test.mjs
           node tests/studio-design.test.mjs
           node tests/studio-motion.test.mjs
+          curl -fsS --retry 6 --retry-all-errors https://sadiq.smarbiz.sbs/ | grep -q 'Beat SadiQ'
+          ARENA_URL=https://sadiq.smarbiz.sbs node tests/arena.mjs

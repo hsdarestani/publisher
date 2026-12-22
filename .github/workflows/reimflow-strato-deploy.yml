@@ -823,5 +823,7 @@ jobs:
           curl -fsS https://sadiq.smarbiz.sbs/arena-sw.js | grep -q rf-arena
           curl -fsS https://sadiq.smarbiz.sbs/assets/arena/app.webmanifest | grep -q standalone
           ARENA_URL=https://sadiq.smarbiz.sbs node tests/arena.mjs
+          ARENA_URL=https://sadiq.smarbiz.sbs node tests/studio-return.mjs
+
 
 

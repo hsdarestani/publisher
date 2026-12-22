@@ -58,6 +58,7 @@ jobs:
           bash scripts/package-arena.sh
           node --check assets/studio/community.js
           node --check assets/arena/arena.js
+          node --check assets/arena/sw.js
           python3 -m unittest discover -s tests -p test_arena.py
           npx playwright install chromium
           node tests/ecosystem-browser.test.mjs

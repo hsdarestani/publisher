@@ -35,7 +35,7 @@ jobs:
             sleep 5
           done
           getent ahostsv4 quran.smarbiz.sbs | awk '{print $1}' | grep -Fxq "$HOST"
-          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec timeout --kill-after=20s 360 bash -euc "$script"' <<'REMOTE'
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec timeout --kill-after=20s 360 bash --noprofile --norc -euc "$script"' <<'REMOTE'
           set -euo pipefail
           cd /opt/aplus-publisher
           exec 9>/run/lock/screen-infrastructure-bootstrap.lock
@@ -58,13 +58,13 @@ jobs:
               echo 'Rolling back only Screen route'
               if cmp -s Caddyfile "$work/next"; then
                 cat "$work/original" > Caddyfile
-                docker cp "$work/original" "$id:$remote-original"
-                docker exec "$id" caddy reload --adapter caddyfile --config "$remote-original"
+                docker cp "$work/active.json" "$id:$remote-active.json"
+                docker exec "$id" caddy reload --config "$remote-active.json"
               else
                 echo 'Concurrent Caddyfile modification detected; no overwrite performed'
               fi
             fi
-            docker exec "$id" rm -f "$remote-original" "$remote-next" >/dev/null 2>&1 || true
+            docker exec "$id" rm -f "$remote-original" "$remote-next" "$remote-route" "$remote-next.json" "$remote-active.json" >/dev/null 2>&1 || true
             rm -rf "$work"
             exit "$rc"
           }
@@ -85,20 +85,55 @@ jobs:
             echo 'Screen hostname already exists; refusing to overwrite the route'
             grep -Fq 'screen-infrastructure-ready' "$work/original"
           else
-            # Abort if the live Caddy configuration differs from the on-disk source;
-            # never replace unrelated live routes with a stale file.
-            docker cp "$work/original" "$id:$remote-original"
-            docker exec "$id" caddy adapt --adapter caddyfile --config "$remote-original" > "$work/adapted.json"
+            # Preserve the running JSON config exactly, even if the historical
+            # on-disk Caddyfile is stale. Adapt only our new host-specific route.
             docker exec "$id" wget -qO- http://127.0.0.1:2019/config/ > "$work/active.json"
-            python3 -c 'import json,sys; a,b=map(lambda p:json.load(open(p)),sys.argv[1:]); assert a==b, "Live Caddy configuration differs from disk; refusing change."' "$work/adapted.json" "$work/active.json"
+            docker cp "$work/route" "$id:$remote-route"
+            docker exec "$id" caddy adapt --adapter caddyfile --config "$remote-route" > "$work/route.json"
+            python3 - "$work/active.json" "$work/route.json" "$work/next.json" <<'PY'
+          import copy, json, sys
+          old, single = (json.load(open(p)) for p in sys.argv[1:3])
+          def servers(config):
+              return config["apps"]["http"]["servers"]
+          def https_servers(config):
+              return [s for s in servers(config).values()
+                      if any(str(addr).endswith(":443") for addr in s.get("listen", []))]
+          def hosts(value):
+              if isinstance(value, dict):
+                  for k,v in value.items():
+                      if k == "host" and isinstance(v,list): yield from v
+                      else: yield from hosts(v)
+              elif isinstance(value,list):
+                  for v in value: yield from hosts(v)
+          assert "quran.smarbiz.sbs" not in set(hosts(old)), "Screen already exists in active configuration"
+          new = copy.deepcopy(old)
+          src, dst = https_servers(single), https_servers(new)
+          assert len(src) == len(dst) == 1, "Ambiguous HTTPS server"
+          routes = src[0]["routes"]
+          assert len(routes) == 1
+          assert set(hosts(routes[0])) == {"quran.smarbiz.sbs"}
+          # This route matches only the new hostname, and all old routes and
+          # their order are byte-for-byte unchanged in the JSON structure.
+          dst[0]["routes"].insert(0, routes[0])
+          check = copy.deepcopy(new)
+          del https_servers(check)[0]["routes"][0]
+          assert check == old
+          assert set(hosts(new)) == set(hosts(old)) | {"quran.smarbiz.sbs"}
+          print("Existing routes preserved; adding only Screen host match")
+          json.dump(new, open(sys.argv[3],"w"), separators=(",",":"))
+          PY
             cat "$work/original" "$work/route" > "$work/next"
-            docker cp "$work/next" "$id:$remote-next"
-            docker exec "$id" caddy validate --adapter caddyfile --config "$remote-next"
+            docker cp "$work/next.json" "$id:$remote-next.json"
+            docker exec "$id" caddy validate --config "$remote-next.json"
+            # Ensure no other operation changed the live configuration or file.
+            docker exec "$id" wget -qO- http://127.0.0.1:2019/config/ > "$work/check.json"
+            python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))==json.load(open(sys.argv[2]))' "$work/active.json" "$work/check.json"
             cmp -s Caddyfile "$work/original"
             # Preserve the mounted inode. Never restart Caddy or Publisher.
             changed=1
             cat "$work/next" > Caddyfile
-            docker exec "$id" caddy reload --adapter caddyfile --config "$remote-next"
+            docker exec "$id" caddy reload --config "$remote-next.json"
+
           fi
           if [ -e /opt/screen ]; then
             test -d /opt/screen && test ! -L /opt/screen

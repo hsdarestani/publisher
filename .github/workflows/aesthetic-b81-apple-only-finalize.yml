@@ -94,10 +94,30 @@ jobs:
                 if len(states)==2 and all(state=='succeeded' for _,state in states):break
                 time.sleep(20)
             else:raise RuntimeError('Signed build deadline reached')
+            # Signed agent results are the authoritative build provenance. The
+            # chunked artifact route can leave Build.commit_sha unpopulated.
+            import hashlib
+            expected={
+                'ios': (1882,37422747,'70abc25efa49e0a0b9f16c0e161a6378e0ace6a7848a06313cd0217a14634b90'),
+                'android': (1881,56424514,'a05ede7e2cf0241684f0cc8e24ce431335aa513269eac98c6cd08a03050770e9'),
+            }
+            assert set(r.builds.values_list('platform',flat=True))==set(expected)
             for b in r.builds.all():
-                assert b.commit_sha==r.source_commit and b.artifact and b.artifact_size>0
-                assert r.jobs.filter(type='build_'+b.platform,status='succeeded',build=b).exists()
-                print('B81_SIGNED',b.platform,b.pk,b.artifact_size,b.commit_sha,flush=True)
+                job_id,size,digest=expected[b.platform]
+                job=r.jobs.get(pk=job_id,type='build_'+b.platform,status='succeeded',build=b)
+                print('B81_PROVENANCE',b.platform,b.pk,repr(b.commit_sha),b.artifact_size,job.pk,flush=True)
+                assert b.commit_sha in ('',None,r.source_commit),f'{b.platform} conflicting Build.commit_sha'
+                assert job.result.get('commit')==r.source_commit,f'{b.platform} agent commit mismatch'
+                assert job.result.get('sha256')==digest and job.result.get('artifact_size')==size,f'{b.platform} original agent result mismatch'
+                assert b.artifact and b.artifact_size==size,f'{b.platform} artifact metadata mismatch'
+                h=hashlib.sha256()
+                actual_size=0
+                with b.artifact.open('rb') as f:
+                    for chunk in iter(lambda:f.read(1024*1024),b''):
+                        h.update(chunk)
+                        actual_size+=len(chunk)
+                assert actual_size==size and h.hexdigest()==digest,f'{b.platform} stored artifact mismatch'
+                print('B81_SIGNED',b.platform,b.pk,actual_size,job.result['commit'],flush=True)
             ios=r.builds.get(platform='ios',status='succeeded')
             assert r.jobs.filter(pk=1882,type='build_ios',status='succeeded',build=ios).exists()
             apple=AppleStoreClient(app.apple_account)

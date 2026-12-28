@@ -38,3 +38,12 @@ ffm-aktuell.smarbiz.sbs {
   reverse_proxy ffm-aktuell-web:3000
   header X-Content-Type-Options nosniff
 }
+
+# Screen / Quran project: infrastructure only, no application or container.
+quran.smarbiz.sbs {
+  header X-Content-Type-Options nosniff
+  header Cache-Control "no-store"
+  @health path /healthz
+  respond @health "screen-infrastructure-ready" 200
+  respond "Screen infrastructure reserved; application not deployed." 503
+}

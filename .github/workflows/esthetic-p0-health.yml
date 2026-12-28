@@ -1,0 +1,38 @@
+name: Check availability for A+ Esthetic release 94
+on:
+  push:
+    branches: [ops/esthetic-p0-delivery-health]
+    paths: ['.github/workflows/esthetic-p0-health.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - name: Read current A+ Esthetic release and store state
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          command_timeout: 3m
+          script: |
+            set -euo pipefail
+            cd /opt/aplus-publisher
+            uptime
+            df -h /opt/aplus-publisher
+            free -m
+            timeout 12 docker compose ps --format '{{.Service}} {{.State}} {{.Health}}' || true
+            timeout 12 docker compose exec -T db pg_isready || true
+            timeout 12 docker compose exec -T web python -c "import socket; print('DB_RESOLVED',bool(socket.getaddrinfo('db',5432)))" || true
+            timeout 12 docker compose exec -T web python manage.py shell -c '
+            from apps.publisher.models import Release
+            release=Release.objects.get(pk=94,app__slug="a-esthetic",build_number=80)
+            print("BUILD_80",list(release.jobs.values_list("pk","type","status")))
+            ' || true
+            timeout 12 docker compose logs --since 20m --tail 200 web db | awk '/[Tt]imeout/ {t++} /OperationalError/ {d++} /too many clients/ {c++} END {print "timeouts",t+0,"database_errors",d+0,"client_limit_errors",c+0}' || true

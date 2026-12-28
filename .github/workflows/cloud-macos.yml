@@ -18,7 +18,7 @@ concurrency:
 jobs:
   cloud-macos-agent:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Checkout A+ Publisher agent

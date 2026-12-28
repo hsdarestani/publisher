@@ -1,0 +1,30 @@
+name: Verify A+ Esthetic release host connectivity
+on:
+  push:
+    branches: [ops/esthetic-p0-connection]
+    paths: ['.github/workflows/esthetic-p0-connection.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 2
+    steps:
+      - name: Check signed release host availability
+        env:
+          HOST: ${{ secrets.HOST }}
+          PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          set -eu
+          curl --silent --show-error --max-time 15 --connect-timeout 8 --output /dev/null --write-out 'HTTPS %{http_code} in %{time_total} seconds\n' https://publisher.smarbiz.sbs/healthz/ || true
+          python - <<'PY'
+          import socket, os
+          try:
+              with socket.create_connection((os.environ['HOST'],int(os.getenv('PORT') or '22')),timeout=10) as client:
+                  print('SSH transport established',flush=True)
+                  print('SSH server ready',client.recv(64).startswith(b'SSH-'))
+          except OSError as exc:
+              print('SSH unavailable',type(exc).__name__)
+              raise SystemExit(1)
+          PY

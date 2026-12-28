@@ -71,7 +71,17 @@ jobs:
           command_timeout: 120m
           script: |
             set -euo pipefail
+            echo 'PUBLISHER_HOST_CONNECTED'
+            date -u
+            uptime
+            free -m
+            df -h /opt/aplus-publisher
             cd /opt/aplus-publisher
+            timeout 20s docker compose ps
+            echo 'PUBLISHER_COMPOSE_CHECKED'
+            # Avoid concurrent finalizers after an ambiguous SSH disconnect.
+            exec 9>/run/lock/publisher-aesthetic-b81-finalize.lock
+            flock -n 9 || { echo 'B81 finalizer already active; inspect its progress'; exit 1; }
             docker compose exec -T web python manage.py shell <<'PY'
             import time
             from django.db import transaction
@@ -120,15 +130,22 @@ jobs:
                 print('B81_SIGNED',b.platform,b.pk,actual_size,job.result['commit'],flush=True)
             ios=r.builds.get(platform='ios',status='succeeded')
             assert r.jobs.filter(pk=1882,type='build_ios',status='succeeded',build=ios).exists()
+            print('B81_EXISTING_APPLE_JOBS',list(r.jobs.filter(type__in=['upload_apple','submit_apple']).values_list('pk','type','status')),flush=True)
+            print('B81_APPLE_LOOKUP_START',flush=True)
             apple=AppleStoreClient(app.apple_account)
             aid=apple.find_app(app.bundle_id)['id']
+            print('B81_APPLE_APP_FOUND',flush=True)
             rev={'WAITING_FOR_REVIEW','IN_REVIEW'}
             done=rev|{'PENDING_DEVELOPER_RELEASE','READY_FOR_DISTRIBUTION','READY_FOR_SALE','PENDING_APPLE_RELEASE'}
             editable={'DEVELOPER_REJECTED','PREPARE_FOR_SUBMISSION','READY_FOR_REVIEW','METADATA_REJECTED','REJECTED'}
             vs=lambda v:v['attributes'].get('appStoreState') or v['attributes'].get('appVersionState')
             def attached(v):return apple.request('GET',f"/appStoreVersions/{v['id']}/build").get('data')
+            apple_build_seen=False
             def found_build():
+                global apple_build_seen
                 builds=apple.list_builds(aid,81)
+                apple_build_seen=bool(builds)
+                print('B81_APPLE_BUILD_STATES',[b['attributes'].get('processingState') for b in builds],flush=True)
                 assert not any(x['attributes'].get('processingState') in {'FAILED','INVALID'} for x in builds)
                 valid=[b for b in builds if b['attributes'].get('processingState')=='VALID']
                 assert len(valid)<=1,'Ambiguous B81'
@@ -156,8 +173,10 @@ jobs:
             # Upload only the new IPA while retaining the existing review.
             build_id=found_build()
             if not build_id:
-                if not ios.external_build_id:
+                if not ios.external_build_id and not apple_build_seen:
+                    print('B81_RESUME_EXISTING_OR_QUEUE_UPLOAD',flush=True)
                     j=ensure_job('upload_apple',ios,agent=True)
+                    print('B81_UPLOAD_JOB',j.pk,j.status,flush=True)
                     await_job(j,540)
                 deadline=time.monotonic()+1200
                 while not (build_id:=found_build()):

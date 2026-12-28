@@ -1,0 +1,125 @@
+name: Screen infrastructure bootstrap (no application deployment)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/screen-infrastructure-bootstrap.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: publisher-production
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reserve isolated host path and add only the Screen HTTPS route
+        shell: bash
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          for i in $(seq 1 12); do
+            if getent ahostsv4 quran.smarbiz.sbs | awk '{print $1}' | grep -Fxq "$HOST"; then break; fi
+            sleep 5
+          done
+          getent ahostsv4 quran.smarbiz.sbs | awk '{print $1}' | grep -Fxq "$HOST"
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec timeout --kill-after=20s 360 bash -euc "$script"' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/aplus-publisher
+          exec 9>/run/lock/screen-infrastructure-bootstrap.lock
+          flock -n 9
+          test -f Caddyfile
+          id="$(docker compose ps -q caddy)"
+          test -n "$id"
+          test "$(docker inspect -f '{{.State.Running}}' "$id")" = true
+          docker compose exec -T web curl -fsS --max-time 10 http://127.0.0.1:8000/healthz/ >/dev/null
+          printf 'Publisher baseline healthy\n'
+          free -m
+          df -h /opt
+          work="$(mktemp -d)"
+          remote="/tmp/screen-bootstrap-$$"
+          changed=0
+          cleanup() {
+            rc=$?
+            set +e
+            if [ "$rc" -ne 0 ] && [ "$changed" -eq 1 ]; then
+              echo 'Rolling back only Screen route'
+              if cmp -s Caddyfile "$work/next"; then
+                cat "$work/original" > Caddyfile
+                docker cp "$work/original" "$id:$remote-original"
+                docker exec "$id" caddy reload --adapter caddyfile --config "$remote-original"
+              else
+                echo 'Concurrent Caddyfile modification detected; no overwrite performed'
+              fi
+            fi
+            docker exec "$id" rm -f "$remote-original" "$remote-next" >/dev/null 2>&1 || true
+            rm -rf "$work"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          cp Caddyfile "$work/original"
+          cat > "$work/route" <<'CADDY'
+
+          # Screen / Quran project: infrastructure only, no application or container.
+          quran.smarbiz.sbs {
+            header X-Content-Type-Options nosniff
+            header Cache-Control "no-store"
+            @health path /healthz
+            respond @health "screen-infrastructure-ready" 200
+            respond "Screen infrastructure reserved; application not deployed." 503
+          }
+          CADDY
+          if grep -Fq 'quran.smarbiz.sbs' "$work/original"; then
+            echo 'Screen hostname already exists; refusing to overwrite the route'
+            grep -Fq 'screen-infrastructure-ready' "$work/original"
+          else
+            # Abort if the live Caddy configuration differs from the on-disk source;
+            # never replace unrelated live routes with a stale file.
+            docker cp "$work/original" "$id:$remote-original"
+            docker exec "$id" caddy adapt --adapter caddyfile --config "$remote-original" > "$work/adapted.json"
+            docker exec "$id" wget -qO- http://127.0.0.1:2019/config/ > "$work/active.json"
+            python3 -c 'import json,sys; a,b=map(lambda p:json.load(open(p)),sys.argv[1:]); assert a==b, "Live Caddy configuration differs from disk; refusing change."' "$work/adapted.json" "$work/active.json"
+            cat "$work/original" "$work/route" > "$work/next"
+            docker cp "$work/next" "$id:$remote-next"
+            docker exec "$id" caddy validate --adapter caddyfile --config "$remote-next"
+            cmp -s Caddyfile "$work/original"
+            # Preserve the mounted inode. Never restart Caddy or Publisher.
+            changed=1
+            cat "$work/next" > Caddyfile
+            docker exec "$id" caddy reload --adapter caddyfile --config "$remote-next"
+          fi
+          if [ -e /opt/screen ]; then
+            test -d /opt/screen && test ! -L /opt/screen
+          else
+            install -d -m 0750 /opt/screen
+          fi
+          test "$(docker compose ps -q caddy)" = "$id"
+          docker compose exec -T web curl -fsS --max-time 10 http://127.0.0.1:8000/healthz/ >/dev/null
+          ok=0
+          for i in $(seq 1 24); do
+            if [ "$(curl -fsS --max-time 5 --resolve quran.smarbiz.sbs:443:127.0.0.1 https://quran.smarbiz.sbs/healthz 2>/dev/null || true)" = screen-infrastructure-ready ]; then ok=1; break; fi
+            sleep 5
+          done
+          test "$ok" = 1
+          test "$(curl -sS --max-time 5 --resolve quran.smarbiz.sbs:443:127.0.0.1 -o /dev/null -w '%{http_code}' https://quran.smarbiz.sbs/)" = 503
+          printf 'Publisher healthy; Caddy unchanged container; /opt/screen reserved; Screen HTTPS health verified; no app running.\n'
+          changed=0
+          REMOTE
+      - name: Verify public DNS and HTTPS
+        run: |
+          set -euo pipefail
+          test "$(curl -fsS --retry 5 --retry-all-errors --max-time 15 https://quran.smarbiz.sbs/healthz)" = screen-infrastructure-ready
+          test "$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' https://quran.smarbiz.sbs/)" = 503
+          echo 'Public HTTPS and infrastructure-only response verified.'

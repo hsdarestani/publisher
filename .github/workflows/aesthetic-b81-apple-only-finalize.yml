@@ -53,8 +53,87 @@ jobs:
           assert {s['name'] for s in jobs[0]['steps'] if s['conclusion']=='success'} >= {'Confirm exact release source','Exercise daily and weekly scrolling, entry selection and editing on iOS Simulator','Compile Appetize simulator Build 81 only'}
           print('EXACT_B81_IOS_QA_PASSED',flush=True)
           PY
+  recover:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 8
+    steps:
+      - name: Recover existing Publisher services without deployment
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOST }}
+          username: root
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          passphrase: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          timeout: 45s
+          command_timeout: 5m
+          script: |
+            set -euo pipefail
+            cd /opt/aplus-publisher
+            exec 8>/run/lock/publisher-oom-recovery.lock
+            flock -n 8
+            echo PUBLISHER_RECOVERY_CONNECTED
+            uptime
+            free -m
+            df -h /
+            docker compose ps -a
+            # Add emergency swap only if no swap exists, the root filesystem
+            # supports ordinary swap files, and at least 12 GiB remain.
+            if [ "$(awk '/SwapTotal:/ {print $2}' /proc/meminfo)" = 0 ] && [ "$(df -Pk / | awk 'NR==2 {print $4}')" -ge 12582912 ]; then
+              fs=$(findmnt -n -o FSTYPE --target /)
+              if [ "$fs" = ext4 ] || [ "$fs" = xfs ]; then
+                swap=/swapfile.publisher-recovery
+                if [ ! -e "$swap" ]; then
+                  umask 077
+                  fallocate -l 4G "$swap"
+                  chmod 600 "$swap"
+                  mkswap "$swap"
+                  if swapon "$swap"; then
+                    if ! grep -Eq '^/swapfile[.]publisher-recovery[[:space:]]' /etc/fstab; then
+                      cp -p /etc/fstab "/etc/fstab.publisher-recovery.$(date +%s).bak"
+                      printf '\n/swapfile.publisher-recovery none swap sw 0 0\n' >> /etc/fstab
+                    fi
+                    echo PUBLISHER_SWAP_ENABLED
+                  else
+                    rm -f "$swap"
+                    echo PUBLISHER_SWAP_UNAVAILABLE
+                  fi
+                fi
+              fi
+            fi
+            free -m
+            # Do not recreate, rebuild, or change any other project.
+            docker compose start db redis
+            for i in $(seq 1 25); do
+              if docker compose exec -T db sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'; then break; fi
+              sleep 2
+            done
+            docker compose exec -T db sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+            docker compose start web
+            healthy=0
+            for i in $(seq 1 15); do
+              if timeout 8s docker compose exec -T web curl -fsS --max-time 5 http://localhost:8000/healthz/ >/dev/null; then healthy=1; break; fi
+              sleep 2
+            done
+            if [ "$healthy" = 0 ]; then
+              echo PUBLISHER_WEB_TARGETED_RESTART
+              docker compose restart -t 10 web
+              for i in $(seq 1 20); do
+                if timeout 8s docker compose exec -T web curl -fsS --max-time 5 http://localhost:8000/healthz/ >/dev/null; then healthy=1; break; fi
+                sleep 2
+              done
+            fi
+            [ "$healthy" = 1 ]
+            docker compose start worker beat caddy
+            docker compose ps -a
+            free -m
+            echo PUBLISHER_LOCAL_RECOVERED
+      - name: Verify Publisher public health before Apple finalization
+        run: curl --fail --silent --show-error --retry 4 --retry-all-errors --retry-delay 5 --connect-timeout 8 --max-time 15 https://publisher.smarbiz.sbs/healthz/
   submit:
-    needs: verify
+    needs: [verify, recover]
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 125

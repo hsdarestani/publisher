@@ -19,6 +19,10 @@ APPLE_USES_NON_EXEMPT_ENCRYPTION = {
     "a-esthetic": False,
     # Vice Codes uses no custom cryptography; only platform HTTPS links to guide/legal sources.
     "vice-codes": False,
+    # NūrScreen bundles the Quran corpus locally and uses only SwiftUI,
+    # WidgetKit, UIKit, Foundation and Photos APIs; it contains no networking
+    # stack, custom cryptography or third-party crypto dependency.
+    "nurscreen": False,
 }
 
 

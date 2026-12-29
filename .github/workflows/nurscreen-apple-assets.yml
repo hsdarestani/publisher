@@ -266,7 +266,6 @@ jobs:
                   "• Ein Vers für jeden Tag – mit arabischem Originaltext und deutscher Übersetzung der Bedeutungen.",
                   "• Offline verfügbar: Der vollständige Koran mit 114 Suren und 6.236 Versen ist in der App enthalten.",
                   "• iPhone: Widget für Sperrbildschirm und Home-Bildschirm.",
-                  "• Android: Sperrbildschirm-Hintergrund und Widget-Unterstützung.",
                   "• Wallpaper-Bild speichern und auf iOS anschließend selbst als Hintergrund auswählen.",
                   "",
                   "Textquellen:",
@@ -279,6 +278,13 @@ jobs:
           if not loc.keywords.strip():
               loc.keywords = "Koran,Quran,Islam,Vers,Sperrbildschirm,Widget,Tagesvers,Gebet,Ayah"
               changed_fields.append("keywords")
+          if "android" in loc.full_description.lower():
+              loc.full_description = "\n".join(
+                  line for line in loc.full_description.splitlines()
+                  if "android" not in line.lower()
+              ).strip()
+              if "full_description" not in changed_fields:
+                  changed_fields.append("full_description")
           if changed_fields:
               loc.save(update_fields=changed_fields + ["updated_at"])
           assert len(loc.subtitle) <= 30, "App Store subtitle exceeds 30 characters"
@@ -386,7 +392,7 @@ jobs:
               "version_localization_id": localization_id,
               "app_info_localization_id": info_localization_id,
               "privacy_policy_url": privacy_url,
-              "content_rights_declaration": rights.get("content_rights"),
+              "content_rights_declaration": rights.get("attributes", {}).get("contentRightsDeclaration"),
               "publisher_asset_ids": {"iphone": iphone_asset, "ipad": ipad_asset},
               "iphone_screenshot_set": iphone_set,
               "ipad_screenshot_set": ipad_set,

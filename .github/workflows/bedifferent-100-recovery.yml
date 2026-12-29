@@ -102,3 +102,23 @@ jobs:
                           report("IPA",[info[k] for k in ["CFBundleIdentifier","CFBundleShortVersionString","CFBundleVersion"]])
           report("SUBMISSION_IDS",list(r.submissions.values("id","platform","external_id","state")))
           PY
+
+  retire-incompatible-run:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      actions: write
+    steps:
+      - name: Retire only the unassigned legacy BE DIFFERENT run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          run="$api/runs/52588363996"
+          gh api "$run" | jq '{status,head_sha,name,path}'
+          if gh api "$run" | jq -e '.head_sha=="0837b0a3263fb07db67e094f917553264bc9ec2a" and .path==".github/workflows/be-different-cloud-macos.yml" and .status=="queued"' &&
+             gh api "$api/jobs/162724843454" | jq -e '.run_id==52588363996 and .status=="queued" and (.runner_name//"")=="" and (.steps|length)==0'; then
+            gh api --method POST "$run/cancel"
+          fi

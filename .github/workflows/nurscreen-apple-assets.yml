@@ -152,7 +152,7 @@ jobs:
               run(["xcrun", "simctl", "boot", udid], timeout=120, allow_failure=True)
               run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=600)
               run(["xcrun", "simctl", "install", udid, os.environ["APP"]], timeout=600)
-              run(["xcrun", "simctl", "launch", udid, "sbs.smarbiz.nurscreen"], timeout=120)
+              run(["xcrun", "simctl", "launch", udid, "sbs.smarbiz.nurscreen"], timeout=600)
               time.sleep(8)
               run(["xcrun", "simctl", "io", udid, "screenshot", destination], timeout=120)
               assert os.path.isfile(destination) and os.path.getsize(destination) > 10000, label + " screenshot was not created"

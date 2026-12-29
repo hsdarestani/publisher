@@ -11,12 +11,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: nurscreen-appstore-assets-retry-2
+  group: nurscreen-appstore-assets-retry-3
   cancel-in-progress: true
 
 jobs:
   capture-and-upload:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     environment: production
     timeout-minutes: 45
     steps:

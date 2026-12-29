@@ -38,6 +38,7 @@ jobs:
           import django
           django.setup()
           from apps.publisher.models import MobileApp, Release, Build, Job, Submission, AppAsset
+          from apps.publisher.tasks import enqueue_job
           from apps.integrations.apple_store import AppleStoreClient
 
           app = MobileApp.objects.get(pk=7)
@@ -103,11 +104,12 @@ jobs:
               "GET", f"/appStoreVersionLocalizations/{localization['id']}/appScreenshotSets?limit=50"
           ).get("data", [])
           assert screenshot_sets, "App Store screenshot sets are missing"
-          for display in ["APP_IPHONE_67", "APP_IPAD_PRO_13", "APP_IPAD_PRO_3GEN_129"]:
-              sets = [x for x in screenshot_sets if x.get("attributes", {}).get("screenshotDisplayType") == display]
-              if sets:
-                  screens = client.request("GET", f"/appScreenshotSets/{sets[0]['id']}/appScreenshots?limit=50").get("data", [])
-                  assert screens, f"Screenshot set {display} has no uploaded screenshots"
+          display_types = {x.get("attributes", {}).get("screenshotDisplayType") for x in screenshot_sets}
+          assert "APP_IPHONE_67" in display_types, "App Store iPhone 6.7-inch screenshot set is missing"
+          assert display_types.intersection({"APP_IPAD_PRO_13", "APP_IPAD_PRO_3GEN_129"}), "App Store iPad screenshot set is missing"
+          for screenshot_set in screenshot_sets:
+              screens = client.request("GET", f"/appScreenshotSets/{screenshot_set['id']}/appScreenshots?limit=50").get("data", [])
+              assert screens, f"Screenshot set {screenshot_set['id']} has no uploaded screenshots"
 
           existing = Submission.objects.filter(release=release, platform="ios").first()
           if existing:
@@ -122,11 +124,7 @@ jobs:
               print("NURSCREEN_APPLE_SUBMISSION " + json.dumps({"status":"already_queued","job_id":active.pk}))
               raise SystemExit(0)
 
-          job = Job.objects.create(
-              app=app, release=release, build=build, type="submit_apple",
-              status="queued", progress=0, available_to_agents=False,
-              required_platform="",
-          )
+          job = enqueue_job("submit_apple", app=app, release=release, build=build)
           print("NURSCREEN_APPLE_SUBMISSION " + json.dumps({
               "status":job.status, "job_id":job.pk, "build_id":build.pk,
               "app_id":app.pk, "release_id":release.pk,

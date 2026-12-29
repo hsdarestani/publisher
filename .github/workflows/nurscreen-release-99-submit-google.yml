@@ -1,0 +1,86 @@
+name: NūrScreen release 99 Google Play submission
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nurscreen-release-99-submit-google.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the new signed AAB and enqueue one submission on the configured track
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
+          import os, json, hashlib, zipfile
+          from pathlib import Path
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          import django
+          django.setup()
+          from apps.publisher.models import MobileApp, Release, Build, Job, Submission
+          from apps.publisher.tasks import enqueue_job
+
+          app = MobileApp.objects.get(pk=7)
+          release = Release.objects.get(pk=99, app=app)
+          assert app.package_name == "sbs.smarbiz.nurscreen"
+          assert release.version_name == "1.0.3" and int(release.build_number) == 4
+          assert release.android_track == "internal", "Configured Google Play track changed; refusing to alter it"
+
+          build = Build.objects.get(pk=188, release=release, platform="android")
+          assert build.status == "succeeded" and build.artifact, "Verified Android Build 188 is not ready"
+          artifact = Path(build.artifact.path)
+          assert artifact.is_file()
+          digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+          assert digest == build.artifact_checksum == build.metadata.get("sha256"), "Stored AAB checksum mismatch"
+          with zipfile.ZipFile(artifact) as bundle:
+              parts = sorted(Path(name).name for name in bundle.namelist() if Path(name).name.startswith("quran-part-") and name.endswith(".json"))
+              assert len(parts) == 13 and parts == [f"quran-part-{i:02d}.json" for i in range(13)], "AAB Quran corpus is incomplete"
+          assert build.metadata.get("commit") == "64440921eea041257815301aa8af4c0c3dc828c6"
+
+          existing = Submission.objects.filter(release=release, platform="android").first()
+          if existing:
+              if existing.state in {"in_review", "approved", "live", "completed"}:
+                  print("NURSCREEN_GOOGLE_SUBMISSION " + json.dumps({"status":"already_submitted","submission_id":existing.pk,"state":existing.state,"external_id":existing.external_id}))
+                  raise SystemExit(0)
+              raise RuntimeError(f"Existing Android submission {existing.pk} is in state {existing.state}; refusing a duplicate or blind retry")
+          active = Job.objects.filter(
+              release=release, type__in=["submit_google", "upload_google"],
+              status__in=["queued", "running"],
+          ).order_by("-created_at").first()
+          if active:
+              print("NURSCREEN_GOOGLE_SUBMISSION " + json.dumps({"status":"already_queued","job_id":active.pk,"job_type":active.type}))
+              raise SystemExit(0)
+
+          job = enqueue_job(
+              "submit_google", app=app, release=release, build=build,
+              payload={"recovery_reason":"replace rejected target-SDK-35 artifact with verified target-SDK-36 AAB"},
+              agent=False,
+          )
+          print("NURSCREEN_GOOGLE_SUBMISSION " + json.dumps({
+              "status":job.status, "job_id":job.pk, "build_id":build.pk,
+              "app_id":app.pk, "release_id":release.pk,
+              "version":release.version_name, "build_number":release.build_number,
+              "track":release.android_track, "artifact_sha256":digest,
+              "quran_parts":len(parts),
+          }, sort_keys=True))
+          PY

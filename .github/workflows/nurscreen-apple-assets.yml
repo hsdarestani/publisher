@@ -1,0 +1,312 @@
+name: NūrScreen App Store assets and metadata
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nurscreen-apple-assets.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nurscreen-appstore-assets
+  cancel-in-progress: false
+
+jobs:
+  capture-and-upload:
+    runs-on: macos-26
+    environment: production
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hsdarestani/screen
+          ref: 266364d74fe7dff59825ff830a91a6f45921fd77
+          path: screen
+          persist-credentials: false
+      - name: Install pinned XcodeGen release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="$RUNNER_TEMP/xcodegen-2.49.1.zip"
+          curl --fail --silent --show-error --location \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip \
+            --output "$ZIP"
+          echo "85a9fc5b2a1b99d35f7a3a53ef4e05f59d91d7e6  $ZIP" | shasum -a 256 --check
+          mkdir -p "$RUNNER_TEMP/xcodegen"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/xcodegen"
+          XCODEGEN="$(find "$RUNNER_TEMP/xcodegen" -type f -name xcodegen | head -n 1)"
+          test -n "$XCODEGEN"
+          chmod +x "$XCODEGEN"
+          echo "$(dirname "$XCODEGEN")" >> "$GITHUB_PATH"
+          echo "XCODEGEN=$XCODEGEN" >> "$GITHUB_ENV"
+          "$XCODEGEN" --version
+      - name: Generate the exact iOS project
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd screen/apps/ios
+          "$XCODEGEN" generate
+          test -f NurScreen/Info.plist
+          plutil -lint NurScreen/Info.plist
+      - name: Build authentic simulator app from release source
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project screen/apps/ios/NurScreen.xcodeproj \
+            -scheme NurScreen \
+            -configuration Release \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/nurscreen-simulator-build" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          test -d "$RUNNER_TEMP/nurscreen-simulator-build/Build/Products/Release-iphonesimulator/NurScreen.app"
+      - name: Select App Store sized iPhone and iPad simulators
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess, os
+          data = json.loads(subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "-j"], text=True
+          ))
+          devices = [d for group in data.get("devices", {}).values() for d in group]
+          def choose(candidates):
+              for needle in candidates:
+                  for d in devices:
+                      if needle.lower() in d.get("name", "").lower():
+                          return d
+              raise SystemExit("Required App Store simulator device not installed: " + ", ".join(candidates))
+          iphone = choose(["iPhone 17 Pro Max", "iPhone 16 Pro Max", "iPhone 15 Pro Max"])
+          ipad = choose([
+              "iPad Pro (12.9-inch) (6th generation)",
+              "iPad Pro (12.9-inch) (5th generation)",
+              "iPad Pro (13-inch) (M5)",
+              "iPad Pro (13-inch) (M4)",
+          ])
+          print("Selected iPhone:", iphone["name"], iphone["udid"])
+          print("Selected iPad:", ipad["name"], ipad["udid"])
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("IPHONE_UDID=" + iphone["udid"] + "\n")
+              f.write("IPHONE_NAME=" + iphone["name"] + "\n")
+              f.write("IPAD_UDID=" + ipad["udid"] + "\n")
+              f.write("IPAD_NAME=" + ipad["name"] + "\n")
+          PY
+      - name: Capture unmodified NūrScreen app screenshots
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/nurscreen-simulator-build/Build/Products/Release-iphonesimulator/NurScreen.app"
+          python3 - "$APP/Info.plist" <<'PY'
+          import plistlib, sys
+          p = plistlib.load(open(sys.argv[1], "rb"))
+          expected = {
+              "UIInterfaceOrientationPortrait",
+              "UIInterfaceOrientationPortraitUpsideDown",
+              "UIInterfaceOrientationLandscapeLeft",
+              "UIInterfaceOrientationLandscapeRight",
+          }
+          assert set(p.get("UISupportedInterfaceOrientations", [])) == expected
+          assert set(p.get("UISupportedInterfaceOrientations~ipad", [])) == expected
+          assert p.get("CFBundleIdentifier") == "sbs.smarbiz.nurscreen"
+          print("Simulator Info.plist orientations and bundle ID verified.")
+          PY
+          xcrun simctl boot "$IPHONE_UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$IPHONE_UDID" -b
+          xcrun simctl status_bar "$IPHONE_UDID" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
+          xcrun simctl ui "$IPHONE_UDID" appearance dark
+          xcrun simctl install "$IPHONE_UDID" "$APP"
+          xcrun simctl launch "$IPHONE_UDID" sbs.smarbiz.nurscreen
+          sleep 8
+          xcrun simctl io "$IPHONE_UDID" screenshot "$RUNNER_TEMP/nurscreen-iphone.png"
+          xcrun simctl boot "$IPAD_UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$IPAD_UDID" -b
+          xcrun simctl status_bar "$IPAD_UDID" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
+          xcrun simctl ui "$IPAD_UDID" appearance dark
+          xcrun simctl install "$IPAD_UDID" "$APP"
+          xcrun simctl launch "$IPAD_UDID" sbs.smarbiz.nurscreen
+          sleep 8
+          xcrun simctl io "$IPAD_UDID" screenshot "$RUNNER_TEMP/nurscreen-ipad.png"
+          python3 - <<'PY'
+          import subprocess, re, json, os, hashlib
+          def image(path):
+              out = subprocess.check_output(["sips", "-g", "pixelWidth", "-g", "pixelHeight", path], text=True)
+              w = int(re.search(r"pixelWidth:\\s*(\\d+)", out).group(1))
+              h = int(re.search(r"pixelHeight:\\s*(\\d+)", out).group(1))
+              return {"width":w,"height":h,"sha256":hashlib.sha256(open(path,"rb").read()).hexdigest()}
+          iphone = image(os.environ["RUNNER_TEMP"] + "/nurscreen-iphone.png")
+          ipad = image(os.environ["RUNNER_TEMP"] + "/nurscreen-ipad.png")
+          assert (iphone["width"], iphone["height"]) in {(1290,2796),(1320,2868)}
+          assert (ipad["width"], ipad["height"]) in {(2048,2732),(2064,2752)}
+          meta = {
+              "iphone": {**iphone, "device":os.environ["IPHONE_NAME"], "display_type":"APP_IPHONE_67"},
+              "ipad": {**ipad, "device":os.environ["IPAD_NAME"], "display_type":"APP_IPAD_PRO_3GEN_129" if "12.9" in os.environ["IPAD_NAME"] else "APP_IPAD_PRO_13"},
+          }
+          path = os.environ["RUNNER_TEMP"] + "/nurscreen-screenshot-metadata.json"
+          json.dump(meta, open(path,"w"), sort_keys=True)
+          print("NURSCREEN_SIMULATOR_SCREENSHOTS " + json.dumps(meta, sort_keys=True))
+          PY
+      - name: Transfer genuine screenshots to Publisher without exposing credentials
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web mkdir -p /tmp/nurscreen-asc-assets'
+          tar -C "$RUNNER_TEMP" -czf - nurscreen-iphone.png nurscreen-ipad.png nurscreen-screenshot-metadata.json | \
+            "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web tar -xz -C /tmp/nurscreen-asc-assets'
+      - name: Save App Store metadata and upload authentic screenshots
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
+          import os, json, hashlib, time
+          from pathlib import Path
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          import django
+          django.setup()
+          from django.core.files.base import ContentFile
+          from apps.publisher.models import MobileApp, Release, AppAsset, Submission
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.apple_compliance import set_content_rights
+
+          app = MobileApp.objects.get(pk=7)
+          release = Release.objects.get(pk=99, app=app)
+          assert app.bundle_id == "sbs.smarbiz.nurscreen"
+          assert release.version_name == "1.0.3" and int(release.build_number) == 4
+          assert app.privacy_policy_url == "https://quran.smarbiz.sbs/privacy"
+
+          base = Path("/tmp/nurscreen-asc-assets")
+          metadata = json.loads((base / "nurscreen-screenshot-metadata.json").read_text())
+          client = AppleStoreClient(app.apple_account)
+          store_app = client.find_app(app.bundle_id)
+          app_id = store_app["id"]
+          version = client.ensure_version(app_id, release.version_name)
+          loc = app.localizations.get(locale="de-DE")
+          version_localization = client.set_localization(version["id"], loc)
+          localization_id = version_localization["id"]
+
+          infos = client.request("GET", f"/apps/{app_id}/appInfos?limit=50").get("data", [])
+          editable = {"PREPARE_FOR_SUBMISSION","READY_FOR_REVIEW","DEVELOPER_REJECTED","METADATA_REJECTED","REJECTED"}
+          info = next((x for x in infos if (x.get("attributes", {}).get("appStoreState") or x.get("attributes", {}).get("state")) in editable), infos[0] if len(infos) == 1 else None)
+          assert info, "No editable App Store appInfo record found"
+          info_locs = client.request("GET", f"/appInfos/{info['id']}/appInfoLocalizations?filter[locale]=de-DE&limit=50").get("data", [])
+          info_attrs = {
+              "name": app.name,
+              "privacyPolicyUrl": app.privacy_policy_url,
+          }
+          if loc.subtitle:
+              info_attrs["subtitle"] = loc.subtitle
+          if info_locs:
+              info_loc = info_locs[0]
+              current = info_loc.get("attributes", {})
+              if any(current.get(k) != v for k, v in info_attrs.items()):
+                  body = {"data":{"type":"appInfoLocalizations","id":info_loc["id"],"attributes":info_attrs}}
+                  client.request("PATCH", f"/appInfoLocalizations/{info_loc['id']}", data=json.dumps(body))
+              info_localization_id = info_loc["id"]
+          else:
+              body = {"data":{"type":"appInfoLocalizations","attributes":{"locale":"de-DE",**info_attrs},"relationships":{"appInfo":{"data":{"type":"appInfos","id":info["id"]}}}}}
+              info_loc = client.request("POST", "/appInfoLocalizations", data=json.dumps(body))["data"]
+              info_localization_id = info_loc["id"]
+
+          # Source licenses in the repository identify Tanzil Quran text and the
+          # Bubenheim/Elyas translation via QuranEnc as third-party content.
+          rights = set_content_rights(client, app_id, "USES_THIRD_PARTY_CONTENT")
+
+          def save_asset(kind, device_type, filename, info):
+              path = base / filename
+              raw = path.read_bytes()
+              digest = hashlib.sha256(raw).hexdigest()
+              existing = AppAsset.objects.filter(
+                  app=app, kind=kind, platform="ios", locale="de-DE", device_type=device_type
+              ).order_by("-created_at").first()
+              if existing:
+                  if existing.checksum != digest:
+                      raise RuntimeError(f"Existing Publisher asset {existing.pk} differs; refusing to overwrite it")
+                  return existing.pk
+              asset = AppAsset(
+                  app=app, kind=kind, platform="ios", locale="de-DE",
+                  device_type=device_type, sort_order=0,
+                  width=info["width"], height=info["height"],
+              )
+              asset.file.save(filename, ContentFile(raw), save=True)
+              asset.checksum = digest
+              asset.save(update_fields=["checksum"])
+              return asset.pk
+
+          def ensure_screenshot_set(display_type, filename):
+              sets = client.request(
+                  "GET",
+                  f"/appStoreVersionLocalizations/{localization_id}/appScreenshotSets?filter[screenshotDisplayType]={display_type}&limit=50",
+              ).get("data", [])
+              if sets:
+                  screenshot_set = sets[0]
+              else:
+                  body = {"data":{"type":"appScreenshotSets","attributes":{"screenshotDisplayType":display_type},"relationships":{"appStoreVersionLocalization":{"data":{"type":"appStoreVersionLocalizations","id":localization_id}}}}}
+                  screenshot_set = client.request("POST", "/appScreenshotSets", data=json.dumps(body))["data"]
+              existing_screens = client.request(
+                  "GET", f"/appScreenshotSets/{screenshot_set['id']}/appScreenshots?limit=50"
+              ).get("data", [])
+              if not existing_screens:
+                  uploaded = client.upload_screenshot(localization_id, screenshot_set["id"], base / filename)
+                  existing_screens = [uploaded]
+              return {
+                  "set_id": screenshot_set["id"],
+                  "screenshots": [{
+                      "id": item.get("id"),
+                      "state": item.get("attributes", {}).get("assetDeliveryState"),
+                      "file_name": item.get("attributes", {}).get("fileName"),
+                      "file_size": item.get("attributes", {}).get("fileSize"),
+                  } for item in existing_screens],
+              }
+
+          iphone_asset = save_asset("screenshot", "iPhone 6.7-inch", "nurscreen-iphone.png", metadata["iphone"])
+          ipad_asset = save_asset("screenshot", "iPad 12.9-inch", "nurscreen-ipad.png", metadata["ipad"])
+          iphone_set = ensure_screenshot_set(metadata["iphone"]["display_type"], "nurscreen-iphone.png")
+          ipad_set = ensure_screenshot_set(metadata["ipad"]["display_type"], "nurscreen-ipad.png")
+
+          privacy_check = client.request(
+              "GET", f"/appInfos/{info['id']}/appInfoLocalizations?filter[locale]=de-DE&limit=50"
+          ).get("data", [])
+          privacy_url = next((x.get("attributes", {}).get("privacyPolicyUrl") for x in privacy_check if x.get("id") == info_localization_id), None)
+          assert privacy_url == app.privacy_policy_url, "App Store privacy policy URL did not persist"
+
+          result = {
+              "app_id": app.pk, "release_id": release.pk,
+              "app_store_connect_app_id": app_id,
+              "version_id": version["id"],
+              "version": version.get("attributes", {}).get("versionString"),
+              "version_state": version.get("attributes", {}).get("appStoreState"),
+              "version_localization_id": localization_id,
+              "app_info_localization_id": info_localization_id,
+              "privacy_policy_url": privacy_url,
+              "content_rights_declaration": rights.get("content_rights"),
+              "publisher_asset_ids": {"iphone": iphone_asset, "ipad": ipad_asset},
+              "iphone_screenshot_set": iphone_set,
+              "ipad_screenshot_set": ipad_set,
+              "screenshot_sha256": {"iphone": metadata["iphone"]["sha256"], "ipad": metadata["ipad"]["sha256"]},
+              "existing_apple_submissions": list(Submission.objects.filter(release=release, platform="ios").values("id","state","external_id")),
+          }
+          print("NURSCREEN_APPLE_ASSETS " + json.dumps(result, sort_keys=True))
+          PY

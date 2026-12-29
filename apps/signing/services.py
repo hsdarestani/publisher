@@ -258,7 +258,7 @@ def ensure_ios_signing_bundle(app):
     widget_bundle = _ensure_apple_bundle_id(
         client,
         widget_identifier,
-        f"{app.name} Widget",
+        f"{app.slug} Widget",
     )
     widget_name = (
         f"A+ Publisher {app.slug} widget "

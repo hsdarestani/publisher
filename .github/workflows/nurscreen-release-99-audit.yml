@@ -323,12 +323,16 @@ jobs:
                   except Exception as exc:
                       app_info_rows.append({"read_error": str(exc)[:400]})
                   try:
-                      content_rights = client.request("GET", f"/apps/{app_id}?fields[apps]=contentRightsDeclaration").get("data", {}).get("attributes", {}).get("contentRightsDeclaration")
+                      app_attributes = client.request("GET", f"/apps/{app_id}?fields[apps]=contentRightsDeclaration,privacyPolicyUrl").get("data", {}).get("attributes", {})
+                      content_rights = app_attributes.get("contentRightsDeclaration")
+                      privacy_policy_url = app_attributes.get("privacyPolicyUrl")
                   except Exception as exc:
                       content_rights = {"read_error": str(exc)[:400]}
+                      privacy_policy_url = None
                   result["app_store_connect_live"] = {
                       "app_id": app_id,
                       "content_rights_declaration": content_rights,
+                      "privacy_policy_url": privacy_policy_url,
                       "app_infos": app_info_rows,
                       "version_localizations": version_localizations,
                       "versions": version_rows,

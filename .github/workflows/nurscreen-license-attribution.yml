@@ -53,13 +53,13 @@ jobs:
               "Vollständige Hinweise: https://quran.smarbiz.sbs/licenses."
           )
           original = loc.full_description or ""
-          if "Tanzil Quran Text" not in original:
-              updated = original.rstrip() + notice
+          updated = original.replace("\\\\n", "\\n")
+          if "Tanzil Quran Text" not in updated:
+              updated = updated.rstrip() + notice
+          if updated != original:
               assert len(updated) <= 4000, "Attribution would exceed the store description limit; manual copy edit required"
               loc.full_description = updated
               loc.save(update_fields=["full_description", "updated_at"])
-          else:
-              updated = original
 
           # Update localized listing text only. No AAB upload, track mutation,
           # release creation or image deletion/upload is performed.

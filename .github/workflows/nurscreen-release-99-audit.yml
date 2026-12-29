@@ -73,7 +73,8 @@ jobs:
                       quran = sorted(n for n in names if re.search(r"quran-part-\d{2}\.json$", n))
                       out["quran_part_count"] = len(quran)
                       out["quran_part_names"] = [Path(n).name for n in quran]
-                      out["quran_part_numbers"] = sorted(re.search(r"quran-part-(\d{2})\.json$", n).group(1) for n in quran)
+                      out["quran_part_occurrences"] = len(quran)
+                      out["quran_part_numbers"] = sorted({re.search(r"quran-part-(\d{2})\.json$", n).group(1) for n in quran})
                       out["quran_parts_complete_00_12"] = out["quran_part_numbers"] == [f"{i:02d}" for i in range(13)]
                       if build.platform == "ios":
                           def plist_for(suffix):
@@ -145,7 +146,9 @@ jobs:
           builds = [{
               "id": b.pk, "platform": b.platform, "status": b.status, "commit_sha": b.commit_sha,
               "artifact_checksum": b.artifact_checksum, "external_build_id": b.external_build_id,
-              "metadata_keys": sorted(b.metadata.keys()) if isinstance(b.metadata, dict) else [], "started_at": iso(b.started_at), "finished_at": iso(b.finished_at),
+              "metadata_keys": sorted(b.metadata.keys()) if isinstance(b.metadata, dict) else [],
+              "metadata_summary": {k: b.metadata.get(k) for k in ("commit", "sha256", "artifact_name", "artifact_size", "android_certificate_sha256", "agent", "xcode", "java", "flutter") if k in (b.metadata or {})},
+              "started_at": iso(b.started_at), "finished_at": iso(b.finished_at),
               "artifact": artifact_audit(b),
           } for b in release.builds.order_by("id")]
 
@@ -162,6 +165,11 @@ jobs:
                   "package_name": app.package_name, "bundle_id": app.bundle_id,
                   "google_app_id": app.google_app_id, "apple_app_id": app.apple_app_id,
                   "repository_url": app.repository_url, "latest_commit_sha": app.latest_commit_sha,
+                  "build_config_keys": sorted(app.build_config.keys()) if isinstance(app.build_config, dict) else [],
+                  "android_command": (app.build_config or {}).get("android_command", ""),
+                  "android_artifact": (app.build_config or {}).get("android_artifact", ""),
+                  "ios_command": (app.build_config or {}).get("ios_command", ""),
+                  "ios_artifact": (app.build_config or {}).get("ios_artifact", ""),
                   "privacy_policy_url": app.privacy_policy_url, "support_url": app.support_url,
                   "google_account": {"configured": bool(app.google_account and app.google_account.configured), "status": app.google_account.status if app.google_account else None},
                   "apple_account": {"configured": bool(app.apple_account and app.apple_account.configured), "status": app.apple_account.status if app.apple_account else None},
@@ -231,7 +239,7 @@ jobs:
                       "platform": x.get("attributes", {}).get("platform"),
                   } for x in versions]
                   submission_rows = []
-                  for state in ("READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW", "UNRESOLVED_ISSUES", "COMPLETE", "CANCELED"):
+                  for state in ("READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW", "UNRESOLVED_ISSUES", "CANCELING", "COMPLETING", "COMPLETE"):
                       try:
                           for sub in client.list_review_submissions(app_id, state):
                               items = client.list_review_submission_items(sub["id"])

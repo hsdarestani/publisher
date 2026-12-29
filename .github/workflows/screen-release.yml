@@ -1,0 +1,135 @@
+name: Deploy NūrScreen through Publisher infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full NūrScreen commit SHA to deploy
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publisher-production
+  cancel-in-progress: false
+
+jobs:
+  deploy-screen:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Publisher infrastructure
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout NūrScreen revision
+        uses: actions/checkout@v4
+        with:
+          repository: hsdarestani/screen
+          ref: ${{ inputs.revision }}
+          path: screen
+          persist-credentials: false
+
+      - name: Validate source and prepare protected SSH helper
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -f screen/deploy/docker-compose.yml
+          test -x screen/deploy/install.sh
+          test -f screen/apps/web/src/server.mjs
+          source ops/taskservice/publisher-ssh.sh
+          echo "Protected Publisher SSH helper is ready."
+
+      - name: Deploy isolated NūrScreen service and replace only placeholder route
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          port="${SSH_PORT:-22}"
+          rsync_ssh="ssh -i $tmp/key -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$tmp/known_hosts -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=10 -p $port"
+          rsync -az --delete --exclude .git -e "$rsync_ssh" screen/ root@"$HOST":/opt/screen/
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec bash -euc "$script"' <<'REMOTE'
+          set -euo pipefail
+          test -d /opt/screen
+          test -x /opt/screen/deploy/install.sh
+          docker network inspect aplus-publisher_default >/dev/null
+          cd /opt/screen
+          ./deploy/install.sh
+          test "$(docker inspect -f '{{.State.Running}}' nurscreen-web)" = true
+          test "$(docker inspect -f '{{range $k, $_ := .NetworkSettings.Networks}}{{println $k}}{{end}}' nurscreen-web | grep -Fx aplus-publisher_default)" = aplus-publisher_default
+          curl -fsS --max-time 10 http://127.0.0.1:18080/healthz | grep -q 'nurscreen-web'
+
+          cd /opt/aplus-publisher
+          caddy_id="$(docker compose ps -q caddy)"
+          test -n "$caddy_id"
+          test "$(docker inspect -f '{{.State.Running}}' "$caddy_id")" = true
+          cp Caddyfile /tmp/screen-caddy.before
+          python3 - Caddyfile <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          text = path.read_text()
+          old = (
+              "# Screen / Quran project: infrastructure only, no application or container.\n"
+              "quran.smarbiz.sbs {\n"
+              "  header X-Content-Type-Options nosniff\n"
+              "  header Cache-Control \"no-store\"\n"
+              "  @health path /healthz\n"
+              "  respond @health \"screen-infrastructure-ready\" 200\n"
+              "  respond \"Screen infrastructure reserved; application not deployed.\" 503\n"
+              "}\n"
+          )
+          new = (
+              "# Screen / Quran project: isolated NūrScreen container on the Publisher Docker network.\n"
+              "quran.smarbiz.sbs {\n"
+              "  encode zstd gzip\n"
+              "  reverse_proxy nurscreen-web:8080\n"
+              "  header X-Content-Type-Options nosniff\n"
+              "  header Cache-Control \"no-store\"\n"
+              "}\n"
+          )
+          if text.count('quran.smarbiz.sbs') != 1:
+              raise SystemExit('Refusing to edit Caddyfile with duplicate Screen host entries.')
+          if new not in text:
+              if old not in text:
+                  raise SystemExit('Expected Screen infrastructure placeholder route was not found.')
+              text = text.replace(old, new, 1)
+              path.write_text(text)
+          if text.count('quran.smarbiz.sbs') != 1 or 'screen-infrastructure-ready' in text:
+              raise SystemExit('Screen Caddy route replacement was not exact.')
+          print('Screen route is a single reverse proxy to nurscreen-web:8080.')
+          PY
+          docker exec "$caddy_id" caddy validate --config /etc/caddy/Caddyfile
+          docker exec "$caddy_id" caddy reload --config /etc/caddy/Caddyfile
+          sleep 2
+          test "$(curl -ksS --max-time 15 --resolve quran.smarbiz.sbs:443:127.0.0.1 https://quran.smarbiz.sbs/healthz | grep -c 'nurscreen-web')" -ge 1
+          test "$(curl -ksS --max-time 15 --resolve quran.smarbiz.sbs:443:127.0.0.1 https://quran.smarbiz.sbs/support | grep -c 'NūrScreen')" -ge 1
+          test "$(curl -ksS --max-time 15 --resolve quran.smarbiz.sbs:443:127.0.0.1 -o /dev/null -w '%{http_code}' https://quran.smarbiz.sbs/)" = 200
+          grep -Fq 'reverse_proxy nurscreen-web:8080' Caddyfile
+          printf 'NūrScreen deployed, Caddy reloaded without restarting Publisher, and local HTTPS routes verified.\n'
+          REMOTE
+
+      - name: Verify public NūrScreen routes
+        run: |
+          set -euo pipefail
+          health="$(curl -fsS --retry 5 --retry-all-errors --max-time 20 https://quran.smarbiz.sbs/healthz)"
+          printf '%s\n' "$health" | grep -q 'nurscreen-web'
+          curl -fsS --retry 5 --retry-all-errors --max-time 20 https://quran.smarbiz.sbs/support | grep -q 'NūrScreen'
+          test "$(curl -sS --retry 5 --retry-all-errors --max-time 20 -o /dev/null -w '%{http_code}' https://quran.smarbiz.sbs/)" = 200
+          echo 'Public NūrScreen health, support and root routes verified.'

@@ -116,7 +116,14 @@ jobs:
           print('Screen route is a single reverse proxy to nurscreen-web:8080.')
           PY
           docker exec "$caddy_id" caddy validate --config /etc/caddy/Caddyfile
-          docker exec "$caddy_id" caddy reload --config /etc/caddy/Caddyfile
+          # Recreate only Caddy so its read-only bind-mounted Caddyfile is loaded from disk.
+          # --no-deps prevents restarts of Publisher, TaskService or any other service.
+          docker compose up -d --no-deps caddy
+          caddy_id="$(docker compose ps -q caddy)"
+          test -n "$caddy_id"
+          test "$(docker inspect -f '{{.State.Running}}' "$caddy_id")" = true
+          docker exec "$caddy_id" caddy validate --config /etc/caddy/Caddyfile
+          docker exec "$caddy_id" grep -Fq 'reverse_proxy nurscreen-web:8080' /etc/caddy/Caddyfile
           sleep 2
           test "$(curl -ksS --max-time 15 --resolve quran.smarbiz.sbs:443:127.0.0.1 https://quran.smarbiz.sbs/healthz | grep -c 'nurscreen-web')" -ge 1
           test "$(curl -ksS --max-time 15 --resolve quran.smarbiz.sbs:443:127.0.0.1 https://quran.smarbiz.sbs/support | grep -c 'NūrScreen')" -ge 1

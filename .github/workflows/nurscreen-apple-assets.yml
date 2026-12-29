@@ -11,12 +11,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: nurscreen-appstore-assets-retry-1
+  group: nurscreen-appstore-assets-retry-2
   cancel-in-progress: true
 
 jobs:
   capture-and-upload:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     environment: production
     timeout-minutes: 45
     steps:
@@ -83,8 +83,11 @@ jobs:
                       if needle.lower() in d.get("name", "").lower():
                           return d
               raise SystemExit("Required App Store simulator device not installed: " + ", ".join(candidates))
-          iphone = choose(["iPhone 17 Pro Max", "iPhone 16 Pro Max", "iPhone 15 Pro Max"])
+          iphone = choose(["iPhone 15 Pro Max", "iPhone 16 Pro Max", "iPhone 17 Pro Max"])
           ipad_candidates = [
+              "iPad (A16)",
+              "iPad Air 11-inch",
+              "iPad Pro (11-inch)",
               "iPad Pro (12.9-inch) (6th generation)",
               "iPad Pro (12.9-inch) (5th generation)",
               "iPad Pro (13-inch) (M5)",
@@ -105,11 +108,13 @@ jobs:
               ipad_display = "APP_IPAD_PRO_3GEN_11"
           else:
               ipad_display = "APP_IPAD_11"
-          print("Selected iPhone:", iphone["name"], iphone["udid"])
+          iphone_display = "APP_IPHONE_69" if any(x in iphone["name"] for x in ["iPhone 16 Pro Max", "iPhone 17 Pro Max"]) else "APP_IPHONE_67"
+          print("Selected iPhone:", iphone["name"], iphone["udid"], iphone_display)
           print("Selected iPad:", ipad_name, ipad["udid"], ipad_display)
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write("IPHONE_UDID=" + iphone["udid"] + "\n")
               f.write("IPHONE_NAME=" + iphone["name"] + "\n")
+              f.write("IPHONE_DISPLAY_TYPE=" + iphone_display + "\n")
               f.write("IPAD_UDID=" + ipad["udid"] + "\n")
               f.write("IPAD_NAME=" + ipad_name + "\n")
               f.write("IPAD_DISPLAY_TYPE=" + ipad_display + "\n")
@@ -148,7 +153,7 @@ jobs:
           def capture(udid, label, destination):
               print("Starting " + label + " simulator capture.", flush=True)
               run(["xcrun", "simctl", "boot", udid], timeout=120, allow_failure=True)
-              run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=600)
+              run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=300)
               run(["xcrun", "simctl", "status_bar", udid, "override", "--time", "9:41",
                    "--dataNetwork", "wifi", "--wifiMode", "active", "--wifiBars", "3",
                    "--batteryState", "charged", "--batteryLevel", "100"], timeout=90)
@@ -176,7 +181,7 @@ jobs:
           assert (iphone["width"], iphone["height"]) in {(1290,2796),(1320,2868)}
           assert (ipad["width"], ipad["height"]) in {(2048,2732),(2064,2752),(1668,2388),(1640,2360)}
           meta = {
-              "iphone": {**iphone, "device":os.environ["IPHONE_NAME"], "display_type":"APP_IPHONE_67"},
+              "iphone": {**iphone, "device":os.environ["IPHONE_NAME"], "display_type":os.environ["IPHONE_DISPLAY_TYPE"]},
               "ipad": {**ipad, "device":os.environ["IPAD_NAME"], "display_type":os.environ["IPAD_DISPLAY_TYPE"]},
           }
           path = os.environ["RUNNER_TEMP"] + "/nurscreen-screenshot-metadata.json"

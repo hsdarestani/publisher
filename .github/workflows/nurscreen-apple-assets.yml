@@ -18,7 +18,7 @@ jobs:
   capture-and-upload:
     runs-on: macos-26-intel
     environment: production
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -150,7 +150,7 @@ jobs:
           def capture(udid, label, destination):
               print("Starting " + label + " simulator capture.", flush=True)
               run(["xcrun", "simctl", "boot", udid], timeout=120, allow_failure=True)
-              run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=300)
+              run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=600)
               run(["xcrun", "simctl", "status_bar", udid, "override", "--time", "9:41",
                    "--dataNetwork", "wifi", "--wifiMode", "active", "--wifiBars", "3",
                    "--batteryState", "charged", "--batteryLevel", "100"], timeout=90)

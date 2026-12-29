@@ -1,0 +1,130 @@
+name: NūrScreen release 99 recovery builds
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nurscreen-release-99-queue-recovery-builds.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  configure-and-queue:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure only the existing NūrScreen release 99 and queue missing platform builds
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
+          import json
+          from pathlib import Path
+          from django.utils import timezone
+          from apps.publisher.models import MobileApp, Release, Build, Job
+          from apps.publisher.tasks import enqueue_job
+
+          SOURCE_SHA = "bc8cb8823e5d2c990ffd3be5c10f1f68361004fa"
+          ANDROID_COMMAND = """git fetch --depth 1 origin bc8cb8823e5d2c990ffd3be5c10f1f68361004fa &&
+          git checkout bc8cb8823e5d2c990ffd3be5c10f1f68361004fa &&
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)" &&
+          test -n "$SDKMANAGER" &&
+          yes | "$SDKMANAGER" "platforms;android-36" >/dev/null &&
+          cd apps/android &&
+          ./gradlew bundleRelease &&
+          AAB="app/build/outputs/bundle/release/app-release.aab" &&
+          test "$(unzip -Z1 "$AAB" | grep -Ec '^base/assets/quran-part-[0-9]{2}\\.json$')" -eq 13 &&
+          jarsigner -verify "$AAB" &&
+          curl --fail --silent --show-error --location https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar --output /tmp/nurscreen-bundletool-all-1.18.3.jar &&
+          echo 'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  /tmp/nurscreen-bundletool-all-1.18.3.jar' | sha256sum --check &&
+          java -jar /tmp/nurscreen-bundletool-all-1.18.3.jar dump manifest --bundle="$AAB" --module=base > /tmp/nurscreen-release-99-manifest.xml &&
+          grep -q 'android:targetSdkVersion="36"' /tmp/nurscreen-release-99-manifest.xml &&
+          grep -q 'package="sbs.smarbiz.nurscreen"' /tmp/nurscreen-release-99-manifest.xml &&
+          grep -q 'android:versionCode="4"' /tmp/nurscreen-release-99-manifest.xml &&
+          grep -q 'android:versionName="1.0.3"' /tmp/nurscreen-release-99-manifest.xml &&
+          echo 'Verified signed NūrScreen AAB: package, version 1.0.3 (4), target SDK 36, and 13 Quran parts'"""
+          IOS_COMMAND = """git fetch --depth 1 origin bc8cb8823e5d2c990ffd3be5c10f1f68361004fa &&
+          git restore apps/ios/project.yml &&
+          git checkout bc8cb8823e5d2c990ffd3be5c10f1f68361004fa &&
+          python3 ../prepare_ios_signing.py &&
+          bash scripts/publisher-ios.sh &&
+          python3 -c 'import zipfile,plistlib; z=zipfile.ZipFile("apps/ios/build/export/NurScreen.ipa"); p=plistlib.loads(z.read("Payload/NurScreen.app/Info.plist")); w=plistlib.loads(z.read("Payload/NurScreen.app/PlugIns/NurScreenWidget.appex/Info.plist")); expected={"UIInterfaceOrientationPortrait","UIInterfaceOrientationPortraitUpsideDown","UIInterfaceOrientationLandscapeLeft","UIInterfaceOrientationLandscapeRight"}; assert set(p.get("UISupportedInterfaceOrientations",[]))==expected; assert set(p.get("UISupportedInterfaceOrientations~ipad",[]))==expected; assert p.get("CFBundleIdentifier")=="sbs.smarbiz.nurscreen" and p.get("CFBundleShortVersionString")=="1.0.3" and p.get("CFBundleVersion")=="4"; assert w.get("CFBundleIdentifier")=="sbs.smarbiz.nurscreen.widget" and w.get("CFBundleShortVersionString")=="1.0.3" and w.get("CFBundleVersion")=="4"; print("Verified signed NūrScreen IPA: app/widget IDs, version 1.0.3 (4), and all iPad orientations")'"""
+          app = MobileApp.objects.get(pk=7)
+          release = Release.objects.get(pk=99, app=app)
+          assert app.package_name == "sbs.smarbiz.nurscreen", "Unexpected Android package"
+          assert app.bundle_id == "sbs.smarbiz.nurscreen", "Unexpected iOS bundle ID"
+          assert release.version_name == "1.0.3" and int(release.build_number) == 4, "Unexpected release version/build"
+
+          config = dict(app.build_config or {})
+          config.update({
+              "android_command": ANDROID_COMMAND,
+              "android_artifact": "apps/android/app/build/outputs/bundle/release/*.aab",
+              "ios_command": IOS_COMMAND,
+              "ios_artifact": "apps/ios/build/export/*.ipa",
+          })
+          app.build_config = config
+          app.latest_commit_sha = SOURCE_SHA
+          app.save(update_fields=["build_config", "latest_commit_sha", "updated_at"])
+
+          release.source_branch = "main"
+          release.source_commit = SOURCE_SHA
+          release.status = "building"
+          release.save(update_fields=["source_branch", "source_commit", "status", "updated_at"])
+
+          def ensure_build(platform, job_type, runner_platform):
+              active_job = Job.objects.filter(
+                  release=release, type=job_type, status__in=["queued", "running"]
+              ).order_by("-created_at").first()
+              if active_job:
+                  return {"platform": platform, "status": "already_queued", "job_id": active_job.pk, "build_id": active_job.build_id}
+
+              existing = Build.objects.filter(
+                  release=release, platform=platform, commit_sha=SOURCE_SHA
+              ).order_by("-created_at").first()
+              if existing and existing.status == "succeeded" and existing.artifact:
+                  try:
+                      if Path(existing.artifact.path).is_file():
+                          return {"platform": platform, "status": "already_built", "build_id": existing.pk}
+                  except Exception:
+                      pass
+              if not existing or existing.status not in ["queued", "claimed", "running"]:
+                  existing = Build.objects.create(
+                      release=release, platform=platform, status="queued", commit_sha=SOURCE_SHA
+                  )
+              active_for_build = Job.objects.filter(
+                  build=existing, type=job_type, status__in=["queued", "running"]
+              ).order_by("-created_at").first()
+              if active_for_build:
+                  return {"platform": platform, "status": "already_queued", "job_id": active_for_build.pk, "build_id": existing.pk}
+              job = enqueue_job(
+                  job_type, app=app, release=release, build=existing,
+                  payload={"source_commit": SOURCE_SHA, "recovery_reason": "store validation rejection"},
+                  agent=True, platform=runner_platform,
+              )
+              return {"platform": platform, "status": job.status, "job_id": job.pk, "build_id": existing.pk}
+
+          result = {
+              "app_id": app.pk,
+              "release_id": release.pk,
+              "version": release.version_name,
+              "build_number": release.build_number,
+              "source_commit": SOURCE_SHA,
+              "android": ensure_build("android", "build_android", "linux"),
+              "ios": ensure_build("ios", "build_ios", "macos"),
+          }
+          print("NURSCREEN_RECOVERY_BUILDS " + json.dumps(result, sort_keys=True))
+          PY

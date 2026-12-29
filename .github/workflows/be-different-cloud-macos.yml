@@ -2,6 +2,9 @@ name: BE DIFFERENT Cloud Mac
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/be-different-cloud-macos.yml']
 
 permissions:
   contents: read
@@ -13,11 +16,47 @@ concurrency:
 
 jobs:
   be-different-macos:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Checkout Publisher agent
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # BE DIFFERENT uses its native signing command, not XcodeGen.
+      - name: Select the compatible manual signing adapter
+        uses: actions/checkout@v4
+        with:
+          ref: 461dfffd8c6123bdef93c59debc9cce574d4151c
+          path: compatible
+          persist-credentials: false
+          sparse-checkout: agents
+      - name: Keep the current upload client and verify the signed IPA before delivery
+        run: |
+          cp compatible/agents/custom_cloud_macos.py agents/custom_cloud_macos.py
+          python3 - <<'PY'
+          from pathlib import Path
+          file = Path("agents/custom_cloud_macos_altool.py")
+          source = file.read_text()
+          anchor = "        key_dir = Path.home()"
+          if source.count(anchor) != 1:
+              raise RuntimeError("Review updated upload client")
+          check = '''        import subprocess, tempfile, plistlib, hashlib
+                  with tempfile.TemporaryDirectory() as tmp:
+                      subprocess.run(["ditto", "-x", "-k", str(ipa), tmp], check=True)
+                      app, = (Path(tmp) / "Payload").glob("*.app")
+                      subprocess.run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)], check=True)
+                      info = plistlib.loads((app / "Info.plist").read_bytes())
+                      identity = [str(info[k]) for k in ("CFBundleIdentifier","CFBundleShortVersionString","CFBundleVersion")]
+                      if identity[0] != "com.smarbiz.bedifferent" or ((identity[2] == "33") != (identity[1] == "1.3.12")):
+                          raise RuntimeError("Unexpected BE DIFFERENT identity")
+                      print("Verified IPA", identity, hashlib.sha256(ipa.read_bytes()).hexdigest(), flush=True)
+          '''
+          updated = source.replace(anchor, check + anchor)
+          compile(updated, str(file), "exec")
+          file.write_text(updated)
+          PY
 
       - name: Set up Node
         uses: actions/setup-node@v4

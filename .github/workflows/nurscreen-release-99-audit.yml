@@ -16,6 +16,9 @@ jobs:
     environment: production
     timeout-minutes: 12
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Read Publisher release 99, jobs, artifacts and live store state
         env:
           HOST: ${{ secrets.HOST }}
@@ -31,7 +34,7 @@ jobs:
           # deploy, restart, write, or interactive shell operation is performed.
           source ops/taskservice/publisher-ssh.sh
           "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
-            'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
+            'cd /opt/aplus-publisher && timeout --signal=TERM --kill-after=10s 480s docker compose exec -T web python -' <<'PY'
           import os, json, hashlib, zipfile, plistlib, subprocess, re
           from pathlib import Path
           os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
@@ -67,10 +70,10 @@ jobs:
               try:
                   with zipfile.ZipFile(path) as z:
                       names = z.namelist()
-                      quran = sorted(n for n in names if re.search(r"quran-part-\\d{2}\\.json$", n))
+                      quran = sorted(n for n in names if re.search(r"quran-part-\d{2}\.json$", n))
                       out["quran_part_count"] = len(quran)
                       out["quran_part_names"] = [Path(n).name for n in quran]
-                      out["quran_part_numbers"] = sorted(re.search(r"quran-part-(\\d{2})\\.json$", n).group(1) for n in quran)
+                      out["quran_part_numbers"] = sorted(re.search(r"quran-part-(\d{2})\.json$", n).group(1) for n in quran)
                       out["quran_parts_complete_00_12"] = out["quran_part_numbers"] == [f"{i:02d}" for i in range(13)]
                       if build.platform == "ios":
                           def plist_for(suffix):
@@ -102,6 +105,26 @@ jobs:
                   out["archive_inspection_error"] = str(exc)[:1000]
               return out
 
+          def safe_job_result(value):
+              if not isinstance(value, dict):
+                  return {}
+              summary = {}
+              for key in ("version_code", "endpoint", "reused_existing_version_code",
+                          "already_submitted", "state", "external_id", "submission_id",
+                          "manual_review_required", "release_status", "track",
+                          "uses_non_exempt_encryption"):
+                  if key in value:
+                      summary[key] = value[key]
+              for key in ("bundle", "edit", "submission", "item"):
+                  nested = value.get(key)
+                  if isinstance(nested, dict):
+                      summary[key] = {
+                          k: nested[k] for k in ("id", "versionCode", "reused", "state",
+                                                "status", "expiryTime", "already_submitted")
+                          if k in nested
+                      }
+              return summary
+
           jobs = []
           for j in Job.objects.filter(release=release).order_by("id"):
               jobs.append({
@@ -109,7 +132,7 @@ jobs:
                   "build_id": j.build_id, "available_to_agents": j.available_to_agents,
                   "required_platform": j.required_platform,
                   "created_at": iso(j.created_at), "started_at": iso(j.started_at), "finished_at": iso(j.finished_at),
-                  "error": (j.error or "")[-2000:], "result_keys": sorted(j.result.keys()) if isinstance(j.result, dict) else [],
+                  "error": (j.error or "")[-2000:], "result_summary": safe_job_result(j.result),
               })
           for j in Job.objects.filter(pk__in=[1923, 1926]).exclude(release=release):
               jobs.append({
@@ -168,10 +191,25 @@ jobs:
                   edit = client._open_edit(app.package_name)
                   try:
                       qpkg = client._q(app.package_name)
-                      track = client._edit_request(edit, "GET", f"/applications/{qpkg}/edits/{edit.edit_id}/tracks/{client._q(release.android_track)}")
+                      track_rows = {}
+                      for track_name in sorted(set([release.android_track, "production"])):
+                          try:
+                              track_rows[track_name] = client._edit_request(
+                                  edit, "GET",
+                                  f"/applications/{qpkg}/edits/{edit.edit_id}/tracks/{client._q(track_name)}"
+                              )
+                          except Exception as exc:
+                              if "404" in str(exc):
+                                  track_rows[track_name] = {"not_found": True}
+                              else:
+                                  raise
                       bundles = client._edit_request(edit, "GET", f"/applications/{qpkg}/edits/{edit.edit_id}/bundles")
                       result["google_play_live"] = {
-                          "track": track,
+                          "configured_track": release.android_track,
+                          "tracks": track_rows,
+                          "bundles": [{
+                              k: x.get(k) for k in ("versionCode", "sha1", "sha256") if k in x
+                          } for x in bundles.get("bundles", [])],
                           "bundle_version_codes": sorted(str(x.get("versionCode")) for x in bundles.get("bundles", [])),
                       }
                   finally:

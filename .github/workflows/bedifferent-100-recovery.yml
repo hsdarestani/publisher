@@ -1,0 +1,98 @@
+name: BE DIFFERENT 1.3.12 release 100 guarded iOS recovery
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/bedifferent-100-recovery.yml']
+
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 9
+    steps:
+      - name: Verify stored artifacts and retry only failed iOS job 1924 once
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KEY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          SSH_HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$SSH_PRIVATE_KEY"
+          port="${SSH_PORT:-22}"
+          umask 077
+          key="$RUNNER_TEMP/bd33-status-key"
+          known="$RUNNER_TEMP/bd33-known-hosts"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' >"$key"
+          chmod 600 "$key"
+          ssh-keyscan -T 10 -p "$port" -H "$HOST" >"$known" 2>/dev/null
+          test -s "$known"
+          if [ -n "$SSH_HOST_FINGERPRINT" ]; then
+            ssh-keygen -lf "$known" | grep -F -- "$SSH_HOST_FINGERPRINT" >/dev/null
+          fi
+          if [ -n "$SSH_KEY_PASSPHRASE" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            askpass="$RUNNER_TEMP/ssh-askpass"
+            printf '%s\n' '#!/bin/sh' 'printf "%s" "$SSH_KEY_PASSPHRASE"' >"$askpass"
+            chmod 700 "$askpass"
+            DISPLAY=:0 SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$key" </dev/null
+          fi
+          ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -p "$port" root@"$HOST" 'cd /opt/aplus-publisher && docker compose exec -T web python manage.py shell' <<'PY'
+          import json,re
+          from apps.publisher.models import MobileApp
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.google_play import GooglePlayClient
+          bundle="com.smarbiz.bedifferent"
+          app=MobileApp.objects.get(slug="be-different",bundle_id=bundle,package_name=bundle)
+          def report(name,value):
+              print("BD33_"+name+"="+json.dumps(value,default=str,sort_keys=True),flush=True)
+          from django.db import transaction
+          from apps.publisher.tasks import enqueue_job
+          import hashlib,zipfile,plistlib
+          source="384070cd6d90cb961bd1c18eb59841b41fd744b5"
+          r=app.releases.get(pk=100,version_name="1.3.12",build_number=33,source_commit=source)
+          report("AUTO",r.auto_submit)
+          for j in r.jobs.all():
+              report("JOB",[j.pk,j.type,j.status,j.build_id,re.findall(r"(?i)cancelled|timeout|unavailable|runner|capacity|signing|certificate|ITMS-\d+|expired|stale|exit code \d+|failed|xcode|no agent",j.error or "")[:15],re.findall(r"actions/runs/\d+",j.logs or "")[-2:]])
+          for b in r.builds.filter(status="succeeded"):
+              with b.artifact.open("rb") as f:
+                  digest=hashlib.file_digest(f,"sha256").hexdigest()
+                  report("FILE",[b.platform,b.pk,b.artifact.size,digest,b.artifact_checksum])
+                  if b.artifact_checksum and digest!=b.artifact_checksum: raise ValueError("checksum")
+                  f.seek(0)
+                  with zipfile.ZipFile(f) as z:
+                      if z.testzip(): raise ValueError("CRC")
+                      if b.platform=="android":
+                          from cryptography.hazmat.primitives.serialization.pkcs7 import load_der_pkcs7_certificates
+                          from cryptography.hazmat.primitives.hashes import SHA256
+                          for n in z.namelist():
+                              if re.fullmatch(r"META-INF/[^/]+\.(RSA|DSA|EC)",n):
+                                  report("CERT",[c.fingerprint(SHA256()).hex() for c in load_der_pkcs7_certificates(z.read(n))])
+                          manifest=z.read("base/manifest/AndroidManifest.xml")
+                          report("MANIFEST_STRINGS",[v in manifest for v in [bundle.encode(),b"1.3.12",b"33"]])
+                      else:
+                          n=next(n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info.plist",n))
+                          info=plistlib.loads(z.read(n))
+                          report("IPA",[info[k] for k in ["CFBundleIdentifier","CFBundleShortVersionString","CFBundleVersion"]])
+          report("SUBMISSION_IDS",list(r.submissions.values("id","platform","external_id","state")))
+          apple=AppleStoreClient(app.apple_account)
+          recent=apple.list_builds(apple.find_app(bundle)["id"],limit=20)
+          with transaction.atomic():
+              r=app.releases.select_for_update().get(pk=r.pk,source_commit=source)
+              b=r.builds.select_for_update().get(platform="ios")
+              old=r.jobs.get(pk=1924,type="build_ios",build=b)
+              if (r.auto_submit and old.status=="failed" and b.status=="failed" and not b.artifact and not b.external_build_id
+                  and not app.releases.filter(build_number__gt=33).exists()
+                  and not r.jobs.filter(type__in=["build_ios","upload_apple","submit_apple"]).exclude(pk=1924).exists()
+                  and not r.submissions.filter(platform="ios").exists() and recent
+                  and all(int(x["attributes"]["version"])<33 for x in recent)):
+                  b.status="queued"
+                  b.commit_sha=source
+                  b.save(update_fields=["status","commit_sha","updated_at"])
+                  report("RETRY",enqueue_job("build_ios",app=app,release=r,build=b,agent=True,platform="macos",payload=old.payload).pk)
+              else: report("RETRY","no action")
+          PY

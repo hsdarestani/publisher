@@ -1,4 +1,4 @@
-name: BE DIFFERENT 1.3.12 release 100 guarded iOS recovery
+name: BE DIFFERENT 1.3.12 release 100 artifact and iOS diagnostics
 on:
   push:
     branches: [main]
@@ -13,7 +13,7 @@ jobs:
     environment: production
     timeout-minutes: 9
     steps:
-      - name: Verify stored artifacts and retry only failed iOS job 1924 once
+      - name: Inspect release 100 artifacts and filtered build errors
         env:
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
@@ -51,13 +51,17 @@ jobs:
           def report(name,value):
               print("BD33_"+name+"="+json.dumps(value,default=str,sort_keys=True),flush=True)
           from django.db import transaction
-          from apps.publisher.tasks import enqueue_job
+          import io
           import hashlib,zipfile,plistlib
           source="384070cd6d90cb961bd1c18eb59841b41fd744b5"
           r=app.releases.get(pk=100,version_name="1.3.12",build_number=33,source_commit=source)
           report("AUTO",r.auto_submit)
           for j in r.jobs.all():
               report("JOB",[j.pk,j.type,j.status,j.build_id,re.findall(r"(?i)cancelled|timeout|unavailable|runner|capacity|signing|certificate|ITMS-\d+|expired|stale|exit code \d+|failed|xcode|no agent",j.error or "")[:15],re.findall(r"actions/runs/\d+",j.logs or "")[-2:]])
+              if j.type=="build_ios":
+                  for line in (j.logs+"\n"+j.error).splitlines()[-600:]:
+                      if re.search(r"(?i)error:|failed with|unable to|could not|failure|no such file|not found|exception:|unsupported|requires xcode|exit code|^fatal",line) and not re.search(r"(?i)secret|token|password|authorization|PRIVATE KEY|https?://|bearer|@|base64",line):
+                          report("ISSUE",[j.pk,re.sub(r"[a-zA-Z0-9_+=-]{40,}","...",line[:320])])
           for b in r.builds.filter(status="succeeded"):
               with b.artifact.open("rb") as f:
                   digest=hashlib.file_digest(f,"sha256").hexdigest()
@@ -73,26 +77,28 @@ jobs:
                               if re.fullmatch(r"META-INF/[^/]+\.(RSA|DSA|EC)",n):
                                   report("CERT",[c.fingerprint(SHA256()).hex() for c in load_der_pkcs7_certificates(z.read(n))])
                           manifest=z.read("base/manifest/AndroidManifest.xml")
-                          report("MANIFEST_STRINGS",[v in manifest for v in [bundle.encode(),b"1.3.12",b"33"]])
+                          def num(f):
+                              x=shift=0
+                              while True:
+                                  c=f.read(1)[0]
+                                  x|=(c&127)<<shift
+                                  if c<128:return x
+                                  shift+=7
+                          def fields(buf):
+                              f=io.BytesIO(buf)
+                              while f.tell()<len(buf):
+                                  k=num(f)
+                                  if k%8==2: yield k>>3,f.read(num(f))
+                                  elif k%8==0: yield k>>3,num(f)
+                                  else: raise ValueError("wire")
+                          for k,v in fields(dict(fields(manifest))[1]):
+                              if k==4:
+                                  attr=dict(fields(v))
+                                  if attr.get(2) in (b"package",b"versionName",b"versionCode"):
+                                      report("ATTRIBUTE",[attr[2].decode(),attr.get(3,b"").decode()])
                       else:
                           n=next(n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info.plist",n))
                           info=plistlib.loads(z.read(n))
                           report("IPA",[info[k] for k in ["CFBundleIdentifier","CFBundleShortVersionString","CFBundleVersion"]])
           report("SUBMISSION_IDS",list(r.submissions.values("id","platform","external_id","state")))
-          apple=AppleStoreClient(app.apple_account)
-          recent=apple.list_builds(apple.find_app(bundle)["id"],limit=20)
-          with transaction.atomic():
-              r=app.releases.select_for_update().get(pk=r.pk,source_commit=source)
-              b=r.builds.select_for_update().get(platform="ios")
-              old=r.jobs.get(pk=1924,type="build_ios",build=b)
-              if (r.auto_submit and old.status=="failed" and b.status=="failed" and not b.artifact and not b.external_build_id
-                  and not app.releases.filter(build_number__gt=33).exists()
-                  and not r.jobs.filter(type__in=["build_ios","upload_apple","submit_apple"]).exclude(pk=1924).exists()
-                  and not r.submissions.filter(platform="ios").exists() and recent
-                  and all(int(x["attributes"]["version"])<33 for x in recent)):
-                  b.status="queued"
-                  b.commit_sha=source
-                  b.save(update_fields=["status","commit_sha","updated_at"])
-                  report("RETRY",enqueue_job("build_ios",app=app,release=r,build=b,agent=True,platform="macos",payload=old.payload).pk)
-              else: report("RETRY","no action")
           PY

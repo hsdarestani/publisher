@@ -53,7 +53,7 @@ jobs:
               "Vollständige Hinweise: https://quran.smarbiz.sbs/licenses."
           )
           original = loc.full_description or ""
-          updated = original.replace("\\\\n", "\\n")
+          updated = original.replace("\\n", "\n")
           if "Tanzil Quran Text" not in updated:
               updated = updated.rstrip() + notice
           if updated != original:

@@ -32,9 +32,11 @@ jobs:
           source ops/taskservice/publisher-ssh.sh
           "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
             'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
-          import json
+          import os, json
           from pathlib import Path
-          from django.utils import timezone
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          import django
+          django.setup()
           from apps.publisher.models import MobileApp, Release, Build, Job
           from apps.publisher.tasks import enqueue_job
 
@@ -47,7 +49,7 @@ jobs:
           cd apps/android &&
           ./gradlew bundleRelease &&
           AAB="app/build/outputs/bundle/release/app-release.aab" &&
-          test "$(unzip -Z1 "$AAB" | grep -Ec '^base/assets/quran-part-[0-9]{2}\\.json$')" -eq 13 &&
+          test "$(unzip -Z1 "$AAB" | grep -Ec '^base/assets/quran-part-[0-9]{2}[.]json$')" -eq 13 &&
           jarsigner -verify "$AAB" &&
           curl --fail --silent --show-error --location https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar --output /tmp/nurscreen-bundletool-all-1.18.3.jar &&
           echo 'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  /tmp/nurscreen-bundletool-all-1.18.3.jar' | sha256sum --check &&

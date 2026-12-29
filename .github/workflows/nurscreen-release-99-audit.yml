@@ -292,7 +292,19 @@ jobs:
           JAR="$RUNNER_TEMP/bundletool-all-1.18.3.jar"
           MANIFEST="$RUNNER_TEMP/nurscreen-release-99-manifest.xml"
           "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
-            "cd /opt/aplus-publisher && docker compose exec -T web python -c 'import os,sys; os.environ.setdefault(\\"DJANGO_SETTINGS_MODULE\\",\\"config.settings\\"); import django; django.setup(); from apps.publisher.models import Build; b=Build.objects.filter(release_id=99,platform=\\"android\\",status=\\"succeeded\\").order_by(\\"-created_at\\").first(); assert b and b.artifact; sys.stdout.buffer.write(open(b.artifact.path,\\"rb\\").read())'" > "$AAB"
+            'cd /opt/aplus-publisher && docker compose exec -T web python -' > "$AAB" <<'PY'
+          import os, sys
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          import django
+          django.setup()
+          from apps.publisher.models import Build
+          build = Build.objects.filter(
+              release_id=99, platform="android", status="succeeded"
+          ).order_by("-created_at").first()
+          assert build and build.artifact, "No successful Android artifact found for release 99"
+          with open(build.artifact.path, "rb") as stream:
+              sys.stdout.buffer.write(stream.read())
+          PY
           test -s "$AAB"
           curl --fail --silent --show-error --location \
             https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar \

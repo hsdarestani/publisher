@@ -247,21 +247,23 @@ jobs:
               loc.subtitle = "Koranverse am Sperrbildschirm"
               changed_fields.append("subtitle")
           if not loc.full_description.strip():
-              loc.full_description = """Ein Koranvers. Ein Moment der Besinnung.
-
-NūrScreen bringt einen Koranvers direkt auf deinen Sperrbildschirm. So kannst du einen Vers im Alltag schnell lesen, ohne zuerst die App zu öffnen.
-
-• Ein Vers für jeden Tag – mit arabischem Originaltext und deutscher Übersetzung der Bedeutungen.
-• Offline verfügbar: Der vollständige Koran mit 114 Suren und 6.236 Versen ist in der App enthalten.
-• iPhone: Widget für Sperrbildschirm und Home-Bildschirm.
-• Android: Sperrbildschirm-Hintergrund und Widget-Unterstützung.
-• Wallpaper-Bild speichern und auf iOS anschließend selbst als Hintergrund auswählen.
-
-Textquellen:
-Arabischer Text: Tanzil Project (Uthmani).
-Deutsche Übersetzung der Bedeutungen: Frank Bubenheim und Dr. Nadim Elias (QuranEnc).
-
-Hinweis: Die Aktualisierung von Widgets und Hintergründen richtet sich nach den Energiespar- und Aktualisierungsregeln des jeweiligen Betriebssystems. Unter iOS speichert NūrScreen das Hintergrundbild; die Auswahl als Systemhintergrund erfolgt anschließend manuell."""
+              loc.full_description = "\n".join([
+                  "Ein Koranvers. Ein Moment der Besinnung.",
+                  "",
+                  "NūrScreen bringt einen Koranvers direkt auf deinen Sperrbildschirm. So kannst du einen Vers im Alltag schnell lesen, ohne zuerst die App zu öffnen.",
+                  "",
+                  "• Ein Vers für jeden Tag – mit arabischem Originaltext und deutscher Übersetzung der Bedeutungen.",
+                  "• Offline verfügbar: Der vollständige Koran mit 114 Suren und 6.236 Versen ist in der App enthalten.",
+                  "• iPhone: Widget für Sperrbildschirm und Home-Bildschirm.",
+                  "• Android: Sperrbildschirm-Hintergrund und Widget-Unterstützung.",
+                  "• Wallpaper-Bild speichern und auf iOS anschließend selbst als Hintergrund auswählen.",
+                  "",
+                  "Textquellen:",
+                  "Arabischer Text: Tanzil Project (Uthmani).",
+                  "Deutsche Übersetzung der Bedeutungen: Frank Bubenheim und Dr. Nadim Elias (QuranEnc).",
+                  "",
+                  "Hinweis: Die Aktualisierung von Widgets und Hintergründen richtet sich nach den Energiespar- und Aktualisierungsregeln des jeweiligen Betriebssystems. Unter iOS speichert NūrScreen das Hintergrundbild; die Auswahl als Systemhintergrund erfolgt anschließend manuell."
+              ])
               changed_fields.append("full_description")
           if not loc.keywords.strip():
               loc.keywords = "Koran,Quran,Islam,Vers,Sperrbildschirm,Widget,Tagesvers,Gebet,Ayah"

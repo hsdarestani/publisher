@@ -1,0 +1,84 @@
+name: NūrScreen Quran attribution store listing update
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nurscreen-license-attribution.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  update-listing:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Add required Quran source attribution and update listing text only
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
+          import os, json, hashlib
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          import django
+          django.setup()
+          from apps.publisher.models import MobileApp, Release, Submission
+          from apps.integrations.google_play import GooglePlayClient
+
+          app = MobileApp.objects.get(pk=7)
+          release = Release.objects.get(pk=99, app=app)
+          assert release.version_name == "1.0.3" and int(release.build_number) == 4
+          loc = app.localizations.get(locale="de-DE")
+
+          notice = (
+              "\\n\\nQuellen & Lizenzen:\\n"
+              "Tanzil Quran Text. Copyright (C) 2007-2026 Tanzil Project. "
+              "Lizenz: Creative Commons Attribution 3.0. Quelle: https://tanzil.net.\\n"
+              "Deutsche Übersetzung der Bedeutungen: Bubenheim/Elyas, bereitgestellt durch "
+              "QuranEnc / King Fahd Glorious Quran Printing Complex. Quelle: https://quranenc.com.\\n"
+              "Vollständige Hinweise: https://quran.smarbiz.sbs/licenses."
+          )
+          original = loc.full_description or ""
+          if "Tanzil Quran Text" not in original:
+              updated = original.rstrip() + notice
+              assert len(updated) <= 4000, "Attribution would exceed the store description limit; manual copy edit required"
+              loc.full_description = updated
+              loc.save(update_fields=["full_description", "updated_at"])
+          else:
+              updated = original
+
+          # Update localized listing text only. No AAB upload, track mutation,
+          # release creation or image deletion/upload is performed.
+          client = GooglePlayClient(app.google_account)
+          result = client.apply_store_content(app, app.localizations.all(), assets=[])
+          submission = Submission.objects.filter(release=release, platform="android").first()
+          print("NURSCREEN_ATTRIBUTION_LISTING " + json.dumps({
+              "app_id": app.pk,
+              "release_id": release.pk,
+              "locale": loc.locale,
+              "description_length": len(updated),
+              "tanzil_notice_present": "Tanzil Quran Text" in updated,
+              "tanzil_link_present": "https://tanzil.net" in updated,
+              "quranenc_link_present": "https://quranenc.com" in updated,
+              "licenses_page_link_present": "https://quran.smarbiz.sbs/licenses" in updated,
+              "google_listing_edit_id": result.get("edit", {}).get("id"),
+              "google_listing_localizations": result.get("localizations"),
+              "google_listing_images_changed": result.get("images"),
+              "android_submission_state": submission.state if submission else None,
+              "android_submission_external_id": submission.external_id if submission else None,
+          }, sort_keys=True))
+          PY

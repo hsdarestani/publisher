@@ -1,0 +1,138 @@
+name: NūrScreen App Store review submission for release 99
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nurscreen-release-99-submit-apple.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the valid Apple build, screenshots, metadata and absence of duplicate review
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
+          import os, json, hashlib
+          from pathlib import Path
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          import django
+          django.setup()
+          from apps.publisher.models import MobileApp, Release, Build, Job, Submission, AppAsset
+          from apps.integrations.apple_store import AppleStoreClient
+
+          app = MobileApp.objects.get(pk=7)
+          release = Release.objects.get(pk=99, app=app)
+          assert app.bundle_id == "sbs.smarbiz.nurscreen"
+          assert release.version_name == "1.0.3" and int(release.build_number) == 4
+
+          build = Build.objects.get(pk=190, release=release, platform="ios")
+          assert build.status == "succeeded" and build.artifact, "Verified iOS Build 190 is not ready"
+          artifact = Path(build.artifact.path)
+          assert artifact.is_file()
+          digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+          assert digest == build.artifact_checksum == build.metadata.get("sha256"), "Stored IPA checksum mismatch"
+          assert build.external_build_id == "475efe6e-8bd5-464f-a533-c5a66464c41d", "Apple build receipt mismatch"
+
+          loc = app.localizations.get(locale="de-DE")
+          assert loc.subtitle.strip() and len(loc.subtitle) <= 30, "German App Store subtitle is missing/invalid"
+          assert loc.full_description.strip(), "German App Store description is missing"
+          assert loc.keywords.strip() and len(loc.keywords) <= 100, "German App Store keywords are missing/invalid"
+          assert app.privacy_policy_url == "https://quran.smarbiz.sbs/privacy-policy", "Canonical privacy policy URL is not set"
+
+          iphone = AppAsset.objects.filter(
+              app=app, kind="screenshot", platform="ios", locale="de-DE",
+              device_type="APP_IPHONE_67",
+          ).order_by("-created_at").first()
+          ipad = AppAsset.objects.filter(
+              app=app, kind="screenshot", platform="ios", locale="de-DE",
+              device_type__in=["APP_IPAD_PRO_13", "APP_IPAD_PRO_3GEN_129"],
+          ).order_by("-created_at").first()
+          assert iphone and iphone.file and iphone.width and iphone.height, "Authentic iPhone screenshot is missing"
+          assert ipad and ipad.file and ipad.width and ipad.height, "Authentic iPad screenshot is missing"
+
+          client = AppleStoreClient(app.apple_account)
+          store_app = client.find_app(app.bundle_id)
+          app_id = store_app["id"]
+          store_builds = client.list_builds(app_id, build_number=str(release.build_number))
+          matching = [
+              item for item in store_builds
+              if item.get("id") == build.external_build_id
+              and item.get("attributes", {}).get("processingState") == "VALID"
+          ]
+          assert matching, "Apple has not marked the exact uploaded build VALID"
+
+          app_infos = client.request("GET", f"/apps/{app_id}/appInfos?limit=50").get("data", [])
+          info = next((x for x in app_infos if x.get("attributes", {}).get("appStoreState") == "PREPARE_FOR_SUBMISSION"), None)
+          assert info, "No editable App Store appInfo record is available"
+          info_locs = client.request(
+              "GET", f"/appInfos/{info['id']}/appInfoLocalizations?filter[locale]=de-DE&limit=50"
+          ).get("data", [])
+          assert any(x.get("attributes", {}).get("privacyPolicyUrl") == app.privacy_policy_url for x in info_locs), "App Store privacy policy URL is missing"
+
+          version_rows = client.request("GET", f"/apps/{app_id}/appStoreVersions?filter[platform]=IOS&limit=50").get("data", [])
+          version = next((x for x in version_rows if x.get("attributes", {}).get("versionString") == release.version_name), None)
+          assert version, "App Store Connect version 1.0.3 is not prepared"
+          version_loc = client.request(
+              "GET", f"/appStoreVersions/{version['id']}/appStoreVersionLocalizations?filter[locale]=de-DE&limit=50"
+          ).get("data", [])
+          assert version_loc, "German App Store version localization is missing"
+          localization = version_loc[0]
+          attrs = localization.get("attributes", {})
+          assert attrs.get("description") and attrs.get("keywords"), "App Store description or keywords are missing"
+          screenshot_sets = client.request(
+              "GET", f"/appStoreVersionLocalizations/{localization['id']}/appScreenshotSets?limit=50"
+          ).get("data", [])
+          assert screenshot_sets, "App Store screenshot sets are missing"
+          for display in ["APP_IPHONE_67", "APP_IPAD_PRO_13", "APP_IPAD_PRO_3GEN_129"]:
+              sets = [x for x in screenshot_sets if x.get("attributes", {}).get("screenshotDisplayType") == display]
+              if sets:
+                  screens = client.request("GET", f"/appScreenshotSets/{sets[0]['id']}/appScreenshots?limit=50").get("data", [])
+                  assert screens, f"Screenshot set {display} has no uploaded screenshots"
+
+          existing = Submission.objects.filter(release=release, platform="ios").first()
+          if existing:
+              if existing.state in {"in_review", "approved", "released", "completed"}:
+                  print("NURSCREEN_APPLE_SUBMISSION " + json.dumps({"status":"already_submitted","submission_id":existing.pk,"state":existing.state,"external_id":existing.external_id}))
+                  raise SystemExit(0)
+              raise RuntimeError(f"Existing iOS submission {existing.pk} is in state {existing.state}; refusing a blind retry")
+          active = Job.objects.filter(
+              release=release, type="submit_apple", status__in=["queued", "running"]
+          ).order_by("-created_at").first()
+          if active:
+              print("NURSCREEN_APPLE_SUBMISSION " + json.dumps({"status":"already_queued","job_id":active.pk}))
+              raise SystemExit(0)
+
+          job = Job.objects.create(
+              app=app, release=release, build=build, type="submit_apple",
+              status="queued", progress=0, available_to_agents=False,
+              required_platform="",
+          )
+          print("NURSCREEN_APPLE_SUBMISSION " + json.dumps({
+              "status":job.status, "job_id":job.pk, "build_id":build.pk,
+              "app_id":app.pk, "release_id":release.pk,
+              "version":release.version_name, "build_number":release.build_number,
+              "apple_build_id":build.external_build_id, "artifact_sha256":digest,
+              "iphone_asset_id":iphone.pk, "ipad_asset_id":ipad.pk,
+              "app_store_connect_app_id":app_id,
+          }, sort_keys=True))
+          PY

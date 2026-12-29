@@ -37,7 +37,7 @@ jobs:
           curl --fail --silent --show-error --location \
             https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip \
             --output "$ZIP"
-          echo "85a9fc5b2a1b99d35f7a3a53ef4e05f59d91d7e6  $ZIP" | shasum -a 256 --check
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $ZIP" | shasum -a 256 --check
           mkdir -p "$RUNNER_TEMP/xcodegen"
           unzip -q "$ZIP" -d "$RUNNER_TEMP/xcodegen"
           XCODEGEN="$(find "$RUNNER_TEMP/xcodegen" -type f -name xcodegen | head -n 1)"

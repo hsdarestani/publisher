@@ -1,0 +1,33 @@
+name: Cancel stalled NūrScreen simulator capture
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cancel:
+    if: startsWith(github.event.head_commit.message, 'Cancel NūrScreen screenshot run')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const run_id = 52608212109;
+            try {
+              await github.rest.actions.cancelWorkflowRun({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                run_id
+              });
+              core.info(`Cancelled stalled NūrScreen screenshot run ${run_id}`);
+            } catch (error) {
+              if (error.status === 409 || error.status === 404) {
+                core.info(`Screenshot run ${run_id} already completed or unavailable: ${error.status}`);
+              } else {
+                throw error;
+              }
+            }

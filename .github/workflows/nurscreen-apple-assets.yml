@@ -93,9 +93,6 @@ jobs:
               "iPad Pro (13-inch) (M5)",
               "iPad Pro (13-inch) (M4)",
               "iPad Air 13-inch",
-              "iPad Pro (11-inch)",
-              "iPad Air 11-inch",
-              "iPad (A16)",
           ]
           print("Available iPad simulators:", [d["name"] for d in devices if "ipad" in d.get("name", "").lower()])
           ipad = choose(ipad_candidates)
@@ -104,7 +101,7 @@ jobs:
               ipad_display = "APP_IPAD_PRO_13"
           elif "12.9-inch" in ipad_name:
               ipad_display = "APP_IPAD_PRO_3GEN_129"
-          elif "11-inch" in ipad_name:
+          elif "iPad Pro (11-inch)" in ipad_name:
               ipad_display = "APP_IPAD_PRO_3GEN_11"
           else:
               ipad_display = "APP_IPAD_11"

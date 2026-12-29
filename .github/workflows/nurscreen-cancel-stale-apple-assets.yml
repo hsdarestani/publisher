@@ -18,7 +18,7 @@ jobs:
       - uses: actions/github-script@v7
         with:
           script: |
-            const ids = [52605050755, 52605644405];
+            const ids = [52605050755, 52605644405, 52608212109];
             for (const run_id of ids) {
               try {
                 await github.rest.actions.cancelWorkflowRun({

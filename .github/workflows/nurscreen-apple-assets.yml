@@ -118,7 +118,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          APP="$RUNNER_TEMP/nurscreen-simulator-build/Build/Products/Release-iphonesimulator/NurScreen.app"
+          export APP="$RUNNER_TEMP/nurscreen-simulator-build/Build/Products/Release-iphonesimulator/NurScreen.app"
           python3 - "$APP/Info.plist" <<'PY'
           import plistlib, sys
           p = plistlib.load(open(sys.argv[1], "rb"))

@@ -17,8 +17,10 @@ else
     npx cap sync android
     if [ -f scripts/configure_android_system_bars.py ]; then python3 scripts/configure_android_system_bars.py; fi
   fi
-  if [ -f android/gradlew ]; then cd android; fi
-  bash ./gradlew --no-daemon assembleDebug
+  if [ -f android/gradlew ]; then cd android
+  elif [ -f apps/android/gradlew ]; then cd apps/android
+  fi
+  if command -v gradle >/dev/null 2>&1 && [ ! -f ./gradlew ]; then gradle --no-daemon assembleDebug; else bash ./gradlew --no-daemon assembleDebug; fi
   APK="$(find . -path '*/outputs/apk/debug/*.apk' -print -quit)"
 fi
 test -s "$APK"

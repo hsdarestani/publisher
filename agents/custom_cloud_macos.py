@@ -232,6 +232,80 @@ class CustomBuildMacAgent(CloudMacAgent):
             for path in installed["temporary_files"]:
                 path.unlink(missing_ok=True)
 
+    def _prepare_xcodegen_signing(self, workspace):
+        """Create a short-lived source hook for explicit target signing.
+
+        Native XcodeGen projects commonly leave CODE_SIGN_STYLE=Automatic in
+        their source because a developer account is unavailable on hosted Macs.
+        The Publisher endpoint already supplies the Distribution identity and
+        one App Store profile per target. This helper makes those profiles the
+        target settings immediately before XcodeGen runs, so Xcode never falls
+        back to account-based development provisioning.
+        """
+
+        script = Path(workspace) / "prepare_ios_signing.py"
+        script.write_text(
+            '''from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+
+profiles = json.loads(os.environ.get("IOS_TARGET_PROFILES_JSON", "{}"))
+team_id = os.environ.get("IOS_TEAM_ID", "").strip()
+if not profiles:
+    raise SystemExit("No target provisioning profiles were supplied by Publisher.")
+
+explicit = os.environ.get("IOS_PROJECT_YML", "").strip()
+candidates = []
+if explicit:
+    candidates.append(Path(explicit))
+candidates.extend(sorted(Path.cwd().glob("**/project.yml")))
+project = next(
+    (candidate for candidate in candidates
+     if candidate.is_file() and all(f"  {target}:" in candidate.read_text() for target in profiles)),
+    None,
+)
+if project is None:
+    raise SystemExit("XcodeGen project.yml with all signing targets was not found.")
+
+text = project.read_text()
+for target, profile_name in profiles.items():
+    target_re = re.compile(
+        rf"(?ms)^  {re.escape(target)}:\\n.*?(?=^  [A-Za-z0-9_][^:]*:\\n|\\Z)"
+    )
+    match = target_re.search(text)
+    if not match:
+        raise SystemExit(f"XcodeGen target {target!r} was not found in {project}.")
+    block = match.group(0)
+    settings = re.search(r"(?m)^    settings:\\n", block)
+    additions = [
+        "      CODE_SIGN_STYLE: Manual",
+        '      CODE_SIGN_IDENTITY: "Apple Distribution"',
+        f"      PROVISIONING_PROFILE_SPECIFIER: {json.dumps(profile_name)}",
+    ]
+    if team_id and not re.search(r"(?m)^      DEVELOPMENT_TEAM:", block):
+        additions.insert(0, f"      DEVELOPMENT_TEAM: {json.dumps(team_id)}")
+    if settings:
+        start = settings.end()
+        block = block[:start] + "\\n".join(additions) + "\\n" + block[start:]
+    else:
+        block = block.replace(
+            f"  {target}:\\n",
+            f"  {target}:\\n    settings:\\n" + "\\n".join(additions) + "\\n",
+            1,
+        )
+    text = text[:match.start()] + block + text[match.end():]
+
+project.write_text(text)
+print(f"Prepared explicit App Store signing for {len(profiles)} XcodeGen targets in {project}")
+''',
+            encoding="utf-8",
+        )
+        script.chmod(0o700)
+        return script
+
     def build(self, job_id, job_type, payload, workspace):
         config = payload.get("build_config") or {}
         if job_type != "build_ios" or not config.get("ios_command"):
@@ -274,7 +348,18 @@ class CustomBuildMacAgent(CloudMacAgent):
                     "IOS_SIGNING_KEYCHAIN": str(installed["keychain_path"]),
                 }
             )
+            custom_env["IOS_PROJECT_YML"] = "apps/ios/project.yml"
             config["env"] = custom_env
+            prepare_script = self._prepare_xcodegen_signing(workspace)
+            config["ios_command"] = (
+                f"python3 {shlex.quote(str(prepare_script))} && "
+                + str(config["ios_command"])
+            )
+            self.log(
+                job_id,
+                f"Publisher signing material installed for {len(installed.get('target_profiles', {}))} iOS targets; using explicit App Store profiles.",
+                18,
+            )
             payload["build_config"] = config
             return super().build(job_id, job_type, payload, workspace)
         finally:

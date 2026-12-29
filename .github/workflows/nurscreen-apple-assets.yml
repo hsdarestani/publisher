@@ -1,7 +1,13 @@
 name: NūrScreen App Store assets and metadata
 
 "on":
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      reuse_staged:
+        description: "Reuse the verified screenshots already staged by the last capture run"
+        required: false
+        default: false
+        type: boolean
   push:
     branches: [main]
     paths:
@@ -24,12 +30,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/checkout@v4
+        if: inputs.reuse_staged != true
         with:
           repository: hsdarestani/screen
           ref: f8d2a2bd7fd68564f4123b5ad956b72d1e58a8b1
           path: screen
           persist-credentials: false
       - name: Install pinned XcodeGen release binary
+        if: inputs.reuse_staged != true
         shell: bash
         run: |
           set -euo pipefail
@@ -47,6 +55,7 @@ jobs:
           echo "XCODEGEN=$XCODEGEN" >> "$GITHUB_ENV"
           "$XCODEGEN" --version
       - name: Generate the exact iOS project
+        if: inputs.reuse_staged != true
         shell: bash
         run: |
           set -euo pipefail
@@ -55,6 +64,7 @@ jobs:
           test -f NurScreen/Info.plist
           plutil -lint NurScreen/Info.plist
       - name: Build authentic simulator app from release source
+        if: inputs.reuse_staged != true
         shell: bash
         run: |
           set -euo pipefail
@@ -68,6 +78,7 @@ jobs:
             build
           test -d "$RUNNER_TEMP/nurscreen-simulator-build/Build/Products/Release-iphonesimulator/NurScreen.app"
       - name: Select App Store sized iPhone and iPad simulators
+        if: inputs.reuse_staged != true
         shell: bash
         run: |
           set -euo pipefail
@@ -117,6 +128,7 @@ jobs:
               f.write("IPAD_DISPLAY_TYPE=" + ipad_display + "\n")
           PY
       - name: Capture unmodified NūrScreen app screenshots
+        if: inputs.reuse_staged != true
         shell: bash
         run: |
           set -euo pipefail
@@ -182,6 +194,7 @@ jobs:
           print("NURSCREEN_SIMULATOR_SCREENSHOTS " + json.dumps(meta, sort_keys=True))
           PY
       - name: Transfer genuine screenshots to Publisher without exposing credentials
+        if: inputs.reuse_staged != true
         env:
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
@@ -350,8 +363,13 @@ jobs:
 
           iphone_asset = save_asset("screenshot", metadata["iphone"]["display_type"], "nurscreen-iphone.png", metadata["iphone"])
           ipad_asset = save_asset("screenshot", metadata["ipad"]["display_type"], "nurscreen-ipad.png", metadata["ipad"])
-          iphone_set = ensure_screenshot_set(metadata["iphone"]["display_type"], "nurscreen-iphone.png")
-          ipad_set = ensure_screenshot_set(metadata["ipad"]["display_type"], "nurscreen-ipad.png")
+          # Apple currently exposes the 6.9-inch iPhone slot as APP_IPHONE_67.
+          # Keep the verified device metadata while using Apple's accepted API value.
+          def apple_display_type(value):
+              return {"APP_IPHONE_69": "APP_IPHONE_67"}.get(value, value)
+
+          iphone_set = ensure_screenshot_set(apple_display_type(metadata["iphone"]["display_type"]), "nurscreen-iphone.png")
+          ipad_set = ensure_screenshot_set(apple_display_type(metadata["ipad"]["display_type"]), "nurscreen-ipad.png")
 
           privacy_check = client.request(
               "GET", f"/appInfos/{info['id']}/appInfoLocalizations?filter[locale]=de-DE&limit=50"

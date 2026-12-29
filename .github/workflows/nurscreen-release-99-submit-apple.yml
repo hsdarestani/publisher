@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   submit:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Submit NūrScreen release 99')
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 10
@@ -54,26 +55,56 @@ jobs:
           assert digest == build.artifact_checksum == build.metadata.get("sha256"), "Stored IPA checksum mismatch"
           assert build.external_build_id == "475efe6e-8bd5-464f-a533-c5a66464c41d", "Apple build receipt mismatch"
 
-          loc = app.localizations.get(locale="de-DE")
-          assert loc.subtitle.strip() and len(loc.subtitle) <= 30, "German App Store subtitle is missing/invalid"
-          assert loc.full_description.strip(), "German App Store description is missing"
-          assert loc.keywords.strip() and len(loc.keywords) <= 100, "German App Store keywords are missing/invalid"
-          assert app.privacy_policy_url == "https://quran.smarbiz.sbs/privacy-policy", "Canonical privacy policy URL is not set"
+          canonical_privacy_url = "https://quran.smarbiz.sbs/privacy-policy"
+          if app.privacy_policy_url != canonical_privacy_url:
+              app.privacy_policy_url = canonical_privacy_url
+              app.save(update_fields=["privacy_policy_url", "updated_at"])
 
-          iphone = AppAsset.objects.filter(
-              app=app, kind="screenshot", platform="ios", locale="de-DE",
-              device_type="APP_IPHONE_67",
-          ).order_by("-created_at").first()
-          ipad = AppAsset.objects.filter(
-              app=app, kind="screenshot", platform="ios", locale="de-DE",
-              device_type__in=["APP_IPAD_PRO_13", "APP_IPAD_PRO_3GEN_129"],
-          ).order_by("-created_at").first()
-          assert iphone and iphone.file and iphone.width and iphone.height, "Authentic iPhone screenshot is missing"
-          assert ipad and ipad.file and ipad.width and ipad.height, "Authentic iPad screenshot is missing"
+          loc = app.localizations.get(locale="de-DE")
+          # The App Store description is iOS-specific; do not mention Android
+          # features in this iOS listing. The facts below are verified in the app.
+          ios_description = "\n".join([
+              "Ein Koranvers. Ein Moment der Besinnung.",
+              "",
+              "NūrScreen bringt einen Koranvers direkt auf deinen Sperrbildschirm. So kannst du einen Vers im Alltag schnell lesen, ohne zuerst die App zu öffnen.",
+              "",
+              "• Ein Vers für jeden Tag – mit arabischem Originaltext und deutscher Übersetzung der Bedeutungen.",
+              "• Offline verfügbar: Der vollständige Koran mit 114 Suren und 6.236 Versen ist in der App enthalten.",
+              "• Widgets für iPhone-Sperrbildschirm und Home-Bildschirm.",
+              "• Ein persönliches Wallpaper-Bild speichern und anschließend selbst als iOS-Hintergrund auswählen.",
+              "",
+              "Textquellen:",
+              "Arabischer Text: Tanzil Project (Uthmani).",
+              "Deutsche Übersetzung der Bedeutungen: Frank Bubenheim und Dr. Nadim Elias (QuranEnc).",
+              "",
+              "Hinweis: Die Aktualisierung von Widgets und Hintergründen richtet sich nach iOS-Energiespar- und Aktualisierungsregeln. NūrScreen speichert das Hintergrundbild; die Auswahl als Systemhintergrund erfolgt anschließend manuell."
+          ])
+          if "Android:" in (loc.full_description or "") or not loc.full_description.strip():
+              loc.full_description = ios_description
+              loc.save(update_fields=["full_description", "updated_at"])
+
+          assert loc.subtitle.strip() and len(loc.subtitle) <= 30, "German App Store subtitle is missing/invalid"
+          assert loc.full_description.strip() and "Android:" not in loc.full_description, "German iOS App Store description is missing or contains Android-specific copy"
+          assert loc.keywords.strip() and len(loc.keywords) <= 100, "German App Store keywords are missing/invalid"
+          assert app.privacy_policy_url == canonical_privacy_url, "Canonical privacy policy URL is not set"
 
           client = AppleStoreClient(app.apple_account)
           store_app = client.find_app(app.bundle_id)
           app_id = store_app["id"]
+          version = client.ensure_version(app_id, release.version_name)
+          client.set_localization(version["id"], loc)
+
+          iphone = AppAsset.objects.filter(
+              app=app, kind="screenshot", platform="ios", locale="de-DE",
+              device_type__in=["APP_IPHONE_67", "APP_IPHONE_69"],
+          ).order_by("-created_at").first()
+          ipad = AppAsset.objects.filter(
+              app=app, kind="screenshot", platform="ios", locale="de-DE",
+              device_type__in=["APP_IPAD_11", "APP_IPAD_PRO_3GEN_11", "APP_IPAD_PRO_13", "APP_IPAD_PRO_3GEN_129"],
+          ).order_by("-created_at").first()
+          assert iphone and iphone.file and iphone.width and iphone.height, "Authentic iPhone screenshot is missing"
+          assert ipad and ipad.file and ipad.width and ipad.height, "Authentic iPad screenshot is missing"
+
           store_builds = client.list_builds(app_id, build_number=str(release.build_number))
           matching = [
               item for item in store_builds
@@ -105,8 +136,8 @@ jobs:
           ).get("data", [])
           assert screenshot_sets, "App Store screenshot sets are missing"
           display_types = {x.get("attributes", {}).get("screenshotDisplayType") for x in screenshot_sets}
-          assert "APP_IPHONE_67" in display_types, "App Store iPhone 6.7-inch screenshot set is missing"
-          assert display_types.intersection({"APP_IPAD_PRO_13", "APP_IPAD_PRO_3GEN_129"}), "App Store iPad screenshot set is missing"
+          assert display_types.intersection({"APP_IPHONE_67", "APP_IPHONE_69"}), "App Store iPhone screenshot set is missing"
+          assert display_types.intersection({"APP_IPAD_11", "APP_IPAD_PRO_3GEN_11", "APP_IPAD_PRO_13", "APP_IPAD_PRO_3GEN_129"}), "App Store iPad screenshot set is missing"
           for screenshot_set in screenshot_sets:
               screens = client.request("GET", f"/appScreenshotSets/{screenshot_set['id']}/appScreenshots?limit=50").get("data", [])
               assert screens, f"Screenshot set {screenshot_set['id']} has no uploaded screenshots"

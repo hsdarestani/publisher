@@ -1,0 +1,116 @@
+name: NūrScreen App Store binary upload for release 99
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nurscreen-release-99-upload-apple.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify IPA and queue one App Store upload
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
+          import os, json, hashlib, zipfile, plistlib
+          from pathlib import Path
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          import django
+          django.setup()
+          from apps.publisher.models import MobileApp, Release, Build, Job, Submission
+          from apps.publisher.tasks import enqueue_job
+          from apps.integrations.apple_store import AppleStoreClient
+
+          app = MobileApp.objects.get(pk=7)
+          release = Release.objects.get(pk=99, app=app)
+          assert app.bundle_id == "sbs.smarbiz.nurscreen"
+          assert release.version_name == "1.0.3" and int(release.build_number) == 4
+
+          build = Build.objects.get(pk=190, release=release, platform="ios")
+          assert build.status == "succeeded" and build.artifact, "Verified iOS Build 190 is not ready"
+          artifact = Path(build.artifact.path)
+          assert artifact.is_file()
+          digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+          assert digest == build.artifact_checksum == build.metadata.get("sha256"), "Stored IPA checksum mismatch"
+          with zipfile.ZipFile(artifact) as ipa:
+              names = ipa.namelist()
+              app_plist = plistlib.loads(ipa.read("Payload/NurScreen.app/Info.plist"))
+              widget_plist = plistlib.loads(ipa.read("Payload/NurScreen.app/PlugIns/NurScreenWidget.appex/Info.plist"))
+              assert app_plist.get("CFBundleIdentifier") == app.bundle_id
+              assert app_plist.get("CFBundleShortVersionString") == "1.0.3"
+              assert app_plist.get("CFBundleVersion") == "4"
+              assert widget_plist.get("CFBundleIdentifier") == "sbs.smarbiz.nurscreen.widget"
+              assert widget_plist.get("CFBundleShortVersionString") == "1.0.3"
+              assert widget_plist.get("CFBundleVersion") == "4"
+              assert "Payload/NurScreen.app/embedded.mobileprovision" in names
+              assert "Payload/NurScreen.app/PlugIns/NurScreenWidget.appex/embedded.mobileprovision" in names
+              assert "Payload/NurScreen.app/_CodeSignature/CodeResources" in names
+              assert "Payload/NurScreen.app/PlugIns/NurScreenWidget.appex/_CodeSignature/CodeResources" in names
+              app_parts = sorted(Path(n).name for n in names if n.startswith("Payload/NurScreen.app/") and "/quran-part-" in n and n.endswith(".json"))
+              widget_parts = sorted(Path(n).name for n in names if n.startswith("Payload/NurScreen.app/PlugIns/NurScreenWidget.appex/") and "/quran-part-" in n and n.endswith(".json"))
+              expected = [f"quran-part-{i:02d}.json" for i in range(13)]
+              assert app_parts == expected, "App bundle Quran corpus incomplete"
+              assert widget_parts == expected, "Widget bundle Quran corpus incomplete"
+              expected_orientations = {
+                  "UIInterfaceOrientationPortrait",
+                  "UIInterfaceOrientationPortraitUpsideDown",
+                  "UIInterfaceOrientationLandscapeLeft",
+                  "UIInterfaceOrientationLandscapeRight",
+              }
+              assert set(app_plist.get("UISupportedInterfaceOrientations", [])) == expected_orientations
+              assert set(app_plist.get("UISupportedInterfaceOrientations~ipad", [])) == expected_orientations
+
+          client = AppleStoreClient(app.apple_account)
+          store_app = client.find_app(app.bundle_id)
+          app_id = store_app["id"]
+          existing_builds = client.list_builds(app_id, build_number="4")
+          valid_existing = [x for x in existing_builds if x.get("attributes", {}).get("processingState") not in {"FAILED","INVALID"}]
+          if valid_existing:
+              raise RuntimeError("An App Store Connect build with build number 4 already exists; refusing duplicate binary upload")
+          existing_submission = Submission.objects.filter(release=release, platform="ios").first()
+          if existing_submission:
+              if existing_submission.state in {"in_review","approved","live","completed"}:
+                  print("NURSCREEN_APPLE_UPLOAD " + json.dumps({"status":"already_submitted","submission_id":existing_submission.pk,"state":existing_submission.state,"external_id":existing_submission.external_id}))
+                  raise SystemExit(0)
+              raise RuntimeError(f"Existing iOS submission {existing_submission.pk} is in state {existing_submission.state}; refusing blind retry")
+          active = Job.objects.filter(
+              release=release, type__in=["upload_apple","submit_apple"],
+              status__in=["queued","running"],
+          ).order_by("-created_at").first()
+          if active:
+              print("NURSCREEN_APPLE_UPLOAD " + json.dumps({"status":"already_queued","job_id":active.pk,"job_type":active.type}))
+              raise SystemExit(0)
+
+          job = enqueue_job(
+              "upload_apple", app=app, release=release, build=build,
+              payload={"recovery_reason":"upload verified signed iOS build 190; no existing App Store build or review submission"},
+              agent=True, platform="macos",
+          )
+          print("NURSCREEN_APPLE_UPLOAD " + json.dumps({
+              "status":job.status, "job_id":job.pk, "build_id":build.pk,
+              "app_id":app.pk, "release_id":release.pk,
+              "version":release.version_name, "build_number":release.build_number,
+              "app_store_connect_app_id":app_id, "artifact_sha256":digest,
+              "app_quran_parts":len(app_parts), "widget_quran_parts":len(widget_parts),
+          }, sort_keys=True))
+          PY

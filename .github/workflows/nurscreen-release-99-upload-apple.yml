@@ -114,3 +114,5 @@ jobs:
               "app_quran_parts":len(app_parts), "widget_quran_parts":len(widget_parts),
           }, sort_keys=True))
           PY
+
+# Queue the checksum-verified Build 190 after successful IPA export.

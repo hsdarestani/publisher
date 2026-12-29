@@ -35,3 +35,10 @@ jobs:
                 }
               }
             }
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'nurscreen-apple-assets.yml',
+              ref: 'main'
+            });
+            core.info('Dispatched the bounded NūrScreen screenshot workflow after clearing the stalled run.');

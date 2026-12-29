@@ -1,0 +1,90 @@
+name: NūrScreen release 99 privacy URL
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/screen-privacy-99.yml']
+permissions:
+  contents: read
+
+concurrency:
+  group: publisher-production
+  cancel-in-progress: false
+
+jobs:
+  deploy-screen:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Publisher infrastructure
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout NūrScreen revision
+        uses: actions/checkout@v4
+        with:
+          repository: hsdarestani/screen
+          ref: 88d709d3c9782f893ef30396c9e4fd3eaca4084e
+          path: screen
+          persist-credentials: false
+
+      - name: Validate source and prepare protected SSH helper
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -f screen/deploy/docker-compose.yml
+          test -x screen/deploy/install.sh
+          test -f screen/apps/web/src/server.mjs
+          source ops/taskservice/publisher-ssh.sh
+          echo "Protected Publisher SSH helper is ready."
+
+      - name: Update only the NūrScreen route handler
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          port="${SSH_PORT:-22}"
+          rsync_ssh="ssh -i $tmp/key -o IdentitiesOnly=yes -o BatchMode=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$tmp/known_hosts -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=10 -p $port"
+
+          rsync -az -e "$rsync_ssh" screen/apps/web/src/server.mjs root@"$HOST":/opt/screen/.privacy-99.mjs
+          "${SSH[@]}" root@"$HOST" 'script=$(cat); exec bash -euc "$script"' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/screen
+          echo '4c7397ad7f7379d9b83d929d9b48833134b52c436308799fdcc1b529c2c3c15c  .privacy-99.mjs' | sha256sum -c -
+          echo 'edad60c702b0b05512c5307e18d8e547dc99f29e2e7c50c783fc799b907087f9  apps/web/src/server.mjs' | sha256sum -c -
+          previous=$(mktemp)
+          cp -p apps/web/src/server.mjs "$previous"
+          rollback() {
+            trap - ERR
+            cp -p "$previous" apps/web/src/server.mjs
+            ./deploy/install.sh
+            exit 1
+          }
+          trap rollback ERR
+          mv .privacy-99.mjs apps/web/src/server.mjs
+          ./deploy/install.sh
+          curl -fsS http://127.0.0.1:18080/privacy-policy | grep -q Datenschutz
+          curl -fsS http://127.0.0.1:18080/healthz | grep -q '6236'
+          trap - ERR
+          rm "$previous"
+          REMOTE
+      - name: Verify the exact public listing URL and canonical policy
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 4 https://quran.smarbiz.sbs/privacy > /tmp/canonical.html
+          curl -fsS --retry 4 https://quran.smarbiz.sbs/privacy-policy > /tmp/listing.html
+          grep -q Datenschutz /tmp/listing.html
+          cmp /tmp/canonical.html /tmp/listing.html
+          curl -fsS https://quran.smarbiz.sbs/healthz | grep -q 6236

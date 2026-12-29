@@ -84,19 +84,35 @@ jobs:
                           return d
               raise SystemExit("Required App Store simulator device not installed: " + ", ".join(candidates))
           iphone = choose(["iPhone 17 Pro Max", "iPhone 16 Pro Max", "iPhone 15 Pro Max"])
-          ipad = choose([
+          ipad_candidates = [
               "iPad Pro (12.9-inch) (6th generation)",
               "iPad Pro (12.9-inch) (5th generation)",
               "iPad Pro (13-inch) (M5)",
               "iPad Pro (13-inch) (M4)",
-          ])
+              "iPad Air 13-inch",
+              "iPad Pro (11-inch)",
+              "iPad Air 11-inch",
+              "iPad (A16)",
+          ]
+          print("Available iPad simulators:", [d["name"] for d in devices if "ipad" in d.get("name", "").lower()])
+          ipad = choose(ipad_candidates)
+          ipad_name = ipad["name"]
+          if "13-inch" in ipad_name:
+              ipad_display = "APP_IPAD_PRO_13"
+          elif "12.9-inch" in ipad_name:
+              ipad_display = "APP_IPAD_PRO_3GEN_129"
+          elif "11-inch" in ipad_name:
+              ipad_display = "APP_IPAD_PRO_3GEN_11"
+          else:
+              ipad_display = "APP_IPAD_11"
           print("Selected iPhone:", iphone["name"], iphone["udid"])
-          print("Selected iPad:", ipad["name"], ipad["udid"])
+          print("Selected iPad:", ipad_name, ipad["udid"], ipad_display)
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write("IPHONE_UDID=" + iphone["udid"] + "\n")
               f.write("IPHONE_NAME=" + iphone["name"] + "\n")
               f.write("IPAD_UDID=" + ipad["udid"] + "\n")
-              f.write("IPAD_NAME=" + ipad["name"] + "\n")
+              f.write("IPAD_NAME=" + ipad_name + "\n")
+              f.write("IPAD_DISPLAY_TYPE=" + ipad_display + "\n")
           PY
       - name: Capture unmodified NūrScreen app screenshots
         shell: bash
@@ -143,10 +159,10 @@ jobs:
           iphone = image(os.environ["RUNNER_TEMP"] + "/nurscreen-iphone.png")
           ipad = image(os.environ["RUNNER_TEMP"] + "/nurscreen-ipad.png")
           assert (iphone["width"], iphone["height"]) in {(1290,2796),(1320,2868)}
-          assert (ipad["width"], ipad["height"]) in {(2048,2732),(2064,2752)}
+          assert (ipad["width"], ipad["height"]) in {(2048,2732),(2064,2752),(1668,2388),(1640,2360)}
           meta = {
               "iphone": {**iphone, "device":os.environ["IPHONE_NAME"], "display_type":"APP_IPHONE_67"},
-              "ipad": {**ipad, "device":os.environ["IPAD_NAME"], "display_type":"APP_IPAD_PRO_3GEN_129" if "12.9" in os.environ["IPAD_NAME"] else "APP_IPAD_PRO_13"},
+              "ipad": {**ipad, "device":os.environ["IPAD_NAME"], "display_type":os.environ["IPAD_DISPLAY_TYPE"]},
           }
           path = os.environ["RUNNER_TEMP"] + "/nurscreen-screenshot-metadata.json"
           json.dump(meta, open(path,"w"), sort_keys=True)
@@ -282,7 +298,7 @@ jobs:
               }
 
           iphone_asset = save_asset("screenshot", "iPhone 6.7-inch", "nurscreen-iphone.png", metadata["iphone"])
-          ipad_asset = save_asset("screenshot", "iPad 12.9-inch", "nurscreen-ipad.png", metadata["ipad"])
+          ipad_asset = save_asset("screenshot", metadata["ipad"]["device"], "nurscreen-ipad.png", metadata["ipad"])
           iphone_set = ensure_screenshot_set(metadata["iphone"]["display_type"], "nurscreen-iphone.png")
           ipad_set = ensure_screenshot_set(metadata["ipad"]["display_type"], "nurscreen-ipad.png")
 

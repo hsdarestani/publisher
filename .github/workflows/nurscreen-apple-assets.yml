@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hsdarestani/screen
-          ref: 266364d74fe7dff59825ff830a91a6f45921fd77
+          ref: f8d2a2bd7fd68564f4123b5ad956b72d1e58a8b1
           path: screen
           persist-credentials: false
       - name: Install pinned XcodeGen release binary

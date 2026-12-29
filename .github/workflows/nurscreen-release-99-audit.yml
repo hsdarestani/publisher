@@ -223,3 +223,5 @@ jobs:
           print(json.dumps(result, ensure_ascii=False, default=str, sort_keys=True))
           print("NURSCREEN_RELEASE_99_AUDIT_END")
           PY
+
+# NūrScreen release 99 audit trigger — read-only; no store mutations.

@@ -133,22 +133,37 @@ jobs:
           assert p.get("CFBundleIdentifier") == "sbs.smarbiz.nurscreen"
           print("Simulator Info.plist orientations and bundle ID verified.")
           PY
-          xcrun simctl boot "$IPHONE_UDID" 2>/dev/null || true
-          xcrun simctl bootstatus "$IPHONE_UDID" -b
-          xcrun simctl status_bar "$IPHONE_UDID" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
-          xcrun simctl ui "$IPHONE_UDID" appearance dark
-          xcrun simctl install "$IPHONE_UDID" "$APP"
-          xcrun simctl launch "$IPHONE_UDID" sbs.smarbiz.nurscreen
-          sleep 8
-          xcrun simctl io "$IPHONE_UDID" screenshot "$RUNNER_TEMP/nurscreen-iphone.png"
-          xcrun simctl boot "$IPAD_UDID" 2>/dev/null || true
-          xcrun simctl bootstatus "$IPAD_UDID" -b
-          xcrun simctl status_bar "$IPAD_UDID" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
-          xcrun simctl ui "$IPAD_UDID" appearance dark
-          xcrun simctl install "$IPAD_UDID" "$APP"
-          xcrun simctl launch "$IPAD_UDID" sbs.smarbiz.nurscreen
-          sleep 8
-          xcrun simctl io "$IPAD_UDID" screenshot "$RUNNER_TEMP/nurscreen-ipad.png"
+          python3 - <<'PY'
+          import os, subprocess, time
+
+          def run(args, timeout=180, allow_failure=False):
+              print("$ " + " ".join(args), flush=True)
+              try:
+                  subprocess.run(args, check=True, timeout=timeout)
+              except subprocess.CalledProcessError:
+                  if not allow_failure:
+                      raise
+                  print("Non-fatal simulator state response; boot readiness is checked next.", flush=True)
+
+          def capture(udid, label, destination):
+              print("Starting " + label + " simulator capture.", flush=True)
+              run(["xcrun", "simctl", "boot", udid], timeout=120, allow_failure=True)
+              run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=600)
+              run(["xcrun", "simctl", "status_bar", udid, "override", "--time", "9:41",
+                   "--dataNetwork", "wifi", "--wifiMode", "active", "--wifiBars", "3",
+                   "--batteryState", "charged", "--batteryLevel", "100"], timeout=90)
+              run(["xcrun", "simctl", "ui", udid, "appearance", "dark"], timeout=90)
+              run(["xcrun", "simctl", "install", udid, os.environ["APP"]], timeout=180)
+              run(["xcrun", "simctl", "launch", udid, "sbs.smarbiz.nurscreen"], timeout=120)
+              time.sleep(8)
+              run(["xcrun", "simctl", "io", udid, "screenshot", destination], timeout=120)
+              assert os.path.isfile(destination) and os.path.getsize(destination) > 10000, label + " screenshot was not created"
+              print(label + " screenshot captured: " + destination, flush=True)
+
+          capture(os.environ["IPHONE_UDID"], "iPhone", os.environ["RUNNER_TEMP"] + "/nurscreen-iphone.png")
+          run(["xcrun", "simctl", "shutdown", os.environ["IPHONE_UDID"]], timeout=90, allow_failure=True)
+          capture(os.environ["IPAD_UDID"], "iPad", os.environ["RUNNER_TEMP"] + "/nurscreen-ipad.png")
+          PY
           python3 - <<'PY'
           import subprocess, re, json, os, hashlib
           def image(path):

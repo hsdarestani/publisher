@@ -1,0 +1,82 @@
+name: BE DIFFERENT 1.3.12 store and release check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/bedifferent-1312-store-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 9
+    steps:
+      - name: Inspect Publisher build 33 and real store submissions (read only)
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KEY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          SSH_HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$SSH_PRIVATE_KEY"
+          port="${SSH_PORT:-22}"
+          umask 077
+          key="$RUNNER_TEMP/bd33-status-key"
+          known="$RUNNER_TEMP/bd33-known-hosts"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' >"$key"
+          chmod 600 "$key"
+          ssh-keyscan -T 10 -p "$port" -H "$HOST" >"$known" 2>/dev/null
+          test -s "$known"
+          if [ -n "$SSH_HOST_FINGERPRINT" ]; then
+            ssh-keygen -lf "$known" | grep -F -- "$SSH_HOST_FINGERPRINT" >/dev/null
+          fi
+          if [ -n "$SSH_KEY_PASSPHRASE" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            askpass="$RUNNER_TEMP/ssh-askpass"
+            printf '%s\n' '#!/bin/sh' 'printf "%s" "$SSH_KEY_PASSPHRASE"' >"$askpass"
+            chmod 700 "$askpass"
+            DISPLAY=:0 SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$key" </dev/null
+          fi
+          ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -p "$port" root@"$HOST" 'cd /opt/aplus-publisher && docker compose exec -T web python manage.py shell' <<'PY'
+          import json,re
+          from apps.publisher.models import MobileApp
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.google_play import GooglePlayClient
+          bundle="com.smarbiz.bedifferent"
+          app=MobileApp.objects.get(slug="be-different",bundle_id=bundle,package_name=bundle)
+          def report(name,value):
+              print("BD33_"+name+"="+json.dumps(value,default=str,sort_keys=True),flush=True)
+          releases=app.releases.order_by("-build_number","-pk")
+          report("RELEASES",list(releases.values("id","version_name","build_number","source_commit","status","android_track")[:3]))
+          target=releases.filter(version_name="1.3.12",build_number=33).first()
+          report("AVAILABLE",not releases.filter(build_number__gte=33).exists())
+          latest=target or releases.first()
+          if latest:
+              report("BUILDS",list(latest.builds.values("platform","status","external_build_id","artifact_size","commit_sha")))
+              report("JOBS",[dict(id=j.pk,type=j.type,state=j.status,errors=re.findall(r"ITMS-[0-9]+|HTTP [45][0-9]{2}",j.error or "")[:3]) for j in latest.jobs.order_by("-pk")[:10]])
+              report("SUBMISSIONS",list(latest.submissions.values("platform","state","external_id","submitted_at")))
+          apple=AppleStoreClient(app.apple_account)
+          app_id=apple.find_app(bundle)["id"]
+          recent=apple.list_builds(app_id,limit=10)
+          report("APPLE_BUILDS",[(x["attributes"].get("version"),x["attributes"].get("processingState")) for x in recent[:6]])
+          versions=apple.request("GET",f"/apps/{app_id}/appStoreVersions",params={"limit":6,"filter[platform]":"IOS"}).get("data",[])
+          report("APPLE_VERSIONS",[(x["attributes"].get("versionString"),x["attributes"].get("appStoreState")) for x in versions])
+          for version in versions:
+              if version["attributes"].get("versionString")=="1.3.12":
+                  linked=apple.request("GET",f"/appStoreVersions/{version['id']}/build").get("data") or {}
+                  report("APPLE_LINKED_BUILD",linked.get("attributes",{}).get("version"))
+          if latest and latest.jobs.filter(status__in=["queued","running"],type__in=["build_android","submit_android"]).exists():
+              report("GOOGLE","deferred during active Android job")
+          else:
+              client=GooglePlayClient(app.google_account)
+              edit=client._open_edit(bundle)
+              try:
+                  tracks=client._edit_request(edit,"GET",f"/applications/{client._q(bundle)}/edits/{edit.edit_id}/tracks")
+                  report("GOOGLE",[(t["track"],r.get("status"),r.get("versionCodes")) for t in tracks.get("tracks",[]) for r in t.get("releases",[])])
+              finally:
+                  client._safe_delete_edit(edit)
+          PY

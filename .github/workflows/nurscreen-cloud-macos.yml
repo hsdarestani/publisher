@@ -46,6 +46,10 @@ jobs:
       - name: Install agent dependencies
         run: pip install 'requests>=2.32,<3' 'PyJWT[crypto]>=2.10,<3'
 
+      - name: Validate NūrScreen App Store screenshot workflow syntax
+        run: |
+          ruby -e 'require "psych"; Psych.parse_file(".github/workflows/nurscreen-apple-assets.yml"); puts "NūrScreen screenshot workflow YAML syntax is valid."'
+
       - name: Verify native upload tools and Publisher health
         run: |
           set -euo pipefail

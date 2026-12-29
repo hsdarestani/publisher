@@ -47,9 +47,9 @@ jobs:
           notice = (
               "\n\nQuellen & Lizenzen:\n"
               "Tanzil Quran Text. Copyright (C) 2007-2026 Tanzil Project. "
-              "Lizenz: Creative Commons Attribution 3.0. Quelle: https://tanzil.net.\\n"
+              "Lizenz: Creative Commons Attribution 3.0. Quelle: https://tanzil.net.\n"
               "Deutsche Übersetzung der Bedeutungen: Bubenheim/Elyas, bereitgestellt durch "
-              "QuranEnc / King Fahd Glorious Quran Printing Complex. Quelle: https://quranenc.com.\\n"
+              "QuranEnc / King Fahd Glorious Quran Printing Complex. Quelle: https://quranenc.com.\n"
               "Vollständige Hinweise: https://quran.smarbiz.sbs/licenses."
           )
           original = loc.full_description or ""

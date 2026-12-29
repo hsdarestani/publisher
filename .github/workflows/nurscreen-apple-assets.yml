@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nurscreen-appstore-assets
+  group: nurscreen-appstore-assets-retry-1
   cancel-in-progress: true
 
 jobs:

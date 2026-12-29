@@ -41,7 +41,7 @@ jobs:
           from apps.publisher.tasks import enqueue_job
 
           ANDROID_SHA = "64440921eea041257815301aa8af4c0c3dc828c6"
-          IOS_SHA = "266364d74fe7dff59825ff830a91a6f45921fd77"
+          IOS_SHA = "f8d2a2bd7fd68564f4123b5ad956b72d1e58a8b1"
           ANDROID_COMMAND = """git fetch --depth 1 origin 64440921eea041257815301aa8af4c0c3dc828c6 &&
           git checkout 64440921eea041257815301aa8af4c0c3dc828c6 &&
           SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)" &&
@@ -60,9 +60,9 @@ jobs:
           grep -q 'android:versionCode="4"' /tmp/nurscreen-release-99-manifest.xml &&
           grep -q 'android:versionName="1.0.3"' /tmp/nurscreen-release-99-manifest.xml &&
           echo 'Verified signed NūrScreen AAB: package, version 1.0.3 (4), target SDK 36, and 13 Quran parts'"""
-          IOS_COMMAND = """git fetch --depth 1 origin 266364d74fe7dff59825ff830a91a6f45921fd77 &&
+          IOS_COMMAND = """git fetch --depth 1 origin f8d2a2bd7fd68564f4123b5ad956b72d1e58a8b1 &&
           git restore apps/ios/project.yml &&
-          git checkout 266364d74fe7dff59825ff830a91a6f45921fd77 &&
+          git checkout f8d2a2bd7fd68564f4123b5ad956b72d1e58a8b1 &&
           python3 ../prepare_ios_signing.py &&
           bash scripts/publisher-ios.sh &&
           python3 -c 'import zipfile,plistlib; z=zipfile.ZipFile("apps/ios/build/export/NurScreen.ipa"); p=plistlib.loads(z.read("Payload/NurScreen.app/Info.plist")); w=plistlib.loads(z.read("Payload/NurScreen.app/PlugIns/NurScreenWidget.appex/Info.plist")); expected={"UIInterfaceOrientationPortrait","UIInterfaceOrientationPortraitUpsideDown","UIInterfaceOrientationLandscapeLeft","UIInterfaceOrientationLandscapeRight"}; assert set(p.get("UISupportedInterfaceOrientations",[]))==expected; assert set(p.get("UISupportedInterfaceOrientations~ipad",[]))==expected; assert p.get("CFBundleIdentifier")=="sbs.smarbiz.nurscreen" and p.get("CFBundleShortVersionString")=="1.0.3" and p.get("CFBundleVersion")=="4"; assert w.get("CFBundleIdentifier")=="sbs.smarbiz.nurscreen.widget" and w.get("CFBundleShortVersionString")=="1.0.3" and w.get("CFBundleVersion")=="4"; print("Verified signed NūrScreen IPA: app/widget IDs, version 1.0.3 (4), and all iPad orientations")'"""

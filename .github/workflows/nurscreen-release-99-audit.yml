@@ -423,3 +423,5 @@ jobs:
 # Audit after Google Play submission job 1934 was enqueued.
 
 # Audit after the final iOS CFBundleVersion substitution retry.
+
+# Audit after signed IPA Build 190 transfer.

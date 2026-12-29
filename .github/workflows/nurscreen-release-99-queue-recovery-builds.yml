@@ -40,9 +40,9 @@ jobs:
           from apps.publisher.models import MobileApp, Release, Build, Job
           from apps.publisher.tasks import enqueue_job
 
-          SOURCE_SHA = "bc8cb8823e5d2c990ffd3be5c10f1f68361004fa"
-          ANDROID_COMMAND = """git fetch --depth 1 origin bc8cb8823e5d2c990ffd3be5c10f1f68361004fa &&
-          git checkout bc8cb8823e5d2c990ffd3be5c10f1f68361004fa &&
+          SOURCE_SHA = "64440921eea041257815301aa8af4c0c3dc828c6"
+          ANDROID_COMMAND = """git fetch --depth 1 origin 64440921eea041257815301aa8af4c0c3dc828c6 &&
+          git checkout 64440921eea041257815301aa8af4c0c3dc828c6 &&
           SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)" &&
           test -n "$SDKMANAGER" &&
           yes | "$SDKMANAGER" "platforms;android-36" >/dev/null &&

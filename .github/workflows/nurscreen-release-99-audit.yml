@@ -396,3 +396,5 @@ jobs:
           PY
 
 # NūrScreen release 99 audit trigger — read-only; no store mutations.
+
+# Recovery checkpoint audit trigger — no store mutation.

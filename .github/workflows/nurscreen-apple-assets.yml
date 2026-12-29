@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: nurscreen-appstore-assets
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   capture-and-upload:
@@ -220,6 +220,37 @@ jobs:
           app_id = store_app["id"]
           version = client.ensure_version(app_id, release.version_name)
           loc = app.localizations.get(locale="de-DE")
+          # Complete only missing German store copy. All claims below are backed
+          # by the checked-in product analysis and platform implementation.
+          changed_fields = []
+          if not loc.subtitle.strip():
+              loc.subtitle = "Koranverse am Sperrbildschirm"
+              changed_fields.append("subtitle")
+          if not loc.full_description.strip():
+              loc.full_description = """Ein Koranvers. Ein Moment der Besinnung.
+
+NūrScreen bringt einen Koranvers direkt auf deinen Sperrbildschirm. So kannst du einen Vers im Alltag schnell lesen, ohne zuerst die App zu öffnen.
+
+• Ein Vers für jeden Tag – mit arabischem Originaltext und deutscher Übersetzung der Bedeutungen.
+• Offline verfügbar: Der vollständige Koran mit 114 Suren und 6.236 Versen ist in der App enthalten.
+• iPhone: Widget für Sperrbildschirm und Home-Bildschirm.
+• Android: Sperrbildschirm-Hintergrund und Widget-Unterstützung.
+• Wallpaper-Bild speichern und auf iOS anschließend selbst als Hintergrund auswählen.
+
+Textquellen:
+Arabischer Text: Tanzil Project (Uthmani).
+Deutsche Übersetzung der Bedeutungen: Frank Bubenheim und Dr. Nadim Elias (QuranEnc).
+
+Hinweis: Die Aktualisierung von Widgets und Hintergründen richtet sich nach den Energiespar- und Aktualisierungsregeln des jeweiligen Betriebssystems. Unter iOS speichert NūrScreen das Hintergrundbild; die Auswahl als Systemhintergrund erfolgt anschließend manuell."""
+              changed_fields.append("full_description")
+          if not loc.keywords.strip():
+              loc.keywords = "Koran,Quran,Islam,Vers,Sperrbildschirm,Widget,Tagesvers,Gebet,Ayah"
+              changed_fields.append("keywords")
+          if changed_fields:
+              loc.save(update_fields=changed_fields + ["updated_at"])
+          assert len(loc.subtitle) <= 30, "App Store subtitle exceeds 30 characters"
+          assert len(loc.keywords) <= 100, "App Store keywords exceed 100 characters"
+          assert loc.full_description.strip(), "German App Store description is missing"
           version_localization = client.set_localization(version["id"], loc)
           localization_id = version_localization["id"]
 
@@ -297,8 +328,8 @@ jobs:
                   } for item in existing_screens],
               }
 
-          iphone_asset = save_asset("screenshot", "iPhone 6.7-inch", "nurscreen-iphone.png", metadata["iphone"])
-          ipad_asset = save_asset("screenshot", metadata["ipad"]["device"], "nurscreen-ipad.png", metadata["ipad"])
+          iphone_asset = save_asset("screenshot", metadata["iphone"]["display_type"], "nurscreen-iphone.png", metadata["iphone"])
+          ipad_asset = save_asset("screenshot", metadata["ipad"]["display_type"], "nurscreen-ipad.png", metadata["ipad"])
           iphone_set = ensure_screenshot_set(metadata["iphone"]["display_type"], "nurscreen-iphone.png")
           ipad_set = ensure_screenshot_set(metadata["ipad"]["display_type"], "nurscreen-ipad.png")
 

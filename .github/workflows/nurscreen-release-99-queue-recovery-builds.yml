@@ -40,7 +40,8 @@ jobs:
           from apps.publisher.models import MobileApp, Release, Build, Job
           from apps.publisher.tasks import enqueue_job
 
-          SOURCE_SHA = "64440921eea041257815301aa8af4c0c3dc828c6"
+          ANDROID_SHA = "64440921eea041257815301aa8af4c0c3dc828c6"
+          IOS_SHA = "266364d74fe7dff59825ff830a91a6f45921fd77"
           ANDROID_COMMAND = """git fetch --depth 1 origin 64440921eea041257815301aa8af4c0c3dc828c6 &&
           git checkout 64440921eea041257815301aa8af4c0c3dc828c6 &&
           SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)" &&
@@ -59,9 +60,9 @@ jobs:
           grep -q 'android:versionCode="4"' /tmp/nurscreen-release-99-manifest.xml &&
           grep -q 'android:versionName="1.0.3"' /tmp/nurscreen-release-99-manifest.xml &&
           echo 'Verified signed NūrScreen AAB: package, version 1.0.3 (4), target SDK 36, and 13 Quran parts'"""
-          IOS_COMMAND = """git fetch --depth 1 origin bc8cb8823e5d2c990ffd3be5c10f1f68361004fa &&
+          IOS_COMMAND = """git fetch --depth 1 origin 266364d74fe7dff59825ff830a91a6f45921fd77 &&
           git restore apps/ios/project.yml &&
-          git checkout bc8cb8823e5d2c990ffd3be5c10f1f68361004fa &&
+          git checkout 266364d74fe7dff59825ff830a91a6f45921fd77 &&
           python3 ../prepare_ios_signing.py &&
           bash scripts/publisher-ios.sh &&
           python3 -c 'import zipfile,plistlib; z=zipfile.ZipFile("apps/ios/build/export/NurScreen.ipa"); p=plistlib.loads(z.read("Payload/NurScreen.app/Info.plist")); w=plistlib.loads(z.read("Payload/NurScreen.app/PlugIns/NurScreenWidget.appex/Info.plist")); expected={"UIInterfaceOrientationPortrait","UIInterfaceOrientationPortraitUpsideDown","UIInterfaceOrientationLandscapeLeft","UIInterfaceOrientationLandscapeRight"}; assert set(p.get("UISupportedInterfaceOrientations",[]))==expected; assert set(p.get("UISupportedInterfaceOrientations~ipad",[]))==expected; assert p.get("CFBundleIdentifier")=="sbs.smarbiz.nurscreen" and p.get("CFBundleShortVersionString")=="1.0.3" and p.get("CFBundleVersion")=="4"; assert w.get("CFBundleIdentifier")=="sbs.smarbiz.nurscreen.widget" and w.get("CFBundleShortVersionString")=="1.0.3" and w.get("CFBundleVersion")=="4"; print("Verified signed NūrScreen IPA: app/widget IDs, version 1.0.3 (4), and all iPad orientations")'"""
@@ -79,15 +80,15 @@ jobs:
               "ios_artifact": "apps/ios/build/export/*.ipa",
           })
           app.build_config = config
-          app.latest_commit_sha = SOURCE_SHA
+          app.latest_commit_sha = IOS_SHA
           app.save(update_fields=["build_config", "latest_commit_sha", "updated_at"])
 
           release.source_branch = "main"
-          release.source_commit = SOURCE_SHA
+          release.source_commit = IOS_SHA
           release.status = "building"
           release.save(update_fields=["source_branch", "source_commit", "status", "updated_at"])
 
-          def ensure_build(platform, job_type, runner_platform):
+          def ensure_build(platform, job_type, runner_platform, source_sha):
               active_job = Job.objects.filter(
                   release=release, type=job_type, status__in=["queued", "running"]
               ).order_by("-created_at").first()
@@ -95,7 +96,7 @@ jobs:
                   return {"platform": platform, "status": "already_queued", "job_id": active_job.pk, "build_id": active_job.build_id}
 
               existing = Build.objects.filter(
-                  release=release, platform=platform, commit_sha=SOURCE_SHA
+                  release=release, platform=platform, commit_sha=source_sha
               ).order_by("-created_at").first()
               if existing and existing.status == "succeeded" and existing.artifact:
                   try:
@@ -105,7 +106,7 @@ jobs:
                       pass
               if not existing or existing.status not in ["queued", "claimed", "running"]:
                   existing = Build.objects.create(
-                      release=release, platform=platform, status="queued", commit_sha=SOURCE_SHA
+                      release=release, platform=platform, status="queued", commit_sha=source_sha
                   )
               active_for_build = Job.objects.filter(
                   build=existing, type=job_type, status__in=["queued", "running"]
@@ -114,7 +115,7 @@ jobs:
                   return {"platform": platform, "status": "already_queued", "job_id": active_for_build.pk, "build_id": existing.pk}
               job = enqueue_job(
                   job_type, app=app, release=release, build=existing,
-                  payload={"source_commit": SOURCE_SHA, "recovery_reason": "store validation rejection"},
+                  payload={"source_commit": source_sha, "recovery_reason": "store validation rejection"},
                   agent=True, platform=runner_platform,
               )
               return {"platform": platform, "status": job.status, "job_id": job.pk, "build_id": existing.pk}
@@ -124,9 +125,11 @@ jobs:
               "release_id": release.pk,
               "version": release.version_name,
               "build_number": release.build_number,
-              "source_commit": SOURCE_SHA,
-              "android": ensure_build("android", "build_android", "linux"),
-              "ios": ensure_build("ios", "build_ios", "macos"),
+              "source_commit": IOS_SHA,
+              "android_source_commit": ANDROID_SHA,
+              "ios_source_commit": IOS_SHA,
+              "android": ensure_build("android", "build_android", "linux", ANDROID_SHA),
+              "ios": ensure_build("ios", "build_ios", "macos", IOS_SHA),
           }
           print("NURSCREEN_RECOVERY_BUILDS " + json.dumps(result, sort_keys=True))
           PY

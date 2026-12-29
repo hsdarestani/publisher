@@ -12,7 +12,7 @@ if [ -n "$PASSPHRASE" ]; then
   eval "$(ssh-agent -s)" >/dev/null
   printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$PASSPHRASE"' > "$tmp/askpass"
   chmod 700 "$tmp/askpass"
-  DISPLAY=:0 SSH_ASKPASS="$tmp/askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$tmp/key" </dev/null >/dev/null
+  DISPLAY=:0 SSH_ASKPASS="$tmp/askpass" SSH_ASKPASS_REQUIRE=force ssh-add "$tmp/key" </dev/null >/dev/null
 fi
 unset PASSPHRASE KEY
 ssh-keyscan -T 10 -t ed25519 -p "$port" "$HOST" > "$tmp/known_hosts" 2>/dev/null

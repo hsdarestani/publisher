@@ -43,6 +43,9 @@ APPLE_CONTENT_RIGHTS = {
     "smarbiz": "USES_THIRD_PARTY_CONTENT",
     # The independent GTA VI reference guide names third-party game/source material.
     "vice-codes": "USES_THIRD_PARTY_CONTENT",
+    # NūrScreen bundles the licensed Tanzil Quran text and Bubenheim/Elyas
+    # German meaning translation, so third-party content is explicitly declared.
+    "nurscreen": "USES_THIRD_PARTY_CONTENT",
 }
 
 

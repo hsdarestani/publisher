@@ -30,14 +30,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/checkout@v4
-        if: inputs.reuse_staged != true
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
         with:
           repository: hsdarestani/screen
           ref: f8d2a2bd7fd68564f4123b5ad956b72d1e58a8b1
           path: screen
           persist-credentials: false
       - name: Install pinned XcodeGen release binary
-        if: inputs.reuse_staged != true
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
         shell: bash
         run: |
           set -euo pipefail
@@ -55,7 +55,7 @@ jobs:
           echo "XCODEGEN=$XCODEGEN" >> "$GITHUB_ENV"
           "$XCODEGEN" --version
       - name: Generate the exact iOS project
-        if: inputs.reuse_staged != true
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
         shell: bash
         run: |
           set -euo pipefail
@@ -64,7 +64,7 @@ jobs:
           test -f NurScreen/Info.plist
           plutil -lint NurScreen/Info.plist
       - name: Build authentic simulator app from release source
-        if: inputs.reuse_staged != true
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
         shell: bash
         run: |
           set -euo pipefail
@@ -78,7 +78,7 @@ jobs:
             build
           test -d "$RUNNER_TEMP/nurscreen-simulator-build/Build/Products/Release-iphonesimulator/NurScreen.app"
       - name: Select App Store sized iPhone and iPad simulators
-        if: inputs.reuse_staged != true
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
         shell: bash
         run: |
           set -euo pipefail
@@ -128,7 +128,7 @@ jobs:
               f.write("IPAD_DISPLAY_TYPE=" + ipad_display + "\n")
           PY
       - name: Capture unmodified NūrScreen app screenshots
-        if: inputs.reuse_staged != true
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
         shell: bash
         run: |
           set -euo pipefail
@@ -194,7 +194,7 @@ jobs:
           print("NURSCREEN_SIMULATOR_SCREENSHOTS " + json.dumps(meta, sort_keys=True))
           PY
       - name: Transfer genuine screenshots to Publisher without exposing credentials
-        if: inputs.reuse_staged != true
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
         env:
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}

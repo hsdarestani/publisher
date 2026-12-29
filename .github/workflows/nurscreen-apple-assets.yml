@@ -151,7 +151,6 @@ jobs:
               print("Starting " + label + " simulator capture.", flush=True)
               run(["xcrun", "simctl", "boot", udid], timeout=120, allow_failure=True)
               run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=600)
-              run(["xcrun", "simctl", "ui", udid, "appearance", "dark"], timeout=90)
               run(["xcrun", "simctl", "install", udid, os.environ["APP"]], timeout=180)
               run(["xcrun", "simctl", "launch", udid, "sbs.smarbiz.nurscreen"], timeout=120)
               time.sleep(8)

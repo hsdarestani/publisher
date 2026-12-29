@@ -118,7 +118,7 @@ jobs:
           docker exec "$caddy_id" caddy validate --config /etc/caddy/Caddyfile
           # Recreate only Caddy so its read-only bind-mounted Caddyfile is loaded from disk.
           # --no-deps prevents restarts of Publisher, TaskService or any other service.
-          docker compose up -d --no-deps caddy
+          docker compose up -d --no-deps --force-recreate caddy
           caddy_id="$(docker compose ps -q caddy)"
           test -n "$caddy_id"
           test "$(docker inspect -f '{{.State.Running}}' "$caddy_id")" = true

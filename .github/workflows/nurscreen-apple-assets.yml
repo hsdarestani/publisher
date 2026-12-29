@@ -137,8 +137,8 @@ jobs:
           import subprocess, re, json, os, hashlib
           def image(path):
               out = subprocess.check_output(["sips", "-g", "pixelWidth", "-g", "pixelHeight", path], text=True)
-              w = int(re.search(r"pixelWidth:\\s*(\\d+)", out).group(1))
-              h = int(re.search(r"pixelHeight:\\s*(\\d+)", out).group(1))
+              w = int(re.search(r"pixelWidth:\s*(\d+)", out).group(1))
+              h = int(re.search(r"pixelHeight:\s*(\d+)", out).group(1))
               return {"width":w,"height":h,"sha256":hashlib.sha256(open(path,"rb").read()).hexdigest()}
           iphone = image(os.environ["RUNNER_TEMP"] + "/nurscreen-iphone.png")
           ipad = image(os.environ["RUNNER_TEMP"] + "/nurscreen-ipad.png")

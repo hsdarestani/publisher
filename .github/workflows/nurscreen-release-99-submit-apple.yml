@@ -1,7 +1,7 @@
 name: NūrScreen App Store review submission for release 99
 
-on:
-  workflow_dispatch:
+"on":
+  workflow_dispatch: {}
   push:
     branches: [main]
     paths:

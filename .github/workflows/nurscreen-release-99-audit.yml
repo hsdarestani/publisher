@@ -199,6 +199,10 @@ jobs:
                   "full_description_present": bool(loc.full_description),
                   "keywords_present": bool(loc.keywords),
                   "release_notes_present": bool(loc.release_notes),
+                  "tanzil_notice_present": "tanzil quran text" in (loc.full_description or "").lower(),
+                  "tanzil_source_link_present": "tanzil.net" in (loc.full_description or "").lower(),
+                  "quranenc_source_link_present": "quranenc.com" in (loc.full_description or "").lower(),
+                  "licenses_page_link_present": "/licenses" in (loc.full_description or "").lower(),
               } for loc in app.localizations.all()],
               "assets": [{
                   "id": asset.pk, "kind": asset.kind, "platform": asset.platform,

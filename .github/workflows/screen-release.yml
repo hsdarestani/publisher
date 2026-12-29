@@ -78,8 +78,11 @@ jobs:
           caddy_id="$(docker compose ps -q caddy)"
           test -n "$caddy_id"
           test "$(docker inspect -f '{{.State.Running}}' "$caddy_id")" = true
-          cp Caddyfile /tmp/screen-caddy.before
-          python3 - Caddyfile <<'PY'
+          work="$(mktemp -d /opt/aplus-publisher/.screen-caddy-XXXXXX)"
+          cp -a Caddyfile "$work/host.before"
+          docker cp "$caddy_id:/etc/caddy/Caddyfile" "$work/mounted.before"
+          cp -a Caddyfile "$work/candidate"
+          python3 - "$work/candidate" <<'PY'
           from pathlib import Path
           import sys
 
@@ -113,11 +116,34 @@ jobs:
               path.write_text(text)
           if text.count('quran.smarbiz.sbs') != 1 or 'screen-infrastructure-ready' in text:
               raise SystemExit('Screen Caddy route replacement was not exact.')
-          print('Screen route is a single reverse proxy to nurscreen-web:8080.')
+          def without_screen(value):
+              return value.replace(old, "", 1).replace(new, "", 1)
+          mounted = (path.parent / "mounted.before").read_text()
+          if without_screen(mounted) != without_screen(text):
+              raise SystemExit("Mounted and prospective Caddy configs differ outside the NūrScreen route; abort without changing shared edge.")
+          print('Screen route is a single reverse proxy to nurscreen-web:8080; other routes are identical.')
           PY
-          docker exec "$caddy_id" caddy validate --config /etc/caddy/Caddyfile
-          # Recreate only Caddy so its read-only bind-mounted Caddyfile is loaded from disk.
-          # --no-deps prevents restarts of Publisher, TaskService or any other service.
+          # Validate the exact candidate and rollback configuration, not the stale bind mount.
+          docker cp "$work/candidate" "$caddy_id:/tmp/nurscreen-candidate.Caddyfile"
+          docker cp "$work/mounted.before" "$caddy_id:/tmp/nurscreen-rollback.Caddyfile"
+          docker exec "$caddy_id" caddy validate --adapter caddyfile --config /tmp/nurscreen-candidate.Caddyfile
+          docker exec "$caddy_id" caddy validate --adapter caddyfile --config /tmp/nurscreen-rollback.Caddyfile
+          docker compose config --quiet
+          route_status() { curl -ksS --max-time 15 --resolve "$1:443:127.0.0.1" -o /dev/null -w "%{http_code}" "https://$1/"; }
+          for host in publisher.smarbiz.sbs taskservice.smarbiz.sbs sadiq.smarbiz.sbs reimflow.smarbiz.sbs; do
+            route_status "$host" > "$work/$host.before" || true
+          done
+          rollback() {
+            rc=$?
+            trap - ERR
+            echo "NūrScreen edge verification failed; restoring validated mounted Caddyfile from $work" >&2
+            cp "$work/mounted.before" Caddyfile
+            docker compose up -d --no-deps --force-recreate caddy || true
+            exit "$rc"
+          }
+          trap rollback ERR
+          cp "$work/candidate" Caddyfile
+          # Recreate only Caddy; no application or neighboring service is restarted.
           docker compose up -d --no-deps --force-recreate caddy
           caddy_id="$(docker compose ps -q caddy)"
           test -n "$caddy_id"
@@ -129,6 +155,14 @@ jobs:
           test "$(curl -ksS --max-time 15 --resolve quran.smarbiz.sbs:443:127.0.0.1 https://quran.smarbiz.sbs/support | grep -c 'NūrScreen')" -ge 1
           test "$(curl -ksS --max-time 15 --resolve quran.smarbiz.sbs:443:127.0.0.1 -o /dev/null -w '%{http_code}' https://quran.smarbiz.sbs/)" = 200
           grep -Fq 'reverse_proxy nurscreen-web:8080' Caddyfile
+          for host in publisher.smarbiz.sbs taskservice.smarbiz.sbs sadiq.smarbiz.sbs reimflow.smarbiz.sbs; do
+            before="$(cat "$work/$host.before")"
+            after="$(route_status "$host" || true)"
+            case "$before" in 2*|3*) test "${after:0:1}" = "${before:0:1}" ;; esac
+            echo "Existing route $host: $before -> $after"
+          done
+          trap - ERR
+          printf "Validated rollback preserved at %s\\n" "$work"
           printf 'NūrScreen deployed, Caddy reloaded without restarting Publisher, and local HTTPS routes verified.\n'
           REMOTE
 
@@ -137,6 +171,8 @@ jobs:
           set -euo pipefail
           health="$(curl -fsS --retry 5 --retry-all-errors --max-time 20 https://quran.smarbiz.sbs/healthz)"
           printf '%s\n' "$health" | grep -q 'nurscreen-web'
+          printf '%s\n' "$health" | grep -Eq '"verses"[[:space:]]*:[[:space:]]*6236'
+          curl -fsS --retry 5 --retry-all-errors --max-time 20 https://quran.smarbiz.sbs/privacy | grep -q 'NūrScreen'
           curl -fsS --retry 5 --retry-all-errors --max-time 20 https://quran.smarbiz.sbs/support | grep -q 'NūrScreen'
           test "$(curl -sS --retry 5 --retry-all-errors --max-time 20 -o /dev/null -w '%{http_code}' https://quran.smarbiz.sbs/)" = 200
           echo 'Public NūrScreen health, support and root routes verified.'

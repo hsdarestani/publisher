@@ -425,3 +425,5 @@ jobs:
 # Audit after the final iOS CFBundleVersion substitution retry.
 
 # Audit after signed IPA Build 190 transfer.
+
+# Re-audit release 99 after the signed iOS build job 1937 completed.

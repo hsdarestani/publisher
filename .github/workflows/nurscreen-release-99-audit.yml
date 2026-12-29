@@ -400,3 +400,5 @@ jobs:
 # Recovery checkpoint audit trigger — no store mutation.
 
 # Audit after Android 36 artifact and iOS orientation retry queue.
+
+# Audit after Google Play submission job 1934 was enqueued.

@@ -366,7 +366,7 @@ jobs:
           # Apple currently exposes the 6.9-inch iPhone slot as APP_IPHONE_67.
           # Keep the verified device metadata while using Apple's accepted API value.
           def apple_display_type(value):
-              return {"APP_IPHONE_69": "APP_IPHONE_67"}.get(value, value)
+              return {"APP_IPHONE_69": "APP_IPHONE_67", "APP_IPAD_11": "APP_IPAD_PRO_3GEN_11"}.get(value, value)
 
           iphone_set = ensure_screenshot_set(apple_display_type(metadata["iphone"]["display_type"]), "nurscreen-iphone.png")
           ipad_set = ensure_screenshot_set(apple_display_type(metadata["ipad"]["display_type"]), "nurscreen-ipad.png")

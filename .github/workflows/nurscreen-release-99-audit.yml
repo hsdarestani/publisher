@@ -91,6 +91,8 @@ jobs:
                               "id": (main or {}).get("CFBundleIdentifier"),
                               "version": (main or {}).get("CFBundleShortVersionString"),
                               "build": (main or {}).get("CFBundleVersion"),
+                              "supported_orientations": (main or {}).get("UISupportedInterfaceOrientations", []),
+                              "ipad_supported_orientations": (main or {}).get("UISupportedInterfaceOrientations~ipad", []),
                           }
                           out["widget_bundle"] = {
                               "id": (widget or {}).get("CFBundleIdentifier"),
@@ -184,8 +186,21 @@ jobs:
                   "status": release.status, "source_branch": release.source_branch, "source_commit": release.source_commit,
                   "android_track": release.android_track, "android_rollout": str(release.android_rollout),
                   "ios_release_type": release.ios_release_type, "auto_submit": release.auto_submit,
-                  "readiness": release.readiness_snapshot,
+                  "readiness_saved": release.readiness_snapshot,
               },
+              "localizations": [{
+                  "locale": loc.locale, "title": loc.title,
+                  "short_description_present": bool(loc.short_description),
+                  "full_description_present": bool(loc.full_description),
+                  "keywords_present": bool(loc.keywords),
+                  "release_notes_present": bool(loc.release_notes),
+              } for loc in app.localizations.all()],
+              "assets": [{
+                  "id": asset.pk, "kind": asset.kind, "platform": asset.platform,
+                  "locale": asset.locale, "device_type": asset.device_type,
+                  "width": asset.width, "height": asset.height,
+                  "checksum": asset.checksum, "file_name": Path(asset.file.name).name if asset.file else None,
+              } for asset in app.assets.all()],
               "builds": builds, "jobs": jobs, "submissions": submissions,
           }
 
@@ -258,8 +273,64 @@ jobs:
                               })
                       except Exception as exc:
                           submission_rows.append({"query_state": state, "read_error": str(exc)[:500]})
+                  version_localizations = {}
+                  for version in versions:
+                      version_locs = client.request(
+                          "GET",
+                          f"/appStoreVersions/{version['id']}/appStoreVersionLocalizations?limit=50",
+                      ).get("data", [])
+                      loc_rows = []
+                      for loc in version_locs:
+                          sets = client.request(
+                              "GET",
+                              f"/appStoreVersionLocalizations/{loc['id']}/appScreenshotSets?limit=50",
+                          ).get("data", [])
+                          set_rows = []
+                          for screenshot_set in sets:
+                              screenshots = client.request(
+                                  "GET",
+                                  f"/appScreenshotSets/{screenshot_set['id']}/appScreenshots?limit=50",
+                              ).get("data", [])
+                              set_rows.append({
+                                  "id": screenshot_set.get("id"),
+                                  "display_type": screenshot_set.get("attributes", {}).get("screenshotDisplayType"),
+                                  "screenshot_count": len(screenshots),
+                              })
+                          attrs = loc.get("attributes", {})
+                          loc_rows.append({
+                              "id": loc.get("id"), "locale": attrs.get("locale"),
+                              "description_present": bool(attrs.get("description")),
+                              "keywords_present": bool(attrs.get("keywords")),
+                              "whats_new_present": bool(attrs.get("whatsNew")),
+                              "screenshot_sets": set_rows,
+                          })
+                      version_localizations[version["id"]] = loc_rows
+                  app_info_rows = []
+                  try:
+                      infos = client.request("GET", f"/apps/{app_id}/appInfos?limit=50").get("data", [])
+                      for info in infos:
+                          row = {
+                              "id": info.get("id"),
+                              "state": info.get("attributes", {}).get("appStoreState") or info.get("attributes", {}).get("state"),
+                          }
+                          try:
+                              rating = client.request("GET", f"/appInfos/{info['id']}/ageRatingDeclaration").get("data", {})
+                              row["age_rating_declaration_id"] = rating.get("id")
+                              row["age_rating_attributes_present"] = bool(rating.get("attributes"))
+                          except Exception as exc:
+                              row["age_rating_read_error"] = str(exc)[:400]
+                          app_info_rows.append(row)
+                  except Exception as exc:
+                      app_info_rows.append({"read_error": str(exc)[:400]})
+                  try:
+                      content_rights = client.request("GET", f"/apps/{app_id}?fields[apps]=contentRightsDeclaration").get("data", {}).get("attributes", {}).get("contentRightsDeclaration")
+                  except Exception as exc:
+                      content_rights = {"read_error": str(exc)[:400]}
                   result["app_store_connect_live"] = {
                       "app_id": app_id,
+                      "content_rights_declaration": content_rights,
+                      "app_infos": app_info_rows,
+                      "version_localizations": version_localizations,
                       "versions": version_rows,
                       "builds": [{
                           "id": x.get("id"),

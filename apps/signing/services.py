@@ -231,10 +231,67 @@ def ensure_ios_app_store_profile(app) -> IOSProvisioningProfile:
     return profile
 
 
-def ensure_ios_signing(app):
-    """Idempotently provision both the team certificate and app profile."""
+def ensure_ios_signing_bundle(app):
+    """Provision the app and WidgetKit App Store profiles idempotently.
 
-    return ensure_ios_app_store_profile(app)
+    Publisher stores the main-app profile in its normal one-to-one model and
+    returns the WidgetKit profile as job-scoped material. Apple resources are
+    looked up by deterministic certificate-scoped names, so retries reuse the
+    active distribution certificate and profiles instead of creating duplicates.
+    """
+
+    main_profile = ensure_ios_app_store_profile(app)
+    distribution = main_profile.distribution_credential
+    client = AppleStoreClient(app.apple_account)
+    main_data = main_profile.get_credentials()
+    profiles = [
+        {
+            "target_name": "NurScreen",
+            "bundle_id": app.bundle_id,
+            "profile_name": main_profile.profile_name,
+            "profile_uuid": main_profile.profile_uuid,
+            "profile_content_base64": main_data.get("profile_content_base64", ""),
+        }
+    ]
+
+    widget_identifier = f"{app.bundle_id}.widget"
+    widget_bundle = _ensure_apple_bundle_id(
+        client,
+        widget_identifier,
+        f"{app.name} Widget",
+    )
+    widget_name = (
+        f"A+ Publisher {app.slug} widget "
+        f"{distribution.apple_certificate_id[:12]} AppStore"
+    )
+    widget_profile = _ensure_named_app_store_profile(
+        client,
+        distribution,
+        widget_bundle,
+        widget_name,
+    )
+    widget_attrs = widget_profile.get("attributes", {})
+    widget_content = widget_attrs.get("profileContent", "")
+    if not widget_content:
+        raise RuntimeError(
+            f"Apple profile {widget_name} has no profileContent."
+        )
+    profiles.append(
+        {
+            "target_name": "NurScreenWidget",
+            "bundle_id": widget_identifier,
+            "profile_name": widget_attrs.get("name") or widget_name,
+            "profile_uuid": widget_attrs.get("uuid", ""),
+            "profile_content_base64": widget_content,
+        }
+    )
+    return distribution, profiles
+
+
+def ensure_ios_signing(app):
+    """Idempotently provision the main app and WidgetKit signing bundle."""
+
+    return ensure_ios_signing_bundle(app)
 
 
 def _ensure_apple_bundle_id(client: AppleStoreClient, identifier: str, name: str):

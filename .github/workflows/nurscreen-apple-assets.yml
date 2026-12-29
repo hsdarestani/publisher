@@ -241,8 +241,8 @@ jobs:
           # Complete only missing German store copy. All claims below are backed
           # by the checked-in product analysis and platform implementation.
           changed_fields = []
-          if not loc.subtitle.strip():
-              loc.subtitle = "Koranverse am Sperrbildschirm"
+          if not loc.subtitle.strip() or len(loc.subtitle) > 30:
+              loc.subtitle = "Koranvers am Sperrbildschirm"
               changed_fields.append("subtitle")
           if not loc.full_description.strip():
               loc.full_description = "\n".join([

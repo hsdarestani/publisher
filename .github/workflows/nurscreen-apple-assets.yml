@@ -377,3 +377,5 @@ jobs:
           }
           print("NURSCREEN_APPLE_ASSETS " + json.dumps(result, sort_keys=True))
           PY
+
+# Retry transfer after making the SSH askpass helper portable across macOS runners.

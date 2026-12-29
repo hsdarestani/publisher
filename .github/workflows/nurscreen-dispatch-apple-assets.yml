@@ -24,3 +24,5 @@ jobs:
               ref: 'main'
             });
             core.info('Dispatched the bounded NūrScreen App Store screenshot workflow on main.');
+
+# Dispatch once after the bounded simulator workflow update is on main.

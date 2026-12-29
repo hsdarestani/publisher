@@ -66,7 +66,7 @@ jobs:
               assert "Payload/NurScreen.app/PlugIns/NurScreenWidget.appex/embedded.mobileprovision" in names
               assert "Payload/NurScreen.app/_CodeSignature/CodeResources" in names
               assert "Payload/NurScreen.app/PlugIns/NurScreenWidget.appex/_CodeSignature/CodeResources" in names
-              app_parts = sorted(Path(n).name for n in names if n.startswith("Payload/NurScreen.app/") and "/quran-part-" in n and n.endswith(".json"))
+              app_parts = sorted(Path(n).name for n in names if n.startswith("Payload/NurScreen.app/") and not n.startswith("Payload/NurScreen.app/PlugIns/NurScreenWidget.appex/") and "/quran-part-" in n and n.endswith(".json"))
               widget_parts = sorted(Path(n).name for n in names if n.startswith("Payload/NurScreen.app/PlugIns/NurScreenWidget.appex/") and "/quran-part-" in n and n.endswith(".json"))
               expected = [f"quran-part-{i:02d}.json" for i in range(13)]
               assert app_parts == expected, "App bundle Quran corpus incomplete"

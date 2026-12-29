@@ -12,11 +12,11 @@ permissions:
 
 concurrency:
   group: nurscreen-appstore-assets
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   capture-and-upload:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     environment: production
     timeout-minutes: 45
     steps:

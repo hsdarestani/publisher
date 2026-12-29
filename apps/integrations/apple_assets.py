@@ -98,6 +98,14 @@ def _resolve_rejected_version_before_media_edit(client, version_id):
     return None
 
 
+_APPLE_SCREENSHOT_DISPLAY_ALIASES = {
+    # Publisher keeps friendly simulator labels for the 6.9-inch iPhone and
+    # 11-inch base iPad. App Store Connect uses its canonical slot names.
+    "APP_IPHONE_69": "APP_IPHONE_67",
+    "APP_IPAD_11": "APP_IPAD_PRO_3GEN_11",
+}
+
+
 def sync_app_store_screenshots(client, version_id, localizations, assets, *, timeout=240):
     """Synchronize Publisher-managed iOS screenshots idempotently.
 
@@ -114,6 +122,7 @@ def sync_app_store_screenshots(client, version_id, localizations, assets, *, tim
         if asset.kind != "screenshot" or asset.platform != "ios":
             continue
         display_type = (asset.device_type or "APP_IPHONE_65").strip().upper()
+        display_type = _APPLE_SCREENSHOT_DISPLAY_ALIASES.get(display_type, display_type)
         if not display_type.startswith("APP_"):
             display_type = "APP_IPHONE_65"
         grouped[(asset.locale, display_type)].append(asset)

@@ -1,0 +1,26 @@
+name: Dispatch NūrScreen App Store screenshot workflow
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nurscreen-dispatch-apple-assets.yml'
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'nurscreen-apple-assets.yml',
+              ref: 'main'
+            });
+            core.info('Dispatched the bounded NūrScreen App Store screenshot workflow on main.');

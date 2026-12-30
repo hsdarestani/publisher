@@ -129,7 +129,7 @@ jobs:
               "profanityOrCrudeHumor": "NONE",
               "horrorOrFearThemes": "INFREQUENT",
               "alcoholTobaccoOrDrugUseOrReferences": "INFREQUENT",
-              "datingAndRelationships": "NONE",
+              "datingAndRelationships": False,
               "matureOrSuggestiveThemes": "INFREQUENT",
               "sexualContentOrNudity": "NONE",
               "sexualContentGraphicAndNudity": "NONE",

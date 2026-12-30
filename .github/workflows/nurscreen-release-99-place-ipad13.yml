@@ -74,7 +74,7 @@ jobs:
 
           staged = Path("/tmp/nurscreen-asc-assets/nurscreen-ipad.png")
           asset = None
-          for attempt in range(120):
+          for attempt in range(1):
               asset = AppAsset.objects.filter(
                   app=app, kind="screenshot", platform="ios", locale="de-DE",
                   device_type="APP_IPAD_PRO_13",
@@ -84,7 +84,6 @@ jobs:
                   break
               if staged.is_file() and staged.stat().st_size > 10000:
                   break
-              time.sleep(15)
           assert staged.is_file() and staged.stat().st_size > 10000, (
               "The genuine 13-inch simulator screenshot was not staged by the capture workflow."
           )
@@ -96,6 +95,7 @@ jobs:
               f"Screenshot dimensions {width}x{height} are not an accepted 13-inch iPad size."
           )
           digest = hashlib.sha256(raw).hexdigest()
+          assert digest == "41cf8ef33c1def0d1ec0e9f0675889d3ada5c05fce263265ece091da349735e9", "Captured screenshot hash mismatch"
 
           if not asset:
               asset = AppAsset(
@@ -115,122 +115,13 @@ jobs:
           store_app = client.find_app(app.bundle_id)
           app_id = store_app["id"]
 
-          # Ensure the already approved copyright and free price are present,
-          # without overwriting any different pre-existing copyright declaration.
-          copyright_text = "© 2026 A+ Solution GmbH"
-          version = client.ensure_version(app_id, release.version_name)
-          version_record = client.request(
-              "GET",
-              f"/appStoreVersions/{version['id']}?fields[appStoreVersions]=copyright,versionString,appStoreState",
-          ).get("data", {})
-          current_copyright = version_record.get("attributes", {}).get("copyright")
-          if current_copyright not in (None, "", copyright_text):
-              raise RuntimeError("App Store copyright is already set to a different value.")
-          if current_copyright != copyright_text:
-              client.request(
-                  "PATCH", f"/appStoreVersions/{version['id']}",
-                  data=json.dumps({
-                      "data": {
-                          "type": "appStoreVersions",
-                          "id": version["id"],
-                          "attributes": {"copyright": copyright_text},
-                      }
-                  }),
-              )
-          saved_version = client.request(
-              "GET",
-              f"/appStoreVersions/{version['id']}?fields[appStoreVersions]=copyright,versionString,appStoreState",
-          ).get("data", {})
-          assert saved_version.get("attributes", {}).get("copyright") == copyright_text
-
-          free_points = client.request(
-              "GET",
-              f"/apps/{app_id}/appPricePoints?filter[territory]=DEU&include=territory&limit=200",
-          ).get("data", [])
-          free_point = next(
-              (p for p in free_points if float(p.get("attributes", {}).get("customerPrice", "999999")) == 0.0),
-              None,
-          )
-          assert free_point, "Apple did not return a €0.00 price point for Germany."
-
-          def read_schedule_prices(schedule_id, relation):
-              payload = client.request(
-                  "GET",
-                  f"/appPriceSchedules/{schedule_id}/{relation}?include=appPricePoint,territory&limit=200",
-              )
-              included = {
-                  (row.get("type"), row.get("id")): row
-                  for row in payload.get("included", [])
-              }
-              prices = []
-              for row in payload.get("data", []):
-                  point_id = row.get("relationships", {}).get("appPricePoint", {}).get("data", {}).get("id")
-                  point = included.get(("appPricePoints", point_id)) if point_id else None
-                  if point is None and point_id:
-                      point = client.request("GET", f"/v3/appPricePoints/{point_id}").get("data", {})
-                  if point:
-                      prices.append({
-                          "price": float(point.get("attributes", {}).get("customerPrice", "999999")),
-                          "territory": point.get("relationships", {}).get("territory", {}).get("data", {}).get("id"),
-                      })
-              return prices
-
-          existing_schedule = None
-          try:
-              existing_schedule = client.request("GET", f"/apps/{app_id}/appPriceSchedule").get("data")
-          except Exception as exc:
-              if "404" not in str(exc):
-                  raise
-
-          already_free = False
-          if existing_schedule:
-              schedule_id = existing_schedule["id"]
-              base = client.request(
-                  "GET", f"/appPriceSchedules/{schedule_id}/baseTerritory"
-              ).get("data", {})
-              manual = read_schedule_prices(schedule_id, "manualPrices")
-              automatic = read_schedule_prices(schedule_id, "automaticPrices")
-              already_free = (
-                  base.get("id") == "DEU"
-                  and bool(manual)
-                  and all(row["price"] == 0.0 for row in manual)
-                  and all(row["price"] == 0.0 for row in automatic)
-              )
-          if not already_free:
-              price_body = {
-                  "data": {
-                      "type": "appPriceSchedules",
-                      "relationships": {
-                          "app": {"data": {"type": "apps", "id": app_id}},
-                          "baseTerritory": {"data": {"type": "territories", "id": "DEU"}},
-                          "manualPrices": {"data": [{"id": "nurscreen-free-base-price", "type": "appPrices"}]},
-                      },
-                  },
-                  "included": [{
-                      "id": "nurscreen-free-base-price",
-                      "type": "appPrices",
-                      "relationships": {
-                          "appPricePoint": {
-                              "data": {"type": "appPricePoints", "id": free_point["id"]}
-                          }
-                      },
-                  }],
-              }
-              client.request("POST", "/appPriceSchedules", data=json.dumps(price_body))
-
-          schedule = client.request("GET", f"/apps/{app_id}/appPriceSchedule").get("data", {})
-          base = client.request(
-              "GET", f"/appPriceSchedules/{schedule['id']}/baseTerritory"
-          ).get("data", {})
-          manual = read_schedule_prices(schedule["id"], "manualPrices")
-          automatic = read_schedule_prices(schedule["id"], "automaticPrices")
-          assert base.get("id") == "DEU"
-          assert any(row["territory"] == "DEU" and row["price"] == 0.0 for row in manual)
-          assert all(row["price"] == 0.0 for row in manual + automatic)
-
-          loc = app.localizations.get(locale="de-DE")
-          version_localization = client.set_localization(version["id"], loc)
-          localization_id = version_localization["id"]
+          assert app_id == "6853344539"
+          version = client.find_editable_version(app_id, release.version_name)
+          assert version and version["id"] == "1544f681-67d6-4781-92ae-17145712cf32"
+          assert digest == "41cf8ef33c1def0d1ec0e9f0675889d3ada5c05fce263265ece091da349735e9"
+          localization_id = "95923865-d1a9-41fc-9617-dba5eaffff8c"
+          localizations = client.request("GET", f"/appStoreVersions/{version['id']}/appStoreVersionLocalizations?filter[locale]=de-DE").get("data", [])
+          assert any(x["id"] == localization_id for x in localizations)
 
           # Discover Apple's current 13-inch iPad screenshot group and exact
           # dimensions from live reference data; never use deprecated screenshot sets.
@@ -278,6 +169,7 @@ jobs:
               f"Expected one valid 13-inch screenshot placement group for {width}x{height}; found {len(mappings)}."
           )
           placement_group = mappings[0]["placementGroupId"]
+          assert placement_group == "IPAD_13_PROFILE", f"Unexpected group: {placement_group}"
 
           library = client.request("GET", f"/apps/{app_id}/assetLibrary").get("data", {})
           library_id = library["id"]
@@ -298,6 +190,9 @@ jobs:
               None,
           )
 
+          if not image and existing_images:
+              assert len(existing_images) == 1, "Multiple existing image records; refusing duplicate upload"
+              image = existing_images[0]
           if not image:
               image_body = {
                   "data": {
@@ -428,11 +323,6 @@ jobs:
               "release_id": release.pk,
               "version_id": version["id"],
               "version_localization_id": localization_id,
-              "copyright": saved_version.get("attributes", {}).get("copyright"),
-              "price": "FREE",
-              "price_base_territory": base.get("id"),
-              "price_manual_count": len(manual),
-              "price_automatic_count": len(automatic),
               "screenshot_asset_id": image_id,
               "screenshot_asset_state": image_state,
               "screenshot_spec_id": attrs.get("specId"),

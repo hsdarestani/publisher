@@ -19,6 +19,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Verify public NūrScreen homepage and privacy policy over HTTPS
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in homepage privacy; do
+            if [[ "$target" == "homepage" ]]; then
+              url="https://quran.smarbiz.sbs/"
+              marker="NūrScreen"
+            else
+              url="https://quran.smarbiz.sbs/privacy-policy"
+              marker="Datenschutz"
+            fi
+            code="$(curl -sS -L --max-time 30 -o "/tmp/nurscreen-$target.html" -w '%{http_code}' "$url")"
+            test "$code" = "200"
+            grep -qi "$marker" "/tmp/nurscreen-$target.html"
+            echo "NURSCREEN_PUBLIC_SITE $target HTTP $code content_verified=true"
+          done
       - name: Set up Java for App Bundle manifest inspection
         uses: actions/setup-java@v5
         with:

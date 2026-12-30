@@ -22,6 +22,7 @@ concurrency:
 
 jobs:
   capture-and-upload:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Capture NūrScreen 13-inch iPad screenshot')
     runs-on: macos-26-intel
     environment: production
     timeout-minutes: 60
@@ -30,14 +31,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/checkout@v4
-        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
+        if: (github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Capture NūrScreen 13-inch iPad screenshot'))
         with:
           repository: hsdarestani/screen
           ref: f8d2a2bd7fd68564f4123b5ad956b72d1e58a8b1
           path: screen
           persist-credentials: false
       - name: Install pinned XcodeGen release binary
-        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
+        if: (github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Capture NūrScreen 13-inch iPad screenshot'))
         shell: bash
         run: |
           set -euo pipefail
@@ -55,7 +56,7 @@ jobs:
           echo "XCODEGEN=$XCODEGEN" >> "$GITHUB_ENV"
           "$XCODEGEN" --version
       - name: Generate the exact iOS project
-        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
+        if: (github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Capture NūrScreen 13-inch iPad screenshot'))
         shell: bash
         run: |
           set -euo pipefail
@@ -64,7 +65,7 @@ jobs:
           test -f NurScreen/Info.plist
           plutil -lint NurScreen/Info.plist
       - name: Build authentic simulator app from release source
-        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
+        if: (github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Capture NūrScreen 13-inch iPad screenshot'))
         shell: bash
         run: |
           set -euo pipefail
@@ -78,7 +79,7 @@ jobs:
             build
           test -d "$RUNNER_TEMP/nurscreen-simulator-build/Build/Products/Release-iphonesimulator/NurScreen.app"
       - name: Select App Store sized iPhone and iPad simulators
-        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
+        if: (github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Capture NūrScreen 13-inch iPad screenshot'))
         shell: bash
         run: |
           set -euo pipefail
@@ -95,27 +96,19 @@ jobs:
                           return d
               raise SystemExit("Required App Store simulator device not installed: " + ", ".join(candidates))
           iphone = choose(["iPhone 15 Pro Max", "iPhone 16 Pro Max", "iPhone 17 Pro Max"])
+          # Use a true 13-inch simulator only. The previously verified runner
+          # has iPad Air 13-inch (M4); no 11-inch or 12.9-inch fallback is allowed.
           ipad_candidates = [
-              "iPad (A16)",
-              "iPad Air 11-inch",
-              "iPad Pro (11-inch)",
-              "iPad Pro (12.9-inch) (6th generation)",
-              "iPad Pro (12.9-inch) (5th generation)",
-              "iPad Pro (13-inch) (M5)",
-              "iPad Pro (13-inch) (M4)",
               "iPad Air 13-inch",
+              "iPad Pro (13-inch) (M4)",
+              "iPad Pro (13-inch) (M5)",
           ]
           print("Available iPad simulators:", [d["name"] for d in devices if "ipad" in d.get("name", "").lower()])
           ipad = choose(ipad_candidates)
           ipad_name = ipad["name"]
-          if "13-inch" in ipad_name:
-              ipad_display = "APP_IPAD_PRO_13"
-          elif "12.9-inch" in ipad_name:
-              ipad_display = "APP_IPAD_PRO_3GEN_129"
-          elif "iPad Pro (11-inch)" in ipad_name:
-              ipad_display = "APP_IPAD_PRO_3GEN_11"
-          else:
-              ipad_display = "APP_IPAD_11"
+          if "13-inch" not in ipad_name:
+              raise SystemExit("Refusing to capture a non-13-inch iPad: " + ipad_name)
+          ipad_display = "APP_IPAD_PRO_13"
           iphone_display = "APP_IPHONE_69" if any(x in iphone["name"] for x in ["iPhone 16 Pro Max", "iPhone 17 Pro Max"]) else "APP_IPHONE_67"
           print("Selected iPhone:", iphone["name"], iphone["udid"], iphone_display)
           print("Selected iPad:", ipad_name, ipad["udid"], ipad_display)
@@ -128,7 +121,7 @@ jobs:
               f.write("IPAD_DISPLAY_TYPE=" + ipad_display + "\n")
           PY
       - name: Capture unmodified NūrScreen app screenshots
-        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
+        if: (github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Capture NūrScreen 13-inch iPad screenshot'))
         shell: bash
         run: |
           set -euo pipefail
@@ -165,7 +158,7 @@ jobs:
               run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=600)
               run(["xcrun", "simctl", "install", udid, os.environ["APP"]], timeout=600)
               run(["xcrun", "simctl", "launch", udid, "sbs.smarbiz.nurscreen"], timeout=600)
-              time.sleep(8)
+              time.sleep(15)
               run(["xcrun", "simctl", "io", udid, "screenshot", destination], timeout=120)
               assert os.path.isfile(destination) and os.path.getsize(destination) > 10000, label + " screenshot was not created"
               print(label + " screenshot captured: " + destination, flush=True)
@@ -184,7 +177,8 @@ jobs:
           iphone = image(os.environ["RUNNER_TEMP"] + "/nurscreen-iphone.png")
           ipad = image(os.environ["RUNNER_TEMP"] + "/nurscreen-ipad.png")
           assert (iphone["width"], iphone["height"]) in {(1290,2796),(1320,2868)}
-          assert (ipad["width"], ipad["height"]) in {(2048,2732),(2064,2752),(1668,2388),(1640,2360)}
+          assert meta["ipad"]["display_type"] == "APP_IPAD_PRO_13", "A genuine 13-inch iPad screenshot is required"
+          assert (ipad["width"], ipad["height"]) in {(2048,2732),(2064,2752)}, "Unexpected 13-inch iPad screenshot dimensions"
           meta = {
               "iphone": {**iphone, "device":os.environ["IPHONE_NAME"], "display_type":os.environ["IPHONE_DISPLAY_TYPE"]},
               "ipad": {**ipad, "device":os.environ["IPAD_NAME"], "display_type":os.environ["IPAD_DISPLAY_TYPE"]},
@@ -193,8 +187,19 @@ jobs:
           json.dump(meta, open(path,"w"), sort_keys=True)
           print("NURSCREEN_SIMULATOR_SCREENSHOTS " + json.dumps(meta, sort_keys=True))
           PY
+      - name: Preserve genuine simulator screenshots for visual verification
+        if: (github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Capture NūrScreen 13-inch iPad screenshot'))
+        uses: actions/upload-artifact@v4
+        with:
+          name: nurscreen-13-inch-ipad-capture
+          path: |
+            ${{ runner.temp }}/nurscreen-iphone.png
+            ${{ runner.temp }}/nurscreen-ipad.png
+            ${{ runner.temp }}/nurscreen-screenshot-metadata.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Transfer genuine screenshots to Publisher without exposing credentials
-        if: github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true
+        if: (github.event_name == 'workflow_dispatch' && inputs.reuse_staged != true) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Capture NūrScreen 13-inch iPad screenshot'))
         env:
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
@@ -250,6 +255,151 @@ jobs:
           store_app = client.find_app(app.bundle_id)
           app_id = store_app["id"]
           version = client.ensure_version(app_id, release.version_name)
+
+          # Owner-approved copyright text for the A+ Solution GmbH-published app.
+          copyright_text = "© 2026 A+ Solution GmbH"
+          version_record = client.request(
+              "GET",
+              f"/appStoreVersions/{version['id']}?fields[appStoreVersions]=copyright,versionString,appStoreState",
+          ).get("data", {})
+          current_copyright = version_record.get("attributes", {}).get("copyright")
+          if current_copyright not in (None, "", copyright_text):
+              raise RuntimeError(
+                  "App Store copyright is already set to a different value; refusing to overwrite it."
+              )
+          if current_copyright != copyright_text:
+              copyright_body = {
+                  "data": {
+                      "type": "appStoreVersions",
+                      "id": version["id"],
+                      "attributes": {"copyright": copyright_text},
+                  }
+              }
+              client.request(
+                  "PATCH",
+                  f"/appStoreVersions/{version['id']}",
+                  data=json.dumps(copyright_body),
+              )
+          saved_version = client.request(
+              "GET",
+              f"/appStoreVersions/{version['id']}?fields[appStoreVersions]=copyright,versionString,appStoreState",
+          ).get("data", {})
+          saved_copyright = saved_version.get("attributes", {}).get("copyright")
+          assert saved_copyright == copyright_text, "Apple did not persist the approved copyright text"
+
+          # Create or verify a permanent zero-price schedule with Germany as the
+          # base territory; Apple's automatic equalizations cover other storefronts.
+          free_points = client.request(
+              "GET",
+              f"/apps/{app_id}/appPricePoints?filter[territory]=DEU&include=territory&limit=200",
+          ).get("data", [])
+          free_point = next(
+              (
+                  item for item in free_points
+                  if float(item.get("attributes", {}).get("customerPrice", "999999")) == 0.0
+              ),
+              None,
+          )
+          assert free_point, "Apple did not return a €0.00 price point for Germany"
+
+          def schedule_prices(schedule_id, relationship):
+              payload = client.request(
+                  "GET",
+                  f"/appPriceSchedules/{schedule_id}/{relationship}?include=appPricePoint,territory&limit=200",
+              )
+              included = {
+                  (item.get("type"), item.get("id")): item
+                  for item in payload.get("included", [])
+              }
+              values = []
+              for row in payload.get("data", []):
+                  point_ref = row.get("relationships", {}).get("appPricePoint", {}).get("data", {})
+                  point_id = point_ref.get("id")
+                  point = included.get(("appPricePoints", point_id)) if point_id else None
+                  if point is None and point_id:
+                      point = client.request("GET", f"/v3/appPricePoints/{point_id}").get("data", {})
+                  if point:
+                      values.append({
+                          "price": float(point.get("attributes", {}).get("customerPrice", "999999")),
+                          "territory": point.get("relationships", {}).get("territory", {}).get("data", {}).get("id"),
+                      })
+              return values
+
+          existing_schedule = None
+          try:
+              existing_schedule = client.request(
+                  "GET", f"/apps/{app_id}/appPriceSchedule"
+              ).get("data")
+          except Exception as exc:
+              if "404" not in str(exc):
+                  raise
+
+          already_free = False
+          if existing_schedule:
+              schedule_id = existing_schedule["id"]
+              base_territory = client.request(
+                  "GET", f"/appPriceSchedules/{schedule_id}/baseTerritory"
+              ).get("data", {})
+              manual_prices = schedule_prices(schedule_id, "manualPrices")
+              automatic_prices = schedule_prices(schedule_id, "automaticPrices")
+              already_free = (
+                  base_territory.get("id") == "DEU"
+                  and bool(manual_prices)
+                  and all(item["price"] == 0.0 for item in manual_prices)
+                  and all(item["price"] == 0.0 for item in automatic_prices)
+              )
+
+          if not already_free:
+              price_body = {
+                  "data": {
+                      "type": "appPriceSchedules",
+                      "relationships": {
+                          "app": {"data": {"type": "apps", "id": app_id}},
+                          "baseTerritory": {"data": {"type": "territories", "id": "DEU"}},
+                          "manualPrices": {"data": [{"id": "nurscreen-free-base-price", "type": "appPrices"}]},
+                      },
+                  },
+                  "included": [{
+                      "id": "nurscreen-free-base-price",
+                      "type": "appPrices",
+                      "relationships": {
+                          "appPricePoint": {
+                              "data": {"type": "appPricePoints", "id": free_point["id"]}
+                          }
+                      },
+                  }],
+              }
+              client.request(
+                  "POST", "/appPriceSchedules", data=json.dumps(price_body)
+              )
+
+          verified_schedule = client.request(
+              "GET", f"/apps/{app_id}/appPriceSchedule"
+          ).get("data", {})
+          verified_base = client.request(
+              "GET", f"/appPriceSchedules/{verified_schedule['id']}/baseTerritory"
+          ).get("data", {})
+          verified_manual = schedule_prices(verified_schedule["id"], "manualPrices")
+          verified_automatic = schedule_prices(verified_schedule["id"], "automaticPrices")
+          assert verified_base.get("id") == "DEU", "App Store price base territory is not Germany"
+          assert any(item["territory"] == "DEU" and item["price"] == 0.0 for item in verified_manual), (
+              "App Store did not persist the €0.00 base price"
+          )
+          assert all(item["price"] == 0.0 for item in verified_manual + verified_automatic), (
+              "App Store price schedule contains a non-zero territory price"
+          )
+          print("NURSCREEN_APPLE_COPYRIGHT " + json.dumps({
+              "value": saved_copyright,
+              "version_id": version["id"],
+          }, sort_keys=True))
+          print("NURSCREEN_APPLE_PRICE " + json.dumps({
+              "status": "free",
+              "base_territory": verified_base.get("id"),
+              "manual_price_count": len(verified_manual),
+              "automatic_price_count": len(verified_automatic),
+              "schedule_id": verified_schedule.get("id"),
+          }, sort_keys=True))
+
           loc = app.localizations.get(locale="de-DE")
           # Complete only missing German store copy. All claims below are backed
           # by the checked-in product analysis and platform implementation.
@@ -357,6 +507,27 @@ jobs:
               if not existing_screens:
                   uploaded = client.upload_screenshot(localization_id, screenshot_set["id"], base / filename)
                   existing_screens = [uploaded]
+              delivered_screens = []
+              for item in existing_screens:
+                  screenshot_id = item["id"]
+                  state = item.get("attributes", {}).get("assetDeliveryState")
+                  for _ in range(60):
+                      if state == "COMPLETE":
+                          break
+                      if state in {"FAILED", "INVALID"}:
+                          raise RuntimeError(
+                              f"Apple screenshot {screenshot_id} delivery failed: {item.get('attributes', {}).get('assetDeliveryErrors')}"
+                          )
+                      detail = client.request("GET", f"/appScreenshots/{screenshot_id}").get("data", {})
+                      item = detail or item
+                      state = item.get("attributes", {}).get("assetDeliveryState")
+                      if state != "COMPLETE":
+                          time.sleep(5)
+                  assert state == "COMPLETE", (
+                      f"Apple screenshot {screenshot_id} did not reach COMPLETE delivery state"
+                  )
+                  delivered_screens.append(item)
+              existing_screens = delivered_screens
               return {
                   "set_id": screenshot_set["id"],
                   "screenshots": [{
@@ -367,8 +538,9 @@ jobs:
                   } for item in existing_screens],
               }
 
-          iphone_asset = save_asset("screenshot", metadata["iphone"]["display_type"], "nurscreen-iphone.png", metadata["iphone"])
+          assert metadata["ipad"]["display_type"] == "APP_IPAD_PRO_13", "Only a genuine 13-inch iPad screenshot can satisfy the remaining Apple gate"
           ipad_asset = save_asset("screenshot", metadata["ipad"]["display_type"], "nurscreen-ipad.png", metadata["ipad"])
+          iphone_asset = save_asset("screenshot", metadata["iphone"]["display_type"], "nurscreen-iphone.png", metadata["iphone"])
           # Apple currently exposes the 6.9-inch iPhone slot as APP_IPHONE_67.
           # Keep the verified device metadata while using Apple's accepted API value.
           def apple_display_type(value):

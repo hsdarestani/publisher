@@ -54,35 +54,44 @@ jobs:
           assert len(free) == 1, "Expected exactly one official German free price point"
           free_id = free[0]["id"]
           def schedule():
-              return client.request("GET", f"/apps/{app_id}/appPriceSchedule?include=manualPrices,baseTerritory,automaticPrices&fields[appPrices]=manual,startDate,endDate,appPricePoint,territory&limit[manualPrices]=200&limit[automaticPrices]=200")
-          def rows(payload, name):
-              s = payload.get("data") or {}
-              rel = s.get("relationships", {}).get(name, {})
-              if "data" not in rel:
-                  return None
-              ids = {x["id"] for x in rel["data"]}
-              included = {x["id"]:x for x in payload.get("included",[]) if x["type"]=="appPrices"}
-              assert ids <= included.keys(), f"Incomplete {name} include response"
-              return [included[i] for i in ids]
+              return client.request("GET", f"/apps/{app_id}/appPriceSchedule?include=manualPrices,baseTerritory,automaticPrices&fields[appPrices]=manual,startDate,endDate,appPricePoint,territory&limit[manualPrices]=50&limit[automaticPrices]=50")
+          def next_page(url):
+              from urllib.parse import urlparse
+              parsed = urlparse(url)
+              assert parsed.scheme == "https" and parsed.netloc == "api.appstoreconnect.apple.com" and parsed.path.startswith("/v1/")
+              return client.request("GET", parsed.path[3:] + ("?" + parsed.query if parsed.query else ""))
           def list_prices(sid, relation, payload):
+              rel = (payload.get("data") or {}).get("relationships", {}).get(relation, {})
+              included = {x["id"]:x for x in payload.get("included",[]) if x["type"]=="appPrices"}
+              ids = [x["id"] for x in rel.get("data",[])]
+              # Prefer Apple's actual relationship URL, not a constructed URL.
+              related = rel.get("links",{}).get("related")
               try:
-                  page = client.request("GET", f"/appPriceSchedules/{sid}/{relation}?include=appPricePoint,territory&fields[appPricePoints]=customerPrice&fields[territories]=currency&limit=200")
+                  if related:
+                      sep = "&" if "?" in related else "?"
+                      page = next_page(related + sep + "include=appPricePoint,territory&limit=50")
+                  else:
+                      page = client.request("GET", f"/appPriceSchedules/{sid}/{relation}?include=appPricePoint,territory&limit=50")
               except IntegrationError as exc:
                   if "Apple API 404:" not in str(exc):
                       raise
-                  data = rows(payload, relation)
-                  if data is None:
-                      raise RuntimeError(f"Apple returned 404 for {relation}; schedule did not include relationship data")
-                  return data, {}
+                  assert "data" in rel and set(ids) <= included.keys(), f"Incomplete {relation} include"
+                  assert not rel.get("links",{}).get("next"), f"Unresolved relationship pagination for {relation}"
+                  total = rel.get("meta",{}).get("paging",{}).get("total")
+                  assert total is not None and total == len(ids) or total is None and len(ids)<50, f"Cannot prove complete {relation} from include"
+                  return [included[i] for i in ids], {}
               prices = list(page.get("data", []))
-              included = {x["id"]:x for x in page.get("included",[]) if x["type"]=="appPricePoints"}
+              points = {x["id"]:x for x in page.get("included",[]) if x["type"]=="appPricePoints"}
+              seen = set()
               while page.get("links",{}).get("next"):
-                  next_url = urlparse(page["links"]["next"])
-                  assert next_url.scheme == "https" and next_url.netloc == "api.appstoreconnect.apple.com" and next_url.path.startswith("/v1/appPriceSchedules/")
-                  page = client.request("GET", next_url.path[3:] + "?" + next_url.query)
+                  url = page["links"]["next"]
+                  assert url not in seen, "Repeated pagination link"
+                  seen.add(url)
+                  page = next_page(url)
                   prices.extend(page.get("data", []))
-                  included.update({x["id"]:x for x in page.get("included",[]) if x["type"]=="appPricePoints"})
-              return prices, included
+                  points.update({x["id"]:x for x in page.get("included",[]) if x["type"]=="appPricePoints"})
+              assert len({x["id"] for x in prices}) == len(prices), "Duplicate paginated prices"
+              return prices, points
           def verify_prices(payload):
               sid = (payload.get("data") or {}).get("id")
               if not sid:

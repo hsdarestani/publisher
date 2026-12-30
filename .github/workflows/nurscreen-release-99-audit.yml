@@ -247,6 +247,23 @@ jobs:
           try:
               if app.google_account and app.google_account.configured and app.package_name:
                   client = GooglePlayClient(app.google_account)
+                  # Direct lifecycle read does not create, commit or modify a release.
+                  from google.auth.transport.requests import AuthorizedSession
+                  from apps.integrations.google_play import PUBLISH_SCOPE
+                  session = AuthorizedSession(client.credentials([PUBLISH_SCOPE]))
+                  response = session.get(
+                      f"https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{client._q(app.package_name)}/tracks/production/releases",
+                      timeout=60,
+                  )
+                  result["google_production_lifecycle"] = {"http_status": response.status_code}
+                  if response.ok:
+                      result["google_production_lifecycle"]["releases"] = [
+                          {k: item.get(k) for k in ("releaseName", "track", "activeArtifacts", "releaseLifecycleState")}
+                          for item in response.json().get("releases", [])
+                      ]
+                  else:
+                      error = response.json().get("error", {})
+                      result["google_production_lifecycle"]["error"] = {k: error.get(k) for k in ("status", "message")}
                   edit = client._open_edit(app.package_name)
                   try:
                       qpkg = client._q(app.package_name)
@@ -318,6 +335,7 @@ jobs:
                       }
                       try:
                           detail = client.request("GET", f"/appStoreVersions/{x['id']}?include=build").get("data", {})
+                          row["copyright"] = detail.get("attributes", {}).get("copyright")
                           row["attached_build_id"] = (
                               detail.get("relationships", {}).get("build", {}).get("data", {}).get("id")
                           )
@@ -433,6 +451,11 @@ jobs:
                       content_rights = app_attributes.get("contentRightsDeclaration")
                   except Exception as exc:
                       content_rights = {"read_error": str(exc)[:400]}
+                  try:
+                      placement = client.request("GET", "/appAssetLibraryPlacements/e5400019-87db-8d1b-8f3b-9c599f6d0ed5").get("data", {})
+                      result["apple_ipad13_placement"] = {"id": placement.get("id"), "state": placement.get("attributes", {}).get("state"), "group": placement.get("attributes", {}).get("placementGroup")}
+                  except Exception as exc:
+                      result["apple_ipad13_placement"] = {"read_error": str(exc)[:400]}
                   result["app_store_connect_live"] = {
                       "app_id": app_id,
                       "content_rights_declaration": content_rights,

@@ -145,10 +145,10 @@ jobs:
               "ageRatingOverrideV2": "NONE",
               "koreaAgeRatingOverride": "NONE",
           }
-          updated_age = set_age_rating_declaration(
+          set_age_rating_declaration(
               client, age_declaration["id"], nurscreen_age_rating
           )
-          saved_age = updated_age.get("attributes", {})
+          saved_age = read_age_rating_declaration(client, age_info["id"]).get("attributes", {})
           assert all(saved_age.get(key) == value for key, value in nurscreen_age_rating.items()), (
               "Apple did not persist the complete NūrScreen age-rating questionnaire"
           )

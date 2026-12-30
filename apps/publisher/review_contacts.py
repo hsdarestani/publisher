@@ -27,6 +27,13 @@ APPLE_REVIEW_CONTACTS = {
         "contactPhone": "+491727779721",
         "contactEmail": "info@aplus-solution.de",
     },
+    # NūrScreen uses the same explicitly approved A+ Solution GmbH App Review contact.
+    "nurscreen": {
+        "contactFirstName": "Ashkan",
+        "contactLastName": "Asadian",
+        "contactPhone": "+491727779721",
+        "contactEmail": "info@aplus-solution.de",
+    },
 }
 
 

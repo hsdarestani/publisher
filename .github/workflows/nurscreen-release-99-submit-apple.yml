@@ -52,6 +52,7 @@ jobs:
           assert all(approved_review_contact.get(field) for field in required_contact_fields), (
               "The approved App Review contact is not fully configured; refusing submission."
           )
+          print("NURSCREEN_APPLE_REVIEW_CONTACT configured=True")
           assert app.bundle_id == "sbs.smarbiz.nurscreen"
           assert release.version_name == "1.0.3" and int(release.build_number) == 4
 

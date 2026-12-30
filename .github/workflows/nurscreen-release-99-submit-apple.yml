@@ -40,10 +40,18 @@ jobs:
           django.setup()
           from apps.publisher.models import MobileApp, Release, Build, Job, Submission, AppAsset
           from apps.publisher.tasks import enqueue_job
+          from apps.publisher.review_contacts import apple_review_contact
           from apps.integrations.apple_store import AppleStoreClient
 
           app = MobileApp.objects.get(pk=7)
           release = Release.objects.get(pk=99, app=app)
+          approved_review_contact = apple_review_contact(app)
+          required_contact_fields = (
+              "contactFirstName", "contactLastName", "contactPhone", "contactEmail"
+          )
+          assert all(approved_review_contact.get(field) for field in required_contact_fields), (
+              "The approved App Review contact is not fully configured; refusing submission."
+          )
           assert app.bundle_id == "sbs.smarbiz.nurscreen"
           assert release.version_name == "1.0.3" and int(release.build_number) == 4
 

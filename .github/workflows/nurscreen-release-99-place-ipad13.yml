@@ -193,6 +193,7 @@ jobs:
           if not image and existing_images:
               assert len(existing_images) == 1, "Multiple existing image records; refusing duplicate upload"
               image = existing_images[0]
+          assert image, "Existing image not found; verification-only run refuses new upload"
           if not image:
               image_body = {
                   "data": {
@@ -281,6 +282,7 @@ jobs:
               ),
               None,
           )
+          assert placement, "Existing placement not found; verification-only run refuses new placement"
           if not placement:
               placement_body = {
                   "data": {
@@ -314,7 +316,7 @@ jobs:
           assert placement_attrs.get("placementType") == "APP_SCREENSHOT"
           assert placement_attrs.get("placementGroup") == placement_group
           assert placement_attrs.get("state") in {
-              "PARENT_PREPARE_FOR_SUBMISSION", "PARENT_READY_FOR_REVIEW",
+              "ACTIVE", "PARENT_PREPARE_FOR_SUBMISSION", "PARENT_READY_FOR_REVIEW",
               "PARENT_WAITING_FOR_REVIEW", "PARENT_IN_REVIEW", "PARENT_APPROVED",
           }, f"Unexpected screenshot placement state: {placement_attrs.get('state')}"
 

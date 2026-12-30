@@ -261,12 +261,22 @@ jobs:
                   app_id = record["id"]
                   versions = client.list_versions(app_id)
                   builds_live = client.list_builds(app_id, build_number=release.build_number)
-                  version_rows = [{
-                      "id": x.get("id"),
-                      "version": x.get("attributes", {}).get("versionString"),
-                      "state": x.get("attributes", {}).get("appStoreState") or x.get("attributes", {}).get("appVersionState"),
-                      "platform": x.get("attributes", {}).get("platform"),
-                  } for x in versions]
+                  version_rows = []
+                  for x in versions:
+                      row = {
+                          "id": x.get("id"),
+                          "version": x.get("attributes", {}).get("versionString"),
+                          "state": x.get("attributes", {}).get("appStoreState") or x.get("attributes", {}).get("appVersionState"),
+                          "platform": x.get("attributes", {}).get("platform"),
+                      }
+                      try:
+                          detail = client.request("GET", f"/appStoreVersions/{x['id']}?include=build").get("data", {})
+                          row["attached_build_id"] = (
+                              detail.get("relationships", {}).get("build", {}).get("data", {}).get("id")
+                          )
+                      except Exception as exc:
+                          row["build_relationship_read_error"] = str(exc)[:400]
+                      version_rows.append(row)
                   submission_rows = []
                   for state in ("READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW", "UNRESOLVED_ISSUES", "CANCELING", "COMPLETING", "COMPLETE"):
                       try:
@@ -283,6 +293,7 @@ jobs:
                       except Exception as exc:
                           submission_rows.append({"query_state": state, "read_error": str(exc)[:500]})
                   version_localizations = {}
+                  review_detail_rows = []
                   for version in versions:
                       version_locs = client.request(
                           "GET",
@@ -304,6 +315,13 @@ jobs:
                                   "id": screenshot_set.get("id"),
                                   "display_type": screenshot_set.get("attributes", {}).get("screenshotDisplayType"),
                                   "screenshot_count": len(screenshots),
+                                  "screenshots": [{
+                                      "id": shot.get("id"),
+                                      "file_name": shot.get("attributes", {}).get("fileName"),
+                                      "delivery_state": (shot.get("attributes", {}).get("assetDeliveryState") or {}).get("state"),
+                                      "errors": (shot.get("attributes", {}).get("assetDeliveryState") or {}).get("errors") or [],
+                                      "warnings": (shot.get("attributes", {}).get("assetDeliveryState") or {}).get("warnings"),
+                                  } for shot in screenshots],
                               })
                           attrs = loc.get("attributes", {})
                           loc_rows.append({
@@ -314,6 +332,29 @@ jobs:
                               "screenshot_sets": set_rows,
                           })
                       version_localizations[version["id"]] = loc_rows
+                      try:
+                          review_detail = client.request(
+                              "GET",
+                              f"/appStoreVersions/{version['id']}/appStoreReviewDetail",
+                          ).get("data") or {}
+                          review_attrs = review_detail.get("attributes", {})
+                          review_detail_rows.append({
+                              "app_store_version_id": version["id"],
+                              "id": review_detail.get("id"),
+                              "contact_first_name_present": bool(review_attrs.get("contactFirstName")),
+                              "contact_last_name_present": bool(review_attrs.get("contactLastName")),
+                              "contact_phone_present": bool(review_attrs.get("contactPhone")),
+                              "contact_email_present": bool(review_attrs.get("contactEmail")),
+                              "demo_account_required": review_attrs.get("demoAccountRequired"),
+                              "demo_account_name_present": bool(review_attrs.get("demoAccountName")),
+                              "demo_account_password_present": bool(review_attrs.get("demoAccountPassword")),
+                              "notes_present": bool(review_attrs.get("notes")),
+                          })
+                      except Exception as exc:
+                          review_detail_rows.append({
+                              "app_store_version_id": version["id"],
+                              "read_error": str(exc)[:400],
+                          })
                   app_info_rows = []
                   try:
                       infos = client.request("GET", f"/apps/{app_id}/appInfos?limit=50").get("data", [])
@@ -350,6 +391,7 @@ jobs:
                       "content_rights_declaration": content_rights,
                       "app_infos": app_info_rows,
                       "version_localizations": version_localizations,
+                      "review_details": review_detail_rows,
                       "versions": version_rows,
                       "builds": [{
                           "id": x.get("id"),
@@ -357,6 +399,15 @@ jobs:
                           "processing_state": x.get("attributes", {}).get("processingState"),
                           "uploaded_date": x.get("attributes", {}).get("uploadedDate"),
                           "expired": x.get("attributes", {}).get("expired"),
+                      } for x in builds_live],
+                      "build_export_compliance": [{
+                          "id": x.get("id"),
+                          "uses_non_exempt_encryption": (
+                              client.request(
+                                  "GET",
+                                  f"/builds/{x['id']}?fields[builds]=usesNonExemptEncryption",
+                              ).get("data", {}).get("attributes", {}).get("usesNonExemptEncryption")
+                          ),
                       } for x in builds_live],
                       "review_submissions": submission_rows,
                   }

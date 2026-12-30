@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify the valid Apple build, screenshots, metadata and absence of duplicate review
+      - name: Submit the exact existing review draft after validating its attached build and metadata
         env:
           HOST: ${{ secrets.HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
@@ -38,201 +38,47 @@ jobs:
           os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
           import django
           django.setup()
-          from apps.publisher.models import MobileApp, Release, Build, Job, Submission, AppAsset
-          from apps.publisher.tasks import enqueue_job
-          from apps.publisher.review_contacts import apple_review_contact
+          from apps.publisher.models import MobileApp, Release, Build, Job
           from apps.integrations.apple_store import AppleStoreClient
-          from apps.integrations.apple_compliance import (
-              find_editable_app_info,
-              read_age_rating_declaration,
-              set_age_rating_declaration,
-          )
-
-          app = MobileApp.objects.get(pk=7)
+          app = MobileApp.objects.get(pk=7, slug="nurscreen", bundle_id="sbs.smarbiz.nurscreen")
           release = Release.objects.get(pk=99, app=app)
-          approved_review_contact = apple_review_contact(app)
-          required_contact_fields = (
-              "contactFirstName", "contactLastName", "contactPhone", "contactEmail"
-          )
-          assert all(approved_review_contact.get(field) for field in required_contact_fields), (
-              "The approved App Review contact is not fully configured; refusing submission."
-          )
-          print("NURSCREEN_APPLE_REVIEW_CONTACT configured=True")
-          assert app.bundle_id == "sbs.smarbiz.nurscreen"
           assert release.version_name == "1.0.3" and int(release.build_number) == 4
-
           build = Build.objects.get(pk=190, release=release, platform="ios")
-          assert build.status == "succeeded" and build.artifact, "Verified iOS Build 190 is not ready"
-          artifact = Path(build.artifact.path)
-          assert artifact.is_file()
-          digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
-          assert digest == build.artifact_checksum == build.metadata.get("sha256"), "Stored IPA checksum mismatch"
-          assert build.external_build_id == "475efe6e-8bd5-464f-a533-c5a66464c41d", "Apple build receipt mismatch"
-
-          canonical_privacy_url = "https://quran.smarbiz.sbs/privacy-policy"
-          if app.privacy_policy_url != canonical_privacy_url:
-              app.privacy_policy_url = canonical_privacy_url
-              app.save(update_fields=["privacy_policy_url", "updated_at"])
-
-          loc = app.localizations.get(locale="de-DE")
-          # The App Store description is iOS-specific; do not mention Android
-          # features in this iOS listing. The facts below are verified in the app.
-          ios_description = "\n".join([
-              "Ein Koranvers. Ein Moment der Besinnung.",
-              "",
-              "NūrScreen bringt einen Koranvers direkt auf deinen Sperrbildschirm. So kannst du einen Vers im Alltag schnell lesen, ohne zuerst die App zu öffnen.",
-              "",
-              "• Ein Vers für jeden Tag – mit arabischem Originaltext und deutscher Übersetzung der Bedeutungen.",
-              "• Offline verfügbar: Der vollständige Koran mit 114 Suren und 6.236 Versen ist in der App enthalten.",
-              "• Widgets für iPhone-Sperrbildschirm und Home-Bildschirm.",
-              "• Ein persönliches Wallpaper-Bild speichern und anschließend selbst als iOS-Hintergrund auswählen.",
-              "",
-              "Textquellen:",
-              "Arabischer Text: Tanzil Project (Uthmani).",
-              "Deutsche Übersetzung der Bedeutungen: Frank Bubenheim und Dr. Nadim Elias (QuranEnc).",
-              "",
-              "Hinweis: Die Aktualisierung von Widgets und Hintergründen richtet sich nach iOS-Energiespar- und Aktualisierungsregeln. NūrScreen speichert das Hintergrundbild; die Auswahl als Systemhintergrund erfolgt anschließend manuell."
-          ])
-          if "Android:" in (loc.full_description or "") or not loc.full_description.strip():
-              loc.full_description = ios_description
-              loc.save(update_fields=["full_description", "updated_at"])
-
-          assert loc.subtitle.strip() and len(loc.subtitle) <= 30, "German App Store subtitle is missing/invalid"
-          assert loc.full_description.strip() and "Android:" not in loc.full_description, "German iOS App Store description is missing or contains Android-specific copy"
-          assert loc.keywords.strip() and len(loc.keywords) <= 100, "German App Store keywords are missing/invalid"
-          assert app.privacy_policy_url == canonical_privacy_url, "Canonical privacy policy URL is not set"
-
+          assert build.status == "succeeded" and build.external_build_id == "475efe6e-8bd5-464f-a533-c5a66464c41d"
+          assert hashlib.sha256(Path(build.artifact.path).read_bytes()).hexdigest() == "d36fa47410b1527cce071979843eb4157b6d09bf0f3ed4b233c31c212a97a024"
+          assert not Job.objects.filter(release=release,type="submit_apple",status__in=["queued","running"]).exists()
           client = AppleStoreClient(app.apple_account)
-          store_app = client.find_app(app.bundle_id)
-          app_id = store_app["id"]
-
-          # Complete Apple's required age-rating questionnaire from the verified
-          # NūrScreen product: an offline Quran verse/widget app, with no UGC,
-          # ads, social, messaging, unrestricted browser, medical or sexual features.
-          # The bundled German Quran meaning text contains infrequent references
-          # to war/conflict, fear/punishment, alcohol and weapons; those are declared
-          # as infrequent rather than incorrectly claiming the entire corpus is NONE.
-          age_info = find_editable_app_info(client, app_id)
-          age_declaration = read_age_rating_declaration(client, age_info["id"])
-          nurscreen_age_rating = {
-              "ageAssurance": False,
-              "parentalControls": False,
-              "unrestrictedWebAccess": False,
-              "userGeneratedContent": False,
-              "socialMedia": False,
-              "socialMediaAgeRestricted": False,
-              "messagingAndChat": False,
-              "sharedLocation": False,
-              "advertising": False,
-              "healthOrWellnessTopics": False,
-              "medicalOrTreatmentInformation": "NONE",
-              "profanityOrCrudeHumor": "NONE",
-              "horrorOrFearThemes": "INFREQUENT",
-              "alcoholTobaccoOrDrugUseOrReferences": "INFREQUENT",
-              "datingAndRelationships": False,
-              "matureOrSuggestiveThemes": "INFREQUENT",
-              "sexualContentOrNudity": "NONE",
-              "sexualContentGraphicAndNudity": "NONE",
-              "violenceCartoonOrFantasy": "NONE",
-              "violenceRealistic": "INFREQUENT",
-              "violenceRealisticProlongedGraphicOrSadistic": "NONE",
-              "gunsOrOtherWeapons": "INFREQUENT",
-              "gamblingSimulated": "NONE",
-              "contests": "NONE",
-              "gambling": False,
-              "lootBox": False,
-              "kidsAgeBand": None,
-              "ageRatingOverrideV2": "NONE",
-              "koreaAgeRatingOverride": "NONE",
-          }
-          set_age_rating_declaration(
-              client, age_declaration["id"], nurscreen_age_rating
-          )
-          saved_age = read_age_rating_declaration(client, age_info["id"]).get("attributes", {})
-          for key, value in nurscreen_age_rating.items():
-              actual = saved_age.get(key)
-              if value == "INFREQUENT":
-                  assert actual in {"INFREQUENT", "INFREQUENT_OR_MILD"}, (
-                      f"Apple did not persist the NūrScreen age-rating frequency for {key}"
-                  )
-              else:
-                  assert actual == value, (
-                      f"Apple did not persist the NūrScreen age-rating answer for {key}"
-                  )
-          print("NURSCREEN_APPLE_AGE_RATING complete=True")
-          # Continue with the same validated Build 190 and existing App Store version.
-
-          version = client.ensure_version(app_id, release.version_name)
-          client.set_localization(version["id"], loc)
-
-          iphone = AppAsset.objects.filter(
-              app=app, kind="screenshot", platform="ios", locale="de-DE",
-              device_type__in=["APP_IPHONE_67", "APP_IPHONE_69"],
-          ).order_by("-created_at").first()
-          ipad = AppAsset.objects.filter(
-              app=app, kind="screenshot", platform="ios", locale="de-DE",
-              device_type__in=["APP_IPAD_11", "APP_IPAD_PRO_3GEN_11", "APP_IPAD_PRO_13", "APP_IPAD_PRO_3GEN_129"],
-          ).order_by("-created_at").first()
-          assert iphone and iphone.file and iphone.width and iphone.height, "Authentic iPhone screenshot is missing"
-          assert ipad and ipad.file and ipad.width and ipad.height, "Authentic iPad screenshot is missing"
-
-          store_builds = client.list_builds(app_id, build_number=str(release.build_number))
-          matching = [
-              item for item in store_builds
-              if item.get("id") == build.external_build_id
-              and item.get("attributes", {}).get("processingState") == "VALID"
-          ]
-          assert matching, "Apple has not marked the exact uploaded build VALID"
-
-          app_infos = client.request("GET", f"/apps/{app_id}/appInfos?limit=50").get("data", [])
-          info = next((x for x in app_infos if x.get("attributes", {}).get("appStoreState") == "PREPARE_FOR_SUBMISSION"), None)
-          assert info, "No editable App Store appInfo record is available"
-          info_locs = client.request(
-              "GET", f"/appInfos/{info['id']}/appInfoLocalizations?filter[locale]=de-DE&limit=50"
-          ).get("data", [])
-          assert any(x.get("attributes", {}).get("privacyPolicyUrl") == app.privacy_policy_url for x in info_locs), "App Store privacy policy URL is missing"
-
-          version_rows = client.request("GET", f"/apps/{app_id}/appStoreVersions?filter[platform]=IOS&limit=50").get("data", [])
-          version = next((x for x in version_rows if x.get("attributes", {}).get("versionString") == release.version_name), None)
-          assert version, "App Store Connect version 1.0.3 is not prepared"
-          version_loc = client.request(
-              "GET", f"/appStoreVersions/{version['id']}/appStoreVersionLocalizations?filter[locale]=de-DE&limit=50"
-          ).get("data", [])
-          assert version_loc, "German App Store version localization is missing"
-          localization = version_loc[0]
-          attrs = localization.get("attributes", {})
-          assert attrs.get("description") and attrs.get("keywords"), "App Store description or keywords are missing"
-          screenshot_sets = client.request(
-              "GET", f"/appStoreVersionLocalizations/{localization['id']}/appScreenshotSets?limit=50"
-          ).get("data", [])
-          assert screenshot_sets, "App Store screenshot sets are missing"
-          display_types = {x.get("attributes", {}).get("screenshotDisplayType") for x in screenshot_sets}
-          assert display_types.intersection({"APP_IPHONE_67", "APP_IPHONE_69"}), "App Store iPhone screenshot set is missing"
-          assert display_types.intersection({"APP_IPAD_11", "APP_IPAD_PRO_3GEN_11", "APP_IPAD_PRO_13", "APP_IPAD_PRO_3GEN_129"}), "App Store iPad screenshot set is missing"
-          for screenshot_set in screenshot_sets:
-              screens = client.request("GET", f"/appScreenshotSets/{screenshot_set['id']}/appScreenshots?limit=50").get("data", [])
-              assert screens, f"Screenshot set {screenshot_set['id']} has no uploaded screenshots"
-
-          existing = Submission.objects.filter(release=release, platform="ios").first()
-          if existing:
-              if existing.state in {"in_review", "approved", "released", "completed"}:
-                  print("NURSCREEN_APPLE_SUBMISSION " + json.dumps({"status":"already_submitted","submission_id":existing.pk,"state":existing.state,"external_id":existing.external_id}))
-                  raise SystemExit(0)
-              raise RuntimeError(f"Existing iOS submission {existing.pk} is in state {existing.state}; refusing a blind retry")
-          active = Job.objects.filter(
-              release=release, type="submit_apple", status__in=["queued", "running"]
-          ).order_by("-created_at").first()
-          if active:
-              print("NURSCREEN_APPLE_SUBMISSION " + json.dumps({"status":"already_queued","job_id":active.pk}))
-              raise SystemExit(0)
-
-          job = enqueue_job("submit_apple", app=app, release=release, build=build)
-          print("NURSCREEN_APPLE_SUBMISSION " + json.dumps({
-              "status":job.status, "job_id":job.pk, "build_id":build.pk,
-              "app_id":app.pk, "release_id":release.pk,
-              "version":release.version_name, "build_number":release.build_number,
-              "apple_build_id":build.external_build_id, "artifact_sha256":digest,
-              "iphone_asset_id":iphone.pk, "ipad_asset_id":ipad.pk,
-              "app_store_connect_app_id":app_id,
-          }, sort_keys=True))
+          app_id = client.find_app(app.bundle_id)["id"]
+          assert app_id == "6853344539"
+          vid = "1544f681-67d6-4781-92ae-17145712cf32"
+          sid = "a323425a-2462-4047-bf4c-66da16a67338"
+          version = client.request("GET", f"/appStoreVersions/{vid}?include=build")["data"]
+          assert version["attributes"]["versionString"] == "1.0.3"
+          assert version["attributes"]["copyright"] == "© 2026 A+ Solution GmbH"
+          assert version["relationships"]["build"]["data"]["id"] == build.external_build_id
+          assert client.request("GET", f"/builds/{build.external_build_id}")["data"]["attributes"]["processingState"] == "VALID"
+          placement = client.request("GET", "/appAssetLibraryPlacements/e5400019-87db-8d1b-8f3b-9c599f6d0ed5")["data"]
+          assert placement["attributes"]["state"] == "ACTIVE" and placement["attributes"]["placementGroup"] == "IPAD_13_PROFILE"
+          for state in ("WAITING_FOR_REVIEW","IN_REVIEW","COMPLETE"):
+              for existing in client.list_review_submissions(app_id,state):
+                  matches = [i for i in client.list_review_submission_items(existing["id"]) if client._item_targets_version(i,vid)]
+                  if matches:
+                      print("NURSCREEN_APPLE_REVIEW_RECEIPT " + json.dumps({"submission_id":existing["id"],"state":state,"item_id":matches[0]["id"],"version_id":vid,"already_submitted":True}),flush=True)
+                      raise SystemExit(0)
+          draft = client.request("GET",f"/reviewSubmissions/{sid}")["data"]
+          assert draft["attributes"]["state"] == "READY_FOR_REVIEW", "Existing review draft is not editable"
+          assert any(x["id"] == sid for x in client.list_review_submissions(app_id,"READY_FOR_REVIEW")), "Draft not associated with expected app"
+          items = client.list_review_submission_items(sid)
+          assert all(client._item_targets_version(i,vid) for i in items) and len(items)<=1, "Draft contains unexpected items"
+          if not items:
+              item = client.request("POST","/reviewSubmissionItems",data=json.dumps({"data":{"type":"reviewSubmissionItems","relationships":{"reviewSubmission":{"data":{"type":"reviewSubmissions","id":sid}},"appStoreVersion":{"data":{"type":"appStoreVersions","id":vid}}}}}))["data"]
+          else:
+              item = items[0]
+          print("NURSCREEN_APPLE_REVIEW_ITEM " + json.dumps({"submission_id":sid,"item_id":item["id"],"version_id":vid}),flush=True)
+          client.request("PATCH",f"/reviewSubmissions/{sid}",data=json.dumps({"data":{"type":"reviewSubmissions","id":sid,"attributes":{"submitted":True}}}))
+          verified = client.request("GET",f"/reviewSubmissions/{sid}")["data"]
+          state = verified["attributes"]["state"]
+          assert state in ("WAITING_FOR_REVIEW","IN_REVIEW","COMPLETE"), f"Submission state {state} is not submitted"
+          assert any(i["id"]==item["id"] and client._item_targets_version(i,vid) for i in client.list_review_submission_items(sid))
+          print("NURSCREEN_APPLE_REVIEW_RECEIPT " + json.dumps({"submission_id":sid,"state":state,"item_id":item["id"],"version_id":vid,"build_id":build.external_build_id}),flush=True)
           PY

@@ -183,7 +183,12 @@ jobs:
                   "ios_command": (app.build_config or {}).get("ios_command", ""),
                   "ios_artifact": (app.build_config or {}).get("ios_artifact", ""),
                   "privacy_policy_url": app.privacy_policy_url, "support_url": app.support_url,
-                  "google_account": {"configured": bool(app.google_account and app.google_account.configured), "status": app.google_account.status if app.google_account else None},
+                  "google_account": {
+                      "configured": bool(app.google_account and app.google_account.configured),
+                      "status": app.google_account.status if app.google_account else None,
+                      "name": app.google_account.name if app.google_account else None,
+                      "organization": app.google_account.organization if app.google_account else None,
+                  },
                   "apple_account": {"configured": bool(app.apple_account and app.apple_account.configured), "status": app.apple_account.status if app.apple_account else None},
               },
               "release": {
@@ -228,8 +233,17 @@ jobs:
                   edit = client._open_edit(app.package_name)
                   try:
                       qpkg = client._q(app.package_name)
+                      listed_tracks = client._edit_request(
+                          edit, "GET",
+                          f"/applications/{qpkg}/edits/{edit.edit_id}/tracks",
+                      ).get("tracks", [])
+                      track_names = sorted(
+                          {item.get("track") for item in listed_tracks if item.get("track")}
+                          | {release.android_track, "production"}
+                      )
                       track_rows = {}
-                      for track_name in sorted(set([release.android_track, "production"])):
+                      tester_rows = {}
+                      for track_name in track_names:
                           try:
                               track_rows[track_name] = client._edit_request(
                                   edit, "GET",
@@ -240,10 +254,26 @@ jobs:
                                   track_rows[track_name] = {"not_found": True}
                               else:
                                   raise
+                          try:
+                              testers = client._edit_request(
+                                  edit, "GET",
+                                  f"/applications/{qpkg}/edits/{edit.edit_id}/testers/{client._q(track_name)}",
+                              )
+                              tester_rows[track_name] = {
+                                  "google_group_count": len(testers.get("googleGroups", [])),
+                                  "email_tester_count": len(testers.get("googleEmailAddresses", [])),
+                              }
+                          except Exception as exc:
+                              if "404" in str(exc):
+                                  tester_rows[track_name] = {"not_found": True}
+                              else:
+                                  tester_rows[track_name] = {"read_error": str(exc)[:500]}
                       bundles = client._edit_request(edit, "GET", f"/applications/{qpkg}/edits/{edit.edit_id}/bundles")
                       result["google_play_live"] = {
                           "configured_track": release.android_track,
+                          "track_names": track_names,
                           "tracks": track_rows,
+                          "testers": tester_rows,
                           "bundles": [{
                               k: x.get(k) for k in ("versionCode", "sha1", "sha256") if k in x
                           } for x in bundles.get("bundles", [])],
@@ -366,7 +396,7 @@ jobs:
                           try:
                               rating = client.request("GET", f"/appInfos/{info['id']}/ageRatingDeclaration").get("data", {})
                               row["age_rating_declaration_id"] = rating.get("id")
-                              row["age_rating_attributes_present"] = bool(rating.get("attributes"))
+                              row["age_rating_attributes"] = rating.get("attributes", {})
                           except Exception as exc:
                               row["age_rating_read_error"] = str(exc)[:400]
                           try:

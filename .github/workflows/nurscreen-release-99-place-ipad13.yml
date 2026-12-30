@@ -43,16 +43,16 @@ jobs:
           test "$actual" = "$expected"
       - name: Upload and place the genuine 13-inch iPad simulator screenshot using Apple's current App Asset Library API
         env:
-          HOST: \${{ secrets.HOST }}
-          SSH_PORT: \${{ secrets.SSH_PORT }}
-          KEY: \${{ secrets.SSH_PRIVATE_KEY }}
-          PASSPHRASE: \${{ secrets.SSH_KEY_PASSPHRASE }}
-          HOST_FINGERPRINT: \${{ secrets.SSH_HOST_FINGERPRINT }}
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
         shell: bash
         run: |
           set -euo pipefail
           source ops/taskservice/publisher-ssh.sh
-          "\${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+          "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
             'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
           import os, json, time, hashlib, struct
           from pathlib import Path

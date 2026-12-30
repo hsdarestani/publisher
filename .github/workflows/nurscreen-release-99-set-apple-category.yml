@@ -1,0 +1,87 @@
+name: NūrScreen release 99 set App Store category
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nurscreen-release-99-set-apple-category.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  category:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Set NūrScreen App Store category')
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set the missing primary category to Reference without changing the binary or assets
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
+          import os, json
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          import django
+          django.setup()
+          from apps.publisher.models import MobileApp
+          from apps.integrations.apple_store import AppleStoreClient
+
+          app = MobileApp.objects.get(pk=7)
+          assert app.slug == "nurscreen" and app.bundle_id == "sbs.smarbiz.nurscreen"
+          client = AppleStoreClient(app.apple_account)
+          record = client.find_app(app.bundle_id)
+          app_id = record["id"]
+          info = next(
+              (item for item in client.request("GET", f"/apps/{app_id}/appInfos?limit=50").get("data", [])
+               if (item.get("attributes", {}).get("appStoreState") or item.get("attributes", {}).get("state")) == "PREPARE_FOR_SUBMISSION"),
+              None,
+          )
+          assert info, "Editable App Store app info is missing"
+          categories = client.request(
+              "GET", "/appCategories?filter[platforms]=IOS&limit=200"
+          ).get("data", [])
+          reference = next((item for item in categories if item.get("id") == "REFERENCE"), None)
+          assert reference, "Apple's iOS Reference category was not returned"
+          current = client.request(
+              "GET", f"/appInfos/{info['id']}/primaryCategory"
+          ).get("data")
+          if current and current.get("id") != "REFERENCE":
+              raise RuntimeError(f"App already has primary category {current.get('id')}; refusing to overwrite it.")
+          if not current:
+              body = {
+                  "data": {
+                      "type": "appInfos",
+                      "id": info["id"],
+                      "relationships": {
+                          "primaryCategory": {
+                              "data": {"type": "appCategories", "id": "REFERENCE"}
+                          }
+                      },
+                  }
+              }
+              client.request("PATCH", f"/appInfos/{info['id']}", data=json.dumps(body))
+          saved = client.request(
+              "GET", f"/appInfos/{info['id']}/primaryCategory"
+          ).get("data") or {}
+          assert saved.get("id") == "REFERENCE", "Apple did not persist the Reference category"
+          print("NURSCREEN_APPLE_PRIMARY_CATEGORY " + json.dumps({
+              "app_store_connect_app_id": app_id,
+              "app_info_id": info["id"],
+              "primary_category": saved.get("id"),
+              "category_platforms": reference.get("attributes", {}).get("platforms"),
+          }, sort_keys=True))
+          PY

@@ -1,0 +1,425 @@
+name: NūrScreen release 99 place 13-inch iPad screenshot
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nurscreen-release-99-place-ipad13.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  place:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Place NūrScreen 13-inch screenshot in App Asset Library')
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Upload and place the genuine 13-inch iPad simulator screenshot using Apple's current App Asset Library API
+        env:
+          HOST: \${{ secrets.HOST }}
+          SSH_PORT: \${{ secrets.SSH_PORT }}
+          KEY: \${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: \${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: \${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "\${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
+          import os, json, time, hashlib, struct
+          from pathlib import Path
+          from urllib.parse import quote
+          import requests
+
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          import django
+          django.setup()
+
+          from django.core.files.base import ContentFile
+          from apps.publisher.models import MobileApp, Release, AppAsset
+          from apps.integrations.apple_store import AppleStoreClient
+
+          app = MobileApp.objects.get(pk=7)
+          release = Release.objects.get(pk=99, app=app)
+          assert app.slug == "nurscreen" and app.bundle_id == "sbs.smarbiz.nurscreen"
+          assert release.version_name == "1.0.3" and int(release.build_number) == 4
+
+          staged = Path("/tmp/nurscreen-asc-assets/nurscreen-ipad.png")
+          asset = None
+          for attempt in range(120):
+              asset = AppAsset.objects.filter(
+                  app=app, kind="screenshot", platform="ios", locale="de-DE",
+                  device_type="APP_IPAD_PRO_13",
+              ).order_by("-created_at").first()
+              if asset and asset.file and Path(asset.file.path).is_file():
+                  staged = Path(asset.file.path)
+                  break
+              if staged.is_file() and staged.stat().st_size > 10000:
+                  break
+              time.sleep(15)
+          assert staged.is_file() and staged.stat().st_size > 10000, (
+              "The genuine 13-inch simulator screenshot was not staged by the capture workflow."
+          )
+
+          raw = staged.read_bytes()
+          assert raw[:8] == b"\x89PNG\r\n\x1a\n", "The staged screenshot is not a PNG file."
+          width, height = struct.unpack(">II", raw[16:24])
+          assert (width, height) in {(2064, 2752), (2048, 2732)}, (
+              f"Screenshot dimensions {width}x{height} are not an accepted 13-inch iPad size."
+          )
+          digest = hashlib.sha256(raw).hexdigest()
+
+          if not asset:
+              asset = AppAsset(
+                  app=app, kind="screenshot", platform="ios", locale="de-DE",
+                  device_type="APP_IPAD_PRO_13", sort_order=0,
+                  width=width, height=height,
+              )
+              asset.file.save("nurscreen-ipad-13.png", ContentFile(raw), save=True)
+              asset.checksum = digest
+              asset.save(update_fields=["checksum"])
+          else:
+              assert asset.checksum == digest, (
+                  "Publisher's existing 13-inch screenshot record differs from the staged simulator capture."
+              )
+
+          client = AppleStoreClient(app.apple_account)
+          store_app = client.find_app(app.bundle_id)
+          app_id = store_app["id"]
+
+          # Ensure the already approved copyright and free price are present,
+          # without overwriting any different pre-existing copyright declaration.
+          copyright_text = "© 2026 A+ Solution GmbH"
+          version = client.ensure_version(app_id, release.version_name)
+          version_record = client.request(
+              "GET",
+              f"/appStoreVersions/{version['id']}?fields[appStoreVersions]=copyright,versionString,appStoreState",
+          ).get("data", {})
+          current_copyright = version_record.get("attributes", {}).get("copyright")
+          if current_copyright not in (None, "", copyright_text):
+              raise RuntimeError("App Store copyright is already set to a different value.")
+          if current_copyright != copyright_text:
+              client.request(
+                  "PATCH", f"/appStoreVersions/{version['id']}",
+                  data=json.dumps({
+                      "data": {
+                          "type": "appStoreVersions",
+                          "id": version["id"],
+                          "attributes": {"copyright": copyright_text},
+                      }
+                  }),
+              )
+          saved_version = client.request(
+              "GET",
+              f"/appStoreVersions/{version['id']}?fields[appStoreVersions]=copyright,versionString,appStoreState",
+          ).get("data", {})
+          assert saved_version.get("attributes", {}).get("copyright") == copyright_text
+
+          free_points = client.request(
+              "GET",
+              f"/apps/{app_id}/appPricePoints?filter[territory]=DEU&include=territory&limit=200",
+          ).get("data", [])
+          free_point = next(
+              (p for p in free_points if float(p.get("attributes", {}).get("customerPrice", "999999")) == 0.0),
+              None,
+          )
+          assert free_point, "Apple did not return a €0.00 price point for Germany."
+
+          def read_schedule_prices(schedule_id, relation):
+              payload = client.request(
+                  "GET",
+                  f"/appPriceSchedules/{schedule_id}/{relation}?include=appPricePoint,territory&limit=200",
+              )
+              included = {
+                  (row.get("type"), row.get("id")): row
+                  for row in payload.get("included", [])
+              }
+              prices = []
+              for row in payload.get("data", []):
+                  point_id = row.get("relationships", {}).get("appPricePoint", {}).get("data", {}).get("id")
+                  point = included.get(("appPricePoints", point_id)) if point_id else None
+                  if point is None and point_id:
+                      point = client.request("GET", f"/v3/appPricePoints/{point_id}").get("data", {})
+                  if point:
+                      prices.append({
+                          "price": float(point.get("attributes", {}).get("customerPrice", "999999")),
+                          "territory": point.get("relationships", {}).get("territory", {}).get("data", {}).get("id"),
+                      })
+              return prices
+
+          existing_schedule = None
+          try:
+              existing_schedule = client.request("GET", f"/apps/{app_id}/appPriceSchedule").get("data")
+          except Exception as exc:
+              if "404" not in str(exc):
+                  raise
+
+          already_free = False
+          if existing_schedule:
+              schedule_id = existing_schedule["id"]
+              base = client.request(
+                  "GET", f"/appPriceSchedules/{schedule_id}/baseTerritory"
+              ).get("data", {})
+              manual = read_schedule_prices(schedule_id, "manualPrices")
+              automatic = read_schedule_prices(schedule_id, "automaticPrices")
+              already_free = (
+                  base.get("id") == "DEU"
+                  and bool(manual)
+                  and all(row["price"] == 0.0 for row in manual)
+                  and all(row["price"] == 0.0 for row in automatic)
+              )
+          if not already_free:
+              price_body = {
+                  "data": {
+                      "type": "appPriceSchedules",
+                      "relationships": {
+                          "app": {"data": {"type": "apps", "id": app_id}},
+                          "baseTerritory": {"data": {"type": "territories", "id": "DEU"}},
+                          "manualPrices": {"data": [{"id": "nurscreen-free-base-price", "type": "appPrices"}]},
+                      },
+                  },
+                  "included": [{
+                      "id": "nurscreen-free-base-price",
+                      "type": "appPrices",
+                      "relationships": {
+                          "appPricePoint": {
+                              "data": {"type": "appPricePoints", "id": free_point["id"]}
+                          }
+                      },
+                  }],
+              }
+              client.request("POST", "/appPriceSchedules", data=json.dumps(price_body))
+
+          schedule = client.request("GET", f"/apps/{app_id}/appPriceSchedule").get("data", {})
+          base = client.request(
+              "GET", f"/appPriceSchedules/{schedule['id']}/baseTerritory"
+          ).get("data", {})
+          manual = read_schedule_prices(schedule["id"], "manualPrices")
+          automatic = read_schedule_prices(schedule["id"], "automaticPrices")
+          assert base.get("id") == "DEU"
+          assert any(row["territory"] == "DEU" and row["price"] == 0.0 for row in manual)
+          assert all(row["price"] == 0.0 for row in manual + automatic)
+
+          loc = app.localizations.get(locale="de-DE")
+          version_localization = client.set_localization(version["id"], loc)
+          localization_id = version_localization["id"]
+
+          # Discover Apple's current 13-inch iPad screenshot group and exact
+          # dimensions from live reference data; never use deprecated screenshot sets.
+          ref_rows = client.request(
+              "GET", "/appAssetLibraryRefData?filter[features]=APP_STORE_VERSIONS"
+          ).get("data", [])
+          assert ref_rows, "Apple App Asset Library reference data is unavailable."
+          ref = ref_rows[0].get("attributes", {})
+          display_classes = {
+              item.get("displayClassId"): item
+              for item in ref.get("displayClasses", [])
+          }
+          ipad_13_groups = []
+          for group in ref.get("placementProfileGroups", []):
+              display = display_classes.get(group.get("displayClassId"), {})
+              family = str(display.get("deviceFamily", "")).upper()
+              dimensions = display.get("screenDimensions", [])
+              label = str(group.get("displayClassId", "")) + " " + " ".join(map(str, dimensions))
+              if "IPAD" in family and "13" in label:
+                  ipad_13_groups.append(group.get("placementProfileGroupId"))
+          assert ipad_13_groups, "Apple reference data has no 13-inch iPad placement group."
+
+          screenshot_type = next(
+              item for item in ref.get("placementTypes", [])
+              if item.get("placementTypeId") == "APP_SCREENSHOT"
+          )
+          image_spec = next(
+              (
+                  item for item in ref.get("imageSpecs", [])
+                  if "APP_SCREENSHOT" in item.get("compatiblePlacementTypes", [])
+                  and int(item.get("dimensions", {}).get("minWidth", -1)) == width
+                  and int(item.get("dimensions", {}).get("maxWidth", -1)) == width
+                  and int(item.get("dimensions", {}).get("minHeight", -1)) == height
+                  and int(item.get("dimensions", {}).get("maxHeight", -1)) == height
+              ),
+              None,
+          )
+          assert image_spec, f"Apple reference data has no screenshot spec for {width}x{height}."
+          mappings = [
+              mapping for mapping in screenshot_type.get("specMappings", [])
+              if mapping.get("placementGroupId") in ipad_13_groups
+              and image_spec["specId"] in mapping.get("specs", [])
+          ]
+          assert len(mappings) == 1, (
+              f"Expected one valid 13-inch screenshot placement group for {width}x{height}; found {len(mappings)}."
+          )
+          placement_group = mappings[0]["placementGroupId"]
+
+          library = client.request("GET", f"/apps/{app_id}/assetLibrary").get("data", {})
+          library_id = library["id"]
+          reference_name = f"NūrScreen 1.0.3 iPad 13-inch simulator screenshot AppAsset {asset.pk}"
+          encoded_reference = quote(reference_name, safe="")
+          existing_images = client.request(
+              "GET",
+              f"/appAssetLibraries/{library_id}/images?filter[referenceName]={encoded_reference}&limit=50",
+          ).get("data", [])
+          image = next(
+              (
+                  item for item in existing_images
+                  if item.get("attributes", {}).get("state") in {
+                      "PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "WAITING_FOR_REVIEW",
+                      "IN_REVIEW", "APPROVED", "ACCEPTED",
+                  }
+              ),
+              None,
+          )
+
+          if not image:
+              image_body = {
+                  "data": {
+                      "type": "appAssetLibraryImages",
+                      "attributes": {
+                          "fileName": "nurscreen-ipad-13.png",
+                          "fileSize": staged.stat().st_size,
+                          "category": "APP_SCREENSHOTS_AND_PREVIEWS",
+                          "referenceName": reference_name,
+                      },
+                      "relationships": {
+                          "assetLibrary": {
+                              "data": {"type": "appAssetLibraries", "id": library_id}
+                          }
+                      },
+                  }
+              }
+              image = client.request(
+                  "POST", "/appAssetLibraryImages", data=json.dumps(image_body)
+              )["data"]
+              for operation in image.get("attributes", {}).get("uploadOperations", []):
+                  with staged.open("rb") as handle:
+                      handle.seek(operation["offset"])
+                      chunk = handle.read(operation["length"])
+                  headers = {
+                      header["name"]: header["value"]
+                      for header in operation.get("requestHeaders", [])
+                  }
+                  response = requests.request(
+                      operation["method"], operation["url"],
+                      headers=headers, data=chunk, timeout=180,
+                  )
+                  response.raise_for_status()
+              client.request(
+                  "PATCH", f"/appAssetLibraryImages/{image['id']}",
+                  data=json.dumps({
+                      "data": {
+                          "type": "appAssetLibraryImages",
+                          "id": image["id"],
+                          "attributes": {"uploaded": True},
+                      }
+                  }),
+              )
+
+          image_id = image["id"]
+          image_state = image.get("attributes", {}).get("state")
+          for _ in range(120):
+              image = client.request(
+                  "GET",
+                  f"/appAssetLibraryImages/{image_id}?fields[appAssetLibraryImages]=category,fileName,fileSize,imageAsset,referenceName,specId,state,stateDetails",
+              ).get("data", {})
+              image_state = image.get("attributes", {}).get("state")
+              if image_state in {
+                  "PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "WAITING_FOR_REVIEW",
+                  "IN_REVIEW", "APPROVED", "ACCEPTED",
+              }:
+                  break
+              if image_state == "FAILED":
+                  raise RuntimeError(
+                      "Apple rejected the 13-inch screenshot asset: "
+                      + json.dumps(image.get("attributes", {}).get("stateDetails", []))
+                  )
+              time.sleep(5)
+          assert image_state in {
+              "PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "WAITING_FOR_REVIEW",
+              "IN_REVIEW", "APPROVED", "ACCEPTED",
+          }, f"Apple screenshot asset did not finish processing; state={image_state}"
+          attrs = image.get("attributes", {})
+          image_asset = attrs.get("imageAsset", {})
+          assert attrs.get("specId") == image_spec["specId"], (
+              f"Apple matched screenshot to unexpected spec {attrs.get('specId')}."
+          )
+          assert image_asset.get("width") == width and image_asset.get("height") == height, (
+              "Apple's processed screenshot dimensions do not match the 13-inch capture."
+          )
+
+          existing_placements = client.request(
+              "GET",
+              f"/appAssetLibraryImages/{image_id}/placements?filter[appStoreVersionLocalization]={localization_id}&filter[placementType]=APP_SCREENSHOT&filter[placementGroup]={quote(placement_group, safe='')}&limit=200",
+          ).get("data", [])
+          placement = next(
+              (
+                  item for item in existing_placements
+                  if item.get("attributes", {}).get("placementType") == "APP_SCREENSHOT"
+                  and item.get("attributes", {}).get("placementGroup") == placement_group
+              ),
+              None,
+          )
+          if not placement:
+              placement_body = {
+                  "data": {
+                      "type": "appAssetLibraryPlacements",
+                      "attributes": {
+                          "placementType": "APP_SCREENSHOT",
+                          "placementGroup": placement_group,
+                      },
+                      "relationships": {
+                          "image": {
+                              "data": {"type": "appAssetLibraryImages", "id": image_id}
+                          },
+                          "appStoreVersionLocalization": {
+                              "data": {
+                                  "type": "appStoreVersionLocalizations",
+                                  "id": localization_id,
+                              }
+                          },
+                      },
+                  }
+              }
+              placement = client.request(
+                  "POST", "/appAssetLibraryPlacements",
+                  data=json.dumps(placement_body),
+              )["data"]
+
+          saved_placement = client.request(
+              "GET", f"/appAssetLibraryPlacements/{placement['id']}"
+          ).get("data", {})
+          placement_attrs = saved_placement.get("attributes", {})
+          assert placement_attrs.get("placementType") == "APP_SCREENSHOT"
+          assert placement_attrs.get("placementGroup") == placement_group
+          assert placement_attrs.get("state") in {
+              "PARENT_PREPARE_FOR_SUBMISSION", "PARENT_READY_FOR_REVIEW",
+              "PARENT_WAITING_FOR_REVIEW", "PARENT_IN_REVIEW", "PARENT_APPROVED",
+          }, f"Unexpected screenshot placement state: {placement_attrs.get('state')}"
+
+          print("NURSCREEN_IPAD_13_ASSET_LIBRARY " + json.dumps({
+              "app_store_connect_app_id": app_id,
+              "release_id": release.pk,
+              "version_id": version["id"],
+              "version_localization_id": localization_id,
+              "copyright": saved_version.get("attributes", {}).get("copyright"),
+              "price": "FREE",
+              "price_base_territory": base.get("id"),
+              "price_manual_count": len(manual),
+              "price_automatic_count": len(automatic),
+              "screenshot_asset_id": image_id,
+              "screenshot_asset_state": image_state,
+              "screenshot_spec_id": attrs.get("specId"),
+              "screenshot_dimensions": {"width": width, "height": height},
+              "placement_group": placement_group,
+              "placement_id": saved_placement.get("id"),
+              "placement_state": placement_attrs.get("state"),
+              "publisher_asset_id": asset.pk,
+              "sha256": digest,
+          }, sort_keys=True))
+          PY

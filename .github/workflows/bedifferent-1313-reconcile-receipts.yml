@@ -1,0 +1,105 @@
+name: BE DIFFERENT 1.3.13 reconcile store receipts
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/bedifferent-1313-reconcile-receipts.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 15
+    steps:
+      - name: Reconcile release 101 using store API receipts without submitting or rebuilding
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KEY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          SSH_HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$SSH_PRIVATE_KEY"
+          port="${SSH_PORT:-22}"
+          umask 077
+          key="$RUNNER_TEMP/bd34-status-key"
+          known="$RUNNER_TEMP/bd34-known-hosts"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' >"$key"
+          chmod 600 "$key"
+          ssh-keyscan -T 10 -p "$port" -H "$HOST" >"$known" 2>/dev/null
+          test -s "$known"
+          if [ -n "$SSH_HOST_FINGERPRINT" ]; then
+            ssh-keygen -lf "$known" | grep -F -- "$SSH_HOST_FINGERPRINT" >/dev/null
+          fi
+          if [ -n "$SSH_KEY_PASSPHRASE" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            askpass="$RUNNER_TEMP/ssh-askpass"
+            printf '%s\n' '#!/bin/sh' 'printf "%s" "$SSH_KEY_PASSPHRASE"' >"$askpass"
+            chmod 700 "$askpass"
+            DISPLAY=:0 SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$key" </dev/null
+          fi
+          ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -p "$port" root@"$HOST" 'cd /opt/aplus-publisher && docker compose exec -T web python manage.py shell' <<'PY'
+          import json
+          from apps.publisher.models import MobileApp,Release,Job,Submission,Build
+          from apps.integrations.google_play import GooglePlayClient
+          from apps.integrations.apple_store import AppleStoreClient
+          from django.utils import timezone
+          from django.db import transaction
+          bundle="com.smarbiz.bedifferent"
+          app=MobileApp.objects.get(slug="be-different",bundle_id=bundle,package_name=bundle)
+          rel=Release.objects.get(pk=101,app=app,version_name="1.3.13",build_number=34,source_commit="15ade54d059d45d090531071d213a053975f02ea")
+          def report(name,value):
+              print("BD34_"+name+"="+json.dumps(value,default=str,sort_keys=True),flush=True)
+          assert not rel.jobs.filter(status__in=["queued","running"]).exists()
+          ios=Submission.objects.get(release=rel,platform="ios",external_id="ab8df2a0-c11e-450d-addd-b47f42ad8939")
+          android=Submission.objects.get(release=rel,platform="android")
+          job=Job.objects.get(pk=1947,release=rel,type="submit_google",status="succeeded")
+          raw=android.raw if isinstance(android.raw,dict) else {}
+          result=job.result if isinstance(job.result,dict) else {}
+          edit=raw.get("edit") or result.get("edit") or {}
+          manual=edit.get("_changes_not_sent_for_review") if isinstance(edit,dict) else None
+          commit_id=edit.get("id") if isinstance(edit,dict) else None
+          code=raw.get("version_code") or result.get("version_code")
+          report("GOOGLE_COMMIT",{"commit_receipt_present":bool(commit_id),"version_code":code,"manual_review_required":bool(manual),"publisher_state":android.state})
+          g=GooglePlayClient(app.google_account)
+          e=g._open_edit(bundle)
+          try:
+              tr=g._edit_request(e,"GET",f"/applications/{g._q(bundle)}/edits/{e.edit_id}/tracks/production")
+              exact=[{"name":r.get("name"),"status":r.get("status"),"versionCodes":r.get("versionCodes")} for r in tr.get("releases",[]) if "34" in list(map(str,r.get("versionCodes",[])))]
+          finally:
+              g._safe_delete_edit(e)
+          report("GOOGLE_DIRECT_PRODUCTION",exact)
+          assert len(exact)==1 and exact[0]["status"] in ("completed","inProgress"),"Version 34 production not verified"
+          a=AppleStoreClient(app.apple_account)
+          aid=str(a.find_app(bundle)["id"])
+          assert aid=="6819006960"
+          v=a.request("GET","/appStoreVersions/a21acfa2-3772-415e-9b5e-e1543cad0bf8")["data"]
+          b=a.request("GET","/appStoreVersions/a21acfa2-3772-415e-9b5e-e1543cad0bf8/build")["data"]
+          s=a.request("GET","/reviewSubmissions/ab8df2a0-c11e-450d-addd-b47f42ad8939")["data"]
+          assert v["attributes"]["versionString"]=="1.3.13" and b["id"]=="2587c560-7983-49fd-90f0-53ba4fa5f005" and b["attributes"]["version"]=="34"
+          assert any(a._item_targets_version(i,v["id"]) for i in a.list_review_submission_items(s["id"]))
+          state=s["attributes"]["state"]
+          assert state in ("WAITING_FOR_REVIEW","IN_REVIEW","COMPLETE")
+          report("APPLE_DIRECT",{"version_state":v["attributes"]["appStoreState"],"review_state":state,"review_id":s["id"],"build_id":b["id"]})
+          with transaction.atomic():
+              now=timezone.now()
+              android.raw={**raw,"independent_production_track":exact[0],"verified_at":now.isoformat(),"review_console_verified":False}
+              android.last_checked_at=now
+              if manual: android.state="ready_for_review"
+              android.save(update_fields=["raw","last_checked_at","state","updated_at"])
+              ios.last_checked_at=now
+              ios.save(update_fields=["last_checked_at","updated_at"])
+              build=Build.objects.get(release=rel,platform="ios",status="succeeded")
+              assert not build.external_build_id or build.external_build_id==b["id"],"Different existing build identity"
+              if not build.external_build_id:
+                  build.external_build_id=b["id"]
+                  build.save(update_fields=["external_build_id","updated_at"])
+              # Apple is independently in review. Google track is verified; do not infer approval.
+              if rel.status in ("ready","uploaded","building","checking","draft","failed"):
+                  rel.status="in_review"
+                  rel.save(update_fields=["status","updated_at"])
+          report("RECONCILED",{"release":rel.pk,"status":rel.status,"ios":ios.state,"android":android.state,"historical_upload_job":Job.objects.get(pk=1948,release=rel).status,"google_review_console_verified":False})
+          PY

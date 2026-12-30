@@ -63,99 +63,42 @@ jobs:
           assert internal_submission.state in {"in_review", "approved", "live"}, "Existing internal-testing submission is not in an accepted state"
 
           client = GooglePlayClient(app.google_account)
+          from google.auth.transport.requests import AuthorizedSession
+          from apps.integrations.google_play import PUBLISH_SCOPE
+          session = AuthorizedSession(client.credentials([PUBLISH_SCOPE]))
+          url = f"https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{client._q(app.package_name)}/tracks/production/releases"
+          def lifecycle():
+              r = session.get(url, timeout=60)
+              if not r.ok:
+                  raise RuntimeError(f"Google lifecycle query failed HTTP {r.status_code}: {r.text[:1500]}")
+              return r.json().get("releases",[])
+          before = lifecycle()
+          assert len(before)==1, "Production lifecycle is not a single existing release; do not mutate"
+          current = before[0]
+          assert current["releaseName"]=="1.0.3" and current["track"]=="production" and [str(a["versionCode"]) for a in current["activeArtifacts"]]==["4"], "Production draft is not exactly existing version code 4"
+          state = current["releaseLifecycleState"]
+          print("NURSCREEN_GOOGLE_LIFECYCLE_BEFORE " + json.dumps(current,sort_keys=True),flush=True)
+          if state != "RELEASE_LIFECYCLE_STATE_DRAFT":
+              print("NURSCREEN_GOOGLE_NO_CHANGE " + json.dumps(current,sort_keys=True),flush=True)
+              raise SystemExit(0)
           edit = client._open_edit(app.package_name)
-          committed = False
+          committed=False
           try:
-              qpkg = client._q(app.package_name)
-              base = f"/applications/{qpkg}/edits/{edit.edit_id}"
-              tracks = client._edit_request(edit, "GET", f"{base}/tracks").get("tracks", [])
-              track_names = sorted(item.get("track") for item in tracks if item.get("track"))
-
-              internal = client._edit_request(edit, "GET", f"{base}/tracks/internal")
-              internal_codes = sorted({
-                  str(code)
-                  for item in internal.get("releases", [])
-                  for code in item.get("versionCodes", [])
-              })
-              if str(release.build_number) not in internal_codes:
-                  raise RuntimeError("The exact verified versionCode 4 is no longer on the completed internal track.")
-
-              production = client._edit_request(edit, "GET", f"{base}/tracks/production")
-              production_releases = production.get("releases", [])
-              production_codes = sorted({
-                  str(code)
-                  for item in production_releases
-                  for code in item.get("versionCodes", [])
-              })
-              if str(release.build_number) in production_codes:
-                  prior = next((item for item in production_releases if str(release.build_number) in [str(x) for x in item.get("versionCodes", [])]), {})
-                  client._safe_delete_edit(edit)
-                  print("NURSCREEN_GOOGLE_PRODUCTION " + json.dumps({
-                      "status": "already_in_production",
-                      "release_status": prior.get("status", "unknown"),
-                      "version_code": str(release.build_number),
-                      "internal_submission_id": internal_submission.pk,
-                      "track_names": track_names,
-                  }, sort_keys=True))
-                  raise SystemExit(0)
-
-              if production_releases:
-                  raise RuntimeError("Production already contains a different release; refusing to replace it.")
-
-              notes = [
-                  {"language": loc.locale, "text": (loc.release_notes or release.release_notes)[:500]}
-                  for loc in app.localizations.all()
-                  if loc.release_notes or release.release_notes
-              ]
-              body = {
-                  "track": "production",
-                  "releases": [{
-                      "name": release.version_name,
-                      "versionCodes": [str(release.build_number)],
-                      # Preserve first-publication safety: create the production
-                      # release as a draft. The edit commit sends changes for review
-                      # unless Google explicitly requires a manual Play Console action.
-                      "status": "draft",
-                      **({"releaseNotes": notes} if notes else {}),
-                  }],
-              }
-              client._edit_request(edit, "PUT", f"{base}/tracks/production", json_body=body)
-              validation = client._validate_edit(edit)
-              committed_result = client._commit_edit(edit)
-              committed = True
-              manual_review = bool(
-                  validation.get("manual_review_required")
-                  or (isinstance(committed_result, dict) and committed_result.get("_changes_not_sent_for_review"))
-              )
-              print("NURSCREEN_GOOGLE_PRODUCTION " + json.dumps({
-                  "status": "production_draft_saved_manual_review_required" if manual_review else "production_release_submitted_for_review",
-                  "release_status": "draft",
-                  "version_code": str(release.build_number),
-                  "artifact_sha256": digest,
-                  "build_id": build.pk,
-                  "source_commit": build.metadata.get("commit"),
-                  "internal_submission_id": internal_submission.pk,
-                  "internal_track_version_codes": internal_codes,
-                  "production_track_before": production,
-                  "track_names": track_names,
-                  "closed_track_names": [name for name in track_names if name in {"alpha", "beta"}],
-                  "validation": validation,
-                  "commit": committed_result,
-                  "manual_review_required": manual_review,
-                  "owner_action": "Open Play Console Publishing overview and send the saved production draft for review" if manual_review else None,
-              }, sort_keys=True, default=str))
-          except SystemExit:
-              raise
-          except Exception as exc:
+              base = f"/applications/{client._q(app.package_name)}/edits/{edit.edit_id}"
+              production = client._edit_request(edit,"GET",f"{base}/tracks/production")
+              releases = production.get("releases",[])
+              assert len(releases)==1 and releases[0]["versionCodes"]==["4"] and releases[0]["name"]=="1.0.3" and releases[0]["status"]=="draft", "Existing production draft changed; refusing mutation"
+              body = {"track":"production","releases":[{**releases[0],"status":"completed"}]}
+              client._edit_request(edit,"PUT",f"{base}/tracks/production",json_body=body)
+              validation=client._validate_edit(edit)
+              receipt=client._commit_edit(edit)
+              committed=True
+              print("NURSCREEN_GOOGLE_EXISTING_DRAFT_COMMIT " + json.dumps({"edit_id":receipt.get("id"),"manual_review_required":bool(validation.get("manual_review_required") or receipt.get("_changes_not_sent_for_review")),"version_code":4,"sha256":digest},sort_keys=True),flush=True)
+          finally:
               if not committed:
                   client._safe_delete_edit(edit)
-              print("NURSCREEN_GOOGLE_PRODUCTION_BLOCKER " + json.dumps({
-                  "status": "blocked",
-                  "error": str(exc)[:3500],
-                  "version_code": str(release.build_number),
-                  "build_id": build.pk,
-                  "internal_submission_id": internal_submission.pk,
-                  "track_names": track_names if "track_names" in locals() else [],
-              }, sort_keys=True))
-              raise SystemExit(0)
+          after=lifecycle()
+          print("NURSCREEN_GOOGLE_LIFECYCLE_AFTER " + json.dumps(after,sort_keys=True),flush=True)
+          assert len(after)==1 and after[0]["releaseName"]=="1.0.3" and [str(a["versionCode"]) for a in after[0]["activeArtifacts"]]==["4"]
+          assert after[0]["releaseLifecycleState"] in {"RELEASE_LIFECYCLE_STATE_IN_REVIEW","RELEASE_LIFECYCLE_STATE_APPROVED_NOT_PUBLISHED","RELEASE_LIFECYCLE_STATE_PUBLISHED"}, "Google has not confirmed review submission; inspect lifecycle and publishing overview"
           PY

@@ -177,7 +177,7 @@ jobs:
           iphone = image(os.environ["RUNNER_TEMP"] + "/nurscreen-iphone.png")
           ipad = image(os.environ["RUNNER_TEMP"] + "/nurscreen-ipad.png")
           assert (iphone["width"], iphone["height"]) in {(1290,2796),(1320,2868)}
-          assert meta["ipad"]["display_type"] == "APP_IPAD_PRO_13", "A genuine 13-inch iPad screenshot is required"
+          assert os.environ["IPAD_DISPLAY_TYPE"] == "APP_IPAD_PRO_13", "A genuine 13-inch iPad screenshot is required"
           assert (ipad["width"], ipad["height"]) in {(2048,2732),(2064,2752)}, "Unexpected 13-inch iPad screenshot dimensions"
           meta = {
               "iphone": {**iphone, "device":os.environ["IPHONE_NAME"], "display_type":os.environ["IPHONE_DISPLAY_TYPE"]},

@@ -1,0 +1,129 @@
+name: NūrScreen release 99 verify and set free pricing
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nurscreen-release-99-free-price.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  price:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Set NūrScreen free pricing')
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and set the approved free price independently
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
+          import os, json
+          from decimal import Decimal
+          from urllib.parse import urlparse
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          import django
+          django.setup()
+          from apps.publisher.models import MobileApp, Release
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.base import IntegrationError
+          app = MobileApp.objects.get(pk=7, slug="nurscreen", bundle_id="sbs.smarbiz.nurscreen")
+          release = Release.objects.get(pk=99, app=app)
+          assert release.version_name == "1.0.3" and int(release.build_number) == 4
+          client = AppleStoreClient(app.apple_account)
+          app_id = client.find_app(app.bundle_id)["id"]
+          assert app_id == "6853344539"
+          base = "DEU"
+          points = client.request("GET", f"/apps/{app_id}/appPricePoints?filter[territory]={base}&fields[appPricePoints]=customerPrice,proceeds,territory&limit=200").get("data", [])
+          free = [p for p in points if Decimal(p["attributes"]["customerPrice"]) == 0]
+          assert len(free) == 1, "Expected exactly one official German free price point"
+          free_id = free[0]["id"]
+          def schedule():
+              return client.request("GET", f"/apps/{app_id}/appPriceSchedule?include=manualPrices,baseTerritory,automaticPrices&fields[appPrices]=manual,startDate,endDate,appPricePoint,territory&limit[manualPrices]=200&limit[automaticPrices]=200")
+          def rows(payload, name):
+              s = payload.get("data") or {}
+              rel = s.get("relationships", {}).get(name, {})
+              if "data" not in rel:
+                  return None
+              ids = {x["id"] for x in rel["data"]}
+              included = {x["id"]:x for x in payload.get("included",[]) if x["type"]=="appPrices"}
+              assert ids <= included.keys(), f"Incomplete {name} include response"
+              return [included[i] for i in ids]
+          def list_prices(sid, relation, payload):
+              try:
+                  page = client.request("GET", f"/appPriceSchedules/{sid}/{relation}?include=appPricePoint,territory&fields[appPricePoints]=customerPrice&fields[territories]=currency&limit=200")
+              except IntegrationError as exc:
+                  if "Apple API 404:" not in str(exc):
+                      raise
+                  data = rows(payload, relation)
+                  if data is None:
+                      raise RuntimeError(f"Apple returned 404 for {relation}; schedule did not include relationship data")
+                  return data, {}
+              prices = list(page.get("data", []))
+              included = {x["id"]:x for x in page.get("included",[]) if x["type"]=="appPricePoints"}
+              while page.get("links",{}).get("next"):
+                  next_url = urlparse(page["links"]["next"])
+                  assert next_url.scheme == "https" and next_url.netloc == "api.appstoreconnect.apple.com" and next_url.path.startswith("/v1/appPriceSchedules/")
+                  page = client.request("GET", next_url.path[3:] + "?" + next_url.query)
+                  prices.extend(page.get("data", []))
+                  included.update({x["id"]:x for x in page.get("included",[]) if x["type"]=="appPricePoints"})
+              return prices, included
+          def verify_prices(payload):
+              sid = (payload.get("data") or {}).get("id")
+              if not sid:
+                  return None
+              manual, mi = list_prices(sid, "manualPrices", payload)
+              auto, ai = list_prices(sid, "automaticPrices", payload)
+              if not manual and not auto:
+                  return None
+              values = []
+              for row in manual + auto:
+                  rel = row["relationships"]
+                  point_id = rel["appPricePoint"]["data"]["id"]
+                  territory = rel["territory"]["data"]["id"]
+                  point = mi.get(point_id) or ai.get(point_id)
+                  if point and "customerPrice" in point.get("attributes", {}):
+                      value = Decimal(point["attributes"]["customerPrice"])
+                  elif point_id == free_id and territory == base:
+                      value = Decimal(0)
+                  else:
+                      # Use documented v1 app-scoped price-point listing, never /v1/v3.
+                      refs = client.request("GET", f"/apps/{app_id}/appPricePoints?filter[territory]={territory}&fields[appPricePoints]=customerPrice&limit=200").get("data",[])
+                      match = next((p for p in refs if p["id"] == point_id),None)
+                      assert match, f"Could not resolve price point for {territory}"
+                      value = Decimal(match["attributes"]["customerPrice"])
+                  values.append((territory, value))
+              assert any(t==base and v==0 for t,v in values), "Existing price schedule has no verified free German price; do not overwrite"
+              assert all(v==0 for t,v in values), "Existing schedule contains a nonzero price; stop for safe reconciliation"
+              return {"schedule_id":sid,"manual_count":len(manual),"automatic_count":len(auto),"all_returned_prices_free":True}
+          try:
+              before = schedule()
+          except IntegrationError as exc:
+              if "Apple API 404:" not in str(exc):
+                  raise
+              before = {"data":None}
+          result = verify_prices(before)
+          if result is None:
+              temp = "${nurscreen-free-price}"
+              body = {"data":{"type":"appPriceSchedules","attributes":{},"relationships":{"app":{"data":{"type":"apps","id":app_id}},"baseTerritory":{"data":{"type":"territories","id":base}},"manualPrices":{"data":[{"type":"appPrices","id":temp}]}}},"included":[{"type":"appPrices","id":temp,"attributes":{"startDate":None,"endDate":None},"relationships":{"appPricePoint":{"data":{"type":"appPricePoints","id":free_id}}}}]}
+              created = client.request("POST","/appPriceSchedules",data=json.dumps(body))["data"]
+              print("NURSCREEN_FREE_PRICE_WRITE " + json.dumps({"schedule_id":created["id"],"base":base,"point":free_id}),flush=True)
+              result = verify_prices(schedule())
+          assert result, "Apple free pricing read-back did not confirm a schedule"
+          print("NURSCREEN_FREE_PRICE_VERIFIED " + json.dumps(result,sort_keys=True),flush=True)
+          PY

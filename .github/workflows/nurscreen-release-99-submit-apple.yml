@@ -142,7 +142,6 @@ jobs:
               "gambling": False,
               "lootBox": False,
               "kidsAgeBand": None,
-              "ageRatingOverride": "NONE",
               "ageRatingOverrideV2": "NONE",
               "koreaAgeRatingOverride": "NONE",
           }

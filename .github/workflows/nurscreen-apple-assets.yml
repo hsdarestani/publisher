@@ -183,6 +183,7 @@ jobs:
               "iphone": {**iphone, "device":os.environ["IPHONE_NAME"], "display_type":os.environ["IPHONE_DISPLAY_TYPE"]},
               "ipad": {**ipad, "device":os.environ["IPAD_NAME"], "display_type":os.environ["IPAD_DISPLAY_TYPE"]},
           }
+          assert meta["ipad"]["display_type"] == "APP_IPAD_PRO_13", "A genuine 13-inch iPad screenshot is required"
           path = os.environ["RUNNER_TEMP"] + "/nurscreen-screenshot-metadata.json"
           json.dump(meta, open(path,"w"), sort_keys=True)
           print("NURSCREEN_SIMULATOR_SCREENSHOTS " + json.dumps(meta, sort_keys=True))

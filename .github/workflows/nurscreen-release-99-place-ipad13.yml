@@ -20,6 +20,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Verify Publisher host allowlist and pinned SSH host fingerprint without opening a connection
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$HOST" = "82.165.187.14"
+          test -n "$KEY"
+          port="${SSH_PORT:-22}"
+          expected="${HOST_FINGERPRINT:-SHA256:G5zZTiYxEm6Hm2v/CYFe/4e7K3YwRCbOkABFBBy93vg}"
+          ssh-keyscan -T 10 -t ed25519 -p "$port" "$HOST" > "$RUNNER_TEMP/publisher-known-hosts" 2>/dev/null
+          test -s "$RUNNER_TEMP/publisher-known-hosts"
+          actual="$(ssh-keygen -E sha256 -lf "$RUNNER_TEMP/publisher-known-hosts" | awk 'NR==1{print $2}')"
+          echo "Publisher host allowlist: passed"
+          echo "SSH key presence: passed"
+          echo "Observed Publisher SSH fingerprint: $actual"
+          echo "Pinned Publisher SSH fingerprint: $expected"
+          test "$actual" = "$expected"
       - name: Upload and place the genuine 13-inch iPad simulator screenshot using Apple's current App Asset Library API
         env:
           HOST: \${{ secrets.HOST }}

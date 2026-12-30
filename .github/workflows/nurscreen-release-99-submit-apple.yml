@@ -42,6 +42,11 @@ jobs:
           from apps.publisher.tasks import enqueue_job
           from apps.publisher.review_contacts import apple_review_contact
           from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.apple_compliance import (
+              find_editable_app_info,
+              read_age_rating_declaration,
+              set_age_rating_declaration,
+          )
 
           app = MobileApp.objects.get(pk=7)
           release = Release.objects.get(pk=99, app=app)
@@ -100,6 +105,56 @@ jobs:
           client = AppleStoreClient(app.apple_account)
           store_app = client.find_app(app.bundle_id)
           app_id = store_app["id"]
+
+          # Complete Apple's required age-rating questionnaire from the verified
+          # NūrScreen product: an offline Quran verse/widget app, with no UGC,
+          # ads, social, messaging, unrestricted browser, medical or sexual features.
+          # The bundled German Quran meaning text contains infrequent references
+          # to war/conflict, fear/punishment, alcohol and weapons; those are declared
+          # as infrequent rather than incorrectly claiming the entire corpus is NONE.
+          age_info = find_editable_app_info(client, app_id)
+          age_declaration = read_age_rating_declaration(client, age_info["id"])
+          nurscreen_age_rating = {
+              "ageAssurance": False,
+              "parentalControls": False,
+              "unrestrictedWebAccess": False,
+              "userGeneratedContent": False,
+              "socialMedia": False,
+              "socialMediaAgeRestricted": False,
+              "messagingAndChat": False,
+              "sharedLocation": False,
+              "advertising": False,
+              "healthOrWellnessTopics": False,
+              "medicalOrTreatmentInformation": "NONE",
+              "profanityOrCrudeHumor": "NONE",
+              "horrorOrFearThemes": "INFREQUENT",
+              "alcoholTobaccoOrDrugUseOrReferences": "INFREQUENT",
+              "datingAndRelationships": "NONE",
+              "matureOrSuggestiveThemes": "INFREQUENT",
+              "sexualContentOrNudity": "NONE",
+              "sexualContentGraphicAndNudity": "NONE",
+              "violenceCartoonOrFantasy": "NONE",
+              "violenceRealistic": "INFREQUENT",
+              "violenceRealisticProlongedGraphicOrSadistic": "NONE",
+              "gunsOrOtherWeapons": "INFREQUENT",
+              "gamblingSimulated": "NONE",
+              "contests": "NONE",
+              "gambling": False,
+              "lootBox": False,
+              "kidsAgeBand": None,
+              "ageRatingOverride": "NONE",
+              "ageRatingOverrideV2": "NONE",
+              "koreaAgeRatingOverride": "NONE",
+          }
+          updated_age = set_age_rating_declaration(
+              client, age_declaration["id"], nurscreen_age_rating
+          )
+          saved_age = updated_age.get("attributes", {})
+          assert all(saved_age.get(key) == value for key, value in nurscreen_age_rating.items()), (
+              "Apple did not persist the complete NūrScreen age-rating questionnaire"
+          )
+          print("NURSCREEN_APPLE_AGE_RATING complete=True")
+
           version = client.ensure_version(app_id, release.version_name)
           client.set_localization(version["id"], loc)
 

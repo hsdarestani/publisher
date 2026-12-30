@@ -1,4 +1,4 @@
-name: NūrScreen release 99 Publisher audit # Includes live Apple review receipt and production track status
+name: NūrScreen release 99 Publisher audit # Includes live Apple age rating, review receipt and Play production state
 
 on:
   workflow_dispatch:

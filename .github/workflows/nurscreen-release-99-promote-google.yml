@@ -1,0 +1,161 @@
+name: NūrScreen release 99 Google Play production promotion
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nurscreen-release-99-promote-google.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Promote NūrScreen release 99')
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Promote only the existing verified AAB to Google Play production
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ops/taskservice/publisher-ssh.sh
+          "${SSH[@]}" -o ClearAllForwardings=yes -o RequestTTY=no root@"$HOST" \
+            'cd /opt/aplus-publisher && docker compose exec -T web python -' <<'PY'
+          import os, json, hashlib, zipfile
+          from pathlib import Path
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          import django
+          django.setup()
+          from apps.publisher.models import MobileApp, Release, Build, Submission
+          from apps.integrations.google_play import GooglePlayClient
+
+          app = MobileApp.objects.get(pk=7)
+          release = Release.objects.get(pk=99, app=app)
+          assert app.package_name == "sbs.smarbiz.nurscreen"
+          assert release.version_name == "1.0.3" and int(release.build_number) == 4
+          assert release.android_track == "internal", "Configured internal track changed; refusing promotion"
+
+          build = Build.objects.get(pk=188, release=release, platform="android")
+          assert build.status == "succeeded" and build.artifact, "Verified Android Build 188 is not ready"
+          artifact = Path(build.artifact.path)
+          assert artifact.is_file()
+          digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+          assert digest == build.artifact_checksum == build.metadata.get("sha256"), "Stored AAB checksum mismatch"
+          assert build.metadata.get("commit") == "64440921eea041257815301aa8af4c0c3dc828c6", "Unexpected Android source revision"
+          with zipfile.ZipFile(artifact) as bundle:
+              parts = sorted(Path(name).name for name in bundle.namelist() if Path(name).name.startswith("quran-part-") and name.endswith(".json"))
+              assert len(parts) == 13 and parts == [f"quran-part-{i:02d}.json" for i in range(13)], "AAB Quran corpus is incomplete"
+
+          internal_submission = Submission.objects.filter(release=release, platform="android").first()
+          assert internal_submission and internal_submission.pk == 130, "Expected existing internal-testing submission 130 is missing"
+          assert internal_submission.state in {"in_review", "approved", "live"}, "Existing internal-testing submission is not in an accepted state"
+
+          client = GooglePlayClient(app.google_account)
+          edit = client._open_edit(app.package_name)
+          committed = False
+          try:
+              qpkg = client._q(app.package_name)
+              base = f"/applications/{qpkg}/edits/{edit.edit_id}"
+              tracks = client._edit_request(edit, "GET", f"{base}/tracks").get("tracks", [])
+              track_names = sorted(item.get("track") for item in tracks if item.get("track"))
+
+              internal = client._edit_request(edit, "GET", f"{base}/tracks/internal")
+              internal_codes = sorted({
+                  str(code)
+                  for item in internal.get("releases", [])
+                  for code in item.get("versionCodes", [])
+              })
+              if str(release.build_number) not in internal_codes:
+                  raise RuntimeError("The exact verified versionCode 4 is no longer on the completed internal track.")
+
+              production = client._edit_request(edit, "GET", f"{base}/tracks/production")
+              production_releases = production.get("releases", [])
+              production_codes = sorted({
+                  str(code)
+                  for item in production_releases
+                  for code in item.get("versionCodes", [])
+              })
+              if str(release.build_number) in production_codes:
+                  prior = next((item for item in production_releases if str(release.build_number) in [str(x) for x in item.get("versionCodes", [])]), {})
+                  client._safe_delete_edit(edit)
+                  print("NURSCREEN_GOOGLE_PRODUCTION " + json.dumps({
+                      "status": "already_in_production",
+                      "release_status": prior.get("status", "unknown"),
+                      "version_code": str(release.build_number),
+                      "internal_submission_id": internal_submission.pk,
+                      "track_names": track_names,
+                  }, sort_keys=True))
+                  raise SystemExit(0)
+
+              if production_releases:
+                  raise RuntimeError("Production already contains a different release; refusing to replace it.")
+
+              notes = [
+                  {"language": loc.locale, "text": (loc.release_notes or release.release_notes)[:500]}
+                  for loc in app.localizations.all()
+                  if loc.release_notes or release.release_notes
+              ]
+              body = {
+                  "track": "production",
+                  "releases": [{
+                      "name": release.version_name,
+                      "versionCodes": [str(release.build_number)],
+                      # Preserve first-publication safety: create the production
+                      # release as a draft. The edit commit sends changes for review
+                      # unless Google explicitly requires a manual Play Console action.
+                      "status": "draft",
+                      **({"releaseNotes": notes} if notes else {}),
+                  }],
+              }
+              client._edit_request(edit, "PUT", f"{base}/tracks/production", json_body=body)
+              validation = client._validate_edit(edit)
+              committed_result = client._commit_edit(edit)
+              committed = True
+              manual_review = bool(
+                  validation.get("manual_review_required")
+                  or (isinstance(committed_result, dict) and committed_result.get("_changes_not_sent_for_review"))
+              )
+              print("NURSCREEN_GOOGLE_PRODUCTION " + json.dumps({
+                  "status": "production_draft_saved_manual_review_required" if manual_review else "production_release_submitted_for_review",
+                  "release_status": "draft",
+                  "version_code": str(release.build_number),
+                  "artifact_sha256": digest,
+                  "build_id": build.pk,
+                  "source_commit": build.metadata.get("commit"),
+                  "internal_submission_id": internal_submission.pk,
+                  "internal_track_version_codes": internal_codes,
+                  "production_track_before": production,
+                  "track_names": track_names,
+                  "closed_track_names": [name for name in track_names if name in {"alpha", "beta"}],
+                  "validation": validation,
+                  "commit": committed_result,
+                  "manual_review_required": manual_review,
+                  "owner_action": "Open Play Console Publishing overview and send the saved production draft for review" if manual_review else None,
+              }, sort_keys=True, default=str))
+          except SystemExit:
+              raise
+          except Exception as exc:
+              if not committed:
+                  client._safe_delete_edit(edit)
+              print("NURSCREEN_GOOGLE_PRODUCTION_BLOCKER " + json.dumps({
+                  "status": "blocked",
+                  "error": str(exc)[:3500],
+                  "version_code": str(release.build_number),
+                  "build_id": build.pk,
+                  "internal_submission_id": internal_submission.pk,
+                  "track_names": track_names if "track_names" in locals() else [],
+              }, sort_keys=True))
+              raise SystemExit(0)
+          PY

@@ -1,4 +1,4 @@
-name: NūrScreen release 99 Google Play production promotion
+name: NūrScreen release 99 Google Play production promotion # Reuses the verified internal AAB without rebuilding
 
 on:
   workflow_dispatch: {}

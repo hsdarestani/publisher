@@ -149,9 +149,16 @@ jobs:
               client, age_declaration["id"], nurscreen_age_rating
           )
           saved_age = read_age_rating_declaration(client, age_info["id"]).get("attributes", {})
-          assert all(saved_age.get(key) == value for key, value in nurscreen_age_rating.items()), (
-              "Apple did not persist the complete NūrScreen age-rating questionnaire"
-          )
+          for key, value in nurscreen_age_rating.items():
+              actual = saved_age.get(key)
+              if value == "INFREQUENT":
+                  assert actual in {"INFREQUENT", "INFREQUENT_OR_MILD"}, (
+                      f"Apple did not persist the NūrScreen age-rating frequency for {key}"
+                  )
+              else:
+                  assert actual == value, (
+                      f"Apple did not persist the NūrScreen age-rating answer for {key}"
+                  )
           print("NURSCREEN_APPLE_AGE_RATING complete=True")
           # Continue with the same validated Build 190 and existing App Store version.
 

@@ -154,6 +154,7 @@ jobs:
               "Apple did not persist the complete NūrScreen age-rating questionnaire"
           )
           print("NURSCREEN_APPLE_AGE_RATING complete=True")
+          # Continue with the same validated Build 190 and existing App Store version.
 
           version = client.ensure_version(app_id, release.version_name)
           client.set_localization(version["id"], loc)

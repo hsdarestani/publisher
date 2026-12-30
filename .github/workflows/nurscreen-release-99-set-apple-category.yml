@@ -1,4 +1,4 @@
-name: NūrScreen release 99 set App Store category
+name: NūrScreen release 99 set App Store category # Use Reference for the offline Quran verse app
 
 on:
   workflow_dispatch: {}

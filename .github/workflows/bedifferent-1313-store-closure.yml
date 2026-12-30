@@ -1,0 +1,149 @@
+name: BE DIFFERENT 1.3.13 store and release check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/bedifferent-1313-store-closure.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 15
+    steps:
+      - name: Verify existing build 34 and submit exact Apple version without upload
+        env:
+          HOST: ${{ secrets.HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KEY_PASSPHRASE: ${{ secrets.SSH_KEY_PASSPHRASE }}
+          SSH_HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -n "$HOST" && test -n "$SSH_PRIVATE_KEY"
+          port="${SSH_PORT:-22}"
+          umask 077
+          key="$RUNNER_TEMP/bd34-status-key"
+          known="$RUNNER_TEMP/bd34-known-hosts"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' >"$key"
+          chmod 600 "$key"
+          ssh-keyscan -T 10 -p "$port" -H "$HOST" >"$known" 2>/dev/null
+          test -s "$known"
+          if [ -n "$SSH_HOST_FINGERPRINT" ]; then
+            ssh-keygen -lf "$known" | grep -F -- "$SSH_HOST_FINGERPRINT" >/dev/null
+          fi
+          if [ -n "$SSH_KEY_PASSPHRASE" ]; then
+            eval "$(ssh-agent -s)" >/dev/null
+            askpass="$RUNNER_TEMP/ssh-askpass"
+            printf '%s\n' '#!/bin/sh' 'printf "%s" "$SSH_KEY_PASSPHRASE"' >"$askpass"
+            chmod 700 "$askpass"
+            DISPLAY=:0 SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$key" </dev/null
+          fi
+          ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -p "$port" root@"$HOST" 'cd /opt/aplus-publisher && docker compose exec -T web python manage.py shell' <<'PY'
+          import json,re
+          from apps.publisher.models import MobileApp,Release,Job,Submission
+          from apps.integrations.apple_store import AppleStoreClient
+          from apps.integrations.google_play import GooglePlayClient
+          from django.utils import timezone
+          bundle="com.smarbiz.bedifferent"
+          app=MobileApp.objects.get(slug="be-different",bundle_id=bundle,package_name=bundle)
+          target=Release.objects.get(pk=101,app=app,version_name="1.3.13",build_number=34,source_commit="15ade54d059d45d090531071d213a053975f02ea")
+          def report(name,value):
+              print("BD34_"+name+"="+json.dumps(value,default=str,sort_keys=True),flush=True)
+          def safe_error(name,exc):
+              report(name,{"type":type(exc).__name__,"codes":re.findall(r"ITMS-[0-9]+|HTTP [45][0-9]{2}|ENTITY_ERROR[A-Z_.]*|STATE_ERROR[A-Z_.]*|[45][0-9]{2} Client Error",str(exc))[:10]})
+          report("RELEASE",{"id":target.pk,"status":target.status,"track":target.android_track})
+          report("JOBS",list(target.jobs.values("id","type","status")))
+          report("BUILDS",list(target.builds.values("platform","status","external_build_id","commit_sha")))
+          report("SUBMISSIONS",list(target.submissions.values("platform","state","external_id","submitted_at")))
+          assert not target.jobs.filter(status__in=["queued","running"]).exists(),"Active release job: no intervention"
+          google_ok=False
+          try:
+              google=GooglePlayClient(app.google_account)
+              edit=google._open_edit(bundle)
+              try:
+                  tracks=google._edit_request(edit,"GET",f"/applications/{google._q(bundle)}/edits/{edit.edit_id}/tracks")
+                  exact=[{"track":t["track"],"status":r.get("status"),"versionCodes":r.get("versionCodes")} for t in tracks.get("tracks",[]) for r in t.get("releases",[]) if "34" in list(map(str,r.get("versionCodes",[])))]
+                  report("GOOGLE_DIRECT_TRACKS",exact)
+                  google_ok=any(t["track"]=="production" and t["status"] in ("completed","inProgress","halted") for t in exact)
+              finally:
+                  google._safe_delete_edit(edit)
+          except Exception as exc:
+              safe_error("GOOGLE_ERROR",exc)
+          apple_ok=False
+          try:
+              apple=AppleStoreClient(app.apple_account)
+              aid=str(apple.find_app(bundle)["id"])
+              assert aid=="6819006960"
+              builds=apple.request("GET","/builds",params={"filter[app]":aid,"filter[version]":"34","include":"preReleaseVersion","limit":50})
+              prer={x["id"]:x["attributes"].get("version") for x in builds.get("included",[]) if x.get("type")=="preReleaseVersions"}
+              exact=[]
+              for b in builds.get("data",[]):
+                  rel=b.get("relationships",{}).get("preReleaseVersion",{}).get("data") or {}
+                  if prer.get(rel.get("id"))=="1.3.13":
+                      exact.append(b)
+              report("APPLE_BUILD", [{"id":x["id"],"state":x["attributes"].get("processingState"),"build":x["attributes"].get("version"),"uploaded":x["attributes"].get("uploadedDate")} for x in exact])
+              valid=[b for b in exact if b["attributes"].get("processingState")=="VALID" and not b["attributes"].get("expired",False)]
+              assert len(valid)==1,"Exact validated build 34 is not uniquely available"
+              bid=valid[0]["id"]
+              versions=apple.list_versions(aid)
+              report("APPLE_VERSIONS",[(v["attributes"].get("versionString"),v["attributes"].get("appStoreState")) for v in versions[:8]])
+              v=next((v for v in versions if v["attributes"].get("versionString")=="1.3.13"),None)
+              if not v:
+                  assert not any(x["attributes"].get("appStoreState") in ("WAITING_FOR_REVIEW","IN_REVIEW","PREPARE_FOR_SUBMISSION","READY_FOR_REVIEW","DEVELOPER_REJECTED","METADATA_REJECTED","REJECTED") for x in versions),"Another version needs explicit resolution; preserving it"
+                  v=apple.create_version(aid,"1.3.13")
+              vid=v["id"]
+              state=v["attributes"].get("appStoreState")
+              linked=apple.request("GET",f"/appStoreVersions/{vid}/build").get("data") or {}
+              submitted={"WAITING_FOR_REVIEW","IN_REVIEW","PENDING_DEVELOPER_RELEASE","PENDING_APPLE_RELEASE","READY_FOR_SALE","READY_FOR_DISTRIBUTION"}
+              if state not in submitted:
+                  assert state in ("PREPARE_FOR_SUBMISSION","READY_FOR_REVIEW"),"Non-editable version; preserving"
+                  assert not linked or linked["id"]==bid,"Different attached build; preserving"
+                  from apps.publisher.store_compliance import apple_uses_non_exempt_encryption
+                  from apps.integrations.apple_compliance import ensure_build_encryption_declaration
+                  from apps.integrations.apple_assets import sync_app_store_screenshots
+                  from apps.publisher.review_contacts import apple_review_contact
+                  answer=apple_uses_non_exempt_encryption(app)
+                  if answer is not None:
+                      ensure_build_encryption_declaration(apple,bid,answer)
+                  for loc in app.localizations.all():
+                      apple.set_localization(vid,loc)
+                  sync_app_store_screenshots(apple,vid,app.localizations.all(),app.assets.filter(kind="screenshot",platform="ios"))
+                  if not linked:
+                      apple.attach_build(vid,bid)
+                  apple.set_review_details(vid,app,contact=apple_review_contact(app) or None)
+                  # Do not reuse a mixed review draft or alter other review items.
+                  for ready in apple.list_review_submissions(aid,"READY_FOR_REVIEW"):
+                      items=apple.list_review_submission_items(ready["id"])
+                      assert not any(not apple._item_targets_version(i,vid) for i in items),"Unrelated review draft; preserving"
+                  apple.submit_version(aid,vid)
+              version=apple.request("GET",f"/appStoreVersions/{vid}").get("data") or {}
+              linked=apple.request("GET",f"/appStoreVersions/{vid}/build").get("data") or {}
+              state=version["attributes"].get("appStoreState")
+              receipt=None
+              for rs in ("WAITING_FOR_REVIEW","IN_REVIEW","COMPLETE"):
+                  for sub in apple.list_review_submissions(aid,rs):
+                      item=next((i for i in apple.list_review_submission_items(sub["id"]) if apple._item_targets_version(i,vid)),None)
+                      if item:
+                          receipt={"id":sub["id"],"state":rs,"item":item["id"]}
+                          break
+                  if receipt: break
+              report("APPLE_RECEIPT",{"version_id":vid,"version":"1.3.13","version_state":state,"linked_build":linked.get("id"),"build_number":linked.get("attributes",{}).get("version"),"review":receipt})
+              apple_ok=linked.get("id")==bid and state in submitted and bool(receipt)
+              if apple_ok:
+                  # Reconcile the external submission, not the historical failed upload job.
+                  sub,_=Submission.objects.get_or_create(app=app,release=target,platform="ios")
+                  sub.external_id=receipt["id"]
+                  sub.state=("in_review" if state in ("WAITING_FOR_REVIEW","IN_REVIEW") else "approved")
+                  sub.last_checked_at=timezone.now()
+                  if not sub.submitted_at: sub.submitted_at=timezone.now()
+                  sub.raw={"direct_store_receipt":receipt,"version_id":vid,"build_id":bid,"version_state":state}
+                  sub.save()
+                  report("APPLE_RECONCILED",{"submission":sub.pk,"state":sub.state})
+          except Exception as exc:
+              safe_error("APPLE_ERROR",exc)
+          report("CLOSURE",{"apple_review_receipt":apple_ok,"google_production_track":google_ok,"google_review_console_verified":False})
+          assert apple_ok and google_ok,"Store closure incomplete; see sanitized evidence"
+          PY
